@@ -1,28 +1,28 @@
 ---
 name: visual-studio
-description: Организация решений Visual Studio, проектов и виртуальных папок Finance AI. Применяй при изменении .slnx, .pyproj, состава .csproj, генератора и при добавлении, удалении или переносе отслеживаемых файлов. Для правок содержимого без изменения состава проекта не требуется.
+description: Organization of Visual Studio solutions, projects, and virtual folders in Finance AI. Apply when changing .slnx, .pyproj, .csproj membership, or the generator, and when adding, deleting, or moving tracked files. Not required for content edits that do not change project membership.
 ---
 
-# Решения Visual Studio
+# Visual Studio solutions
 
-Сверь дерево Git с [реестром](../../../solutions/coverage.csv), [генератором](../../../scripts/check_solutions.py) и [таблицей охвата](../../../docs/development/visual-studio.md). Сохраняй единое расположение проектов в общем решении и подходящих профилях. Для пересекающихся путей выбирай самого конкретного владельца.
+Check the Git tree against the [registry](../../../solutions/coverage.csv), the [generator](../../../scripts/check_solutions.py), and the [coverage table](../../../docs/development/visual-studio.md). Keep project placement identical in the common solution and the applicable profiles. For overlapping paths, choose the most specific owner.
 
-## Организация
+## Organization
 
-- Сохраняй иерархию каталогов владельца. Используй Source Code для src, Documentation для docs, Scripts и Tests для одноимённых деревьев. В Automation объединяй средства автоматизации и инструкции агентов, в Configuration группируй общие настройки. Оставляй локальные README, Dockerfile, SQL, ресурсы и скрипты рядом с их подсистемой.
-- Оформляй виртуальные папки в английском Title Case. Например, src/admin/document_processing становится Source Code → Admin → Document Processing. Учитывай API, IPC, RAG, OCR, PKI, PostgreSQL и MinIO. При совпадении отображаемых имён явно различай владельцев. Сохраняй реальное имя файла и пути импорта.
-- Используй Solution Folders для иерархии, Solution Items для отдельных файлов и Link для отображения исходников Python относительно проекта. Не повторяй цепочку предков внутри проекта. Сохраняй штатные узлы IDE, имена сборок и идентификаторы проектов. Не перемещай исходники ради оформления.
-- Подключай один проект во все нужные решения. Проверяй наличие общей библиотеки, профильных тестов и точки запуска. Для нового языка зафиксируй среду и безопасную команду проверки. Открытие решения и обычная сборка не должны запускать операции с ключами, выпуск или миграции.
+- Preserve the owner's directory hierarchy. Use Source Code for src, Documentation for docs, and Scripts and Tests for the trees of the same names. In Automation, group automation tools and agent instructions; in Configuration, group common settings. Keep local README files, Dockerfiles, SQL, resources, and scripts next to their subsystem.
+- Name virtual folders in English Title Case. For example, src/admin/document_processing becomes Source Code → Admin → Document Processing. Account for API, IPC, RAG, OCR, PKI, PostgreSQL, and MinIO. When display names coincide, explicitly distinguish the owners. Keep the real file name and import paths.
+- Use Solution Folders for the hierarchy, Solution Items for individual files, and Link to display Python sources relative to the project. Do not repeat the chain of ancestors inside a project. Keep the standard IDE nodes, assembly names, and project identifiers. Do not move sources for the sake of presentation.
+- Include one project in all solutions that need it. Check that the shared library, targeted tests, and the launch point are present. For a new language, record the environment and a safe verification command. Opening a solution and a regular build must not start operations with keys, a release, or migrations.
 
-- Давай проекту Python имя по его назначению. В Visual Studio 2026 подпись узла берётся из имени файла `.pyproj`. Например, в разделе Tests используй Python Tests. При переименовании сохрани ключ группы в реестре и GUID проекта. Обнови путь во всех решениях через генератор.
+- Name a Python project after its purpose. In Visual Studio 2026 the node caption is taken from the `.pyproj` file name. For example, use Python Tests in the Tests section. When renaming, keep the group key in the registry and the project GUID. Update the path in all solutions through the generator.
 
-- В Configuration → Local сохраняй ссылку на корневой `.env`, а в подпапке Data — на `data/gcp-service-account.json`. Эти два пути исключены из индекса Git. Генерация и проверка решений должны работать и без этих файлов. Не читай их содержимое, не создавай файлы и не добавляй их в Git. Не собирай список локальных файлов из `data` автоматически.
+- In Configuration → Local, keep a link to the root `.env`, and in the Data subfolder, to `data/gcp-service-account.json`. These two paths are excluded from the Git index. Generation and verification of solutions must work without these files too. Do not read their contents, do not create the files, and do not add them to Git. Do not build a list of local files from `data` automatically.
 
-## Обновление
+## Updating
 
-При обычной правке кода, тестов и документации без изменения состава проектов не запускай генерацию с `--write`. Для сверки достаточно `python scripts/check_solutions.py`.
+For a regular edit of code, tests, and documentation that does not change project membership, do not run generation with `--write`. `python scripts/check_solutions.py` is enough for verification.
 
-При изменении состава проверь `git status` и собери в индексе добавления, удаления и переносы задачи. При изменении владельцев обнови реестр и таблицу. Сначала запусти проверку без записи. Если требуются изменения, сверь их с задачей и сохрани сторонние правки. Обнови решения за один проход из корня:
+When membership changes, check `git status` and collect the task's additions, deletions, and moves in the index. When owners change, update the registry and the table. First run the check without writing. If changes are required, compare them with the task and preserve unrelated edits. Update the solutions in one pass from the root:
 
 ```text
 python scripts/check_solutions.py --write
@@ -30,4 +30,4 @@ python scripts/check_solutions.py
 python -m pytest tests/infra/test_solutions.py
 ```
 
-Сверь diff общего и профильных решений. Проверь отсутствие пропусков, дублей, устаревших путей и локальных настроек. При изменении правил добавь проверку структуры XML и повторной генерации без записи совпадающих файлов. В доступной Visual Studio открой затронутые решения на отдельной чистой копии в новом экземпляре IDE. Проверь загрузку, навигацию к реальным файлам, сохранение проектов и решения и отсутствие изменений в Git после закрытия. Оставь открытые окна и настройки пользователя без изменений. Для .NET используй команды из [desktop-client](../desktop-client/SKILL.md). Отдельно укажи непроверенные сценарии.
+Check the diff of the common and profile solutions. Check that there are no omissions, duplicates, stale paths, or local settings. When the rules change, add a check of the XML structure and of repeated generation without rewriting matching files. In an available Visual Studio, open the affected solutions on a separate clean copy in a new IDE instance. Check loading, navigation to real files, saving of projects and the solution, and the absence of Git changes after closing. Leave the user's open windows and settings unchanged. For .NET, use the commands from [desktop-client](../desktop-client/SKILL.md). State unverified scenarios separately.

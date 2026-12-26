@@ -1,7 +1,7 @@
-# Общие настройки агентов
+# Shared agent settings
 
-Проектные навыки хранятся в [`skills`](skills). Каждый навык содержит `SKILL.md` и при необходимости связанные материалы. [AGENTS.md](../AGENTS.md) задаёт условия применения и указывает точные файлы.
+Project skills are stored in [`skills`](skills). Each skill contains `SKILL.md` and, if needed, related materials. [AGENTS.md](../AGENTS.md) sets the conditions of use and points to the exact files.
 
-Манифест [`agents.json`](agents.json) подключает каталог [`.gemini/agents`](../.gemini/agents) для автоматического обнаружения ролей в Antigravity.
+The [`agents.json`](agents.json) manifest connects the [`.gemini/agents`](../.gemini/agents) directory for automatic role discovery in Antigravity.
 
-Сценарии в конкретной среде описаны в [docs/development/agents.md](../docs/development/agents.md). Здесь хранятся постоянные инструкции, пригодные в разных средах разработки.
+Scenarios for a specific environment are described in [docs/development/agents.md](../docs/development/agents.md). This directory holds permanent instructions that are suitable for different development environments.

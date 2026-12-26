@@ -1,16 +1,16 @@
 ---
 name: security-baseline
-description: Инварианты периметра, аутентификации и защиты Finance AI. Применять при изменении Caddy, Compose, JWT, границ доверия, криптографии и боевых настроек.
+description: Finance AI perimeter, authentication, and security invariants. Apply when changing Caddy, Compose, JWT, trust boundaries, cryptography, or production settings.
 ---
 
-# Базовая безопасность
+# Security baseline
 
-Сверяй применимые правила с docker-compose.yml, src/infra/caddy/Caddyfile.app и src/infra/caddy/Caddyfile.rag, реализацией входов и docs/security. Сохраняй fail-closed при отсутствии обязательной настройки, неверной подписи или недействительных данных аутентификации.
+Check the applicable rules against docker-compose.yml, src/infra/caddy/Caddyfile.app and src/infra/caddy/Caddyfile.rag, the implementation of the entry points, and docs/security. Stay fail-closed when a mandatory setting is missing, a signature is wrong, or authentication data is invalid.
 
-- Compose публикует только порты 80 и 443 сервиса caddy-app. У caddy-rag нет публичных портов. data_net и pki_net остаются внутренними, прикладные порты и /health не открываются на хосте.
-- Защищённые публичные маршруты требуют mTLS require_and_verify. Caddy удаляет присланный клиентом X-Proxy-Secret и устанавливает внутреннее значение сам. Пара caddy-app и app-server использует PROXY_APP_SECRET, а caddy-rag и rag-api используют отдельный PROXY_RAG_SECRET. Приложения отклоняют пустой или чужой секрет.
-- PostgreSQL сохраняет проверку цепочки и имени сервера, Redis использует только TLS, клиент MinIO — HTTPS. Сертификаты и закрытые ключи размещаются по назначению согласно pki-and-tls.
-- Боевой STRICT_SECURITY не ослабляют тестовыми мостами, запасным секретом, отладочным режимом или встроенными учётными данными.
-- Intel SGX ещё не подключён. X-Enclave-Signature проверяют программно с открытым ключом. Закрытый ключ анклава не размещают в API.
+- Compose publishes only ports 80 and 443 of the caddy-app service. caddy-rag has no public ports. data_net and pki_net remain internal; application ports and /health are not opened on the host.
+- Protected public routes require mTLS require_and_verify. Caddy removes the X-Proxy-Secret sent by the client and sets the internal value itself. The caddy-app and app-server pair uses PROXY_APP_SECRET, while caddy-rag and rag-api use a separate PROXY_RAG_SECRET. Applications reject an empty or foreign secret.
+- PostgreSQL keeps chain and server name verification, Redis uses only TLS, and the MinIO client uses HTTPS. Certificates and private keys are placed according to their purpose as defined in pki-and-tls.
+- Production STRICT_SECURITY is not weakened by test bridges, a fallback secret, debug mode, or built-in credentials.
+- Intel SGX is not connected yet. X-Enclave-Signature is verified in software with a public key. The enclave private key is not placed in the API.
 
-Для проверки пройди конфигурацию, принимающий код и соответствующие защитные тесты. Используй pki-and-tls для сертификатов и secrets для обращения с учётными данными.
+To verify, go through the configuration, the receiving code, and the corresponding protective tests. Use pki-and-tls for certificates and secrets for handling credentials.

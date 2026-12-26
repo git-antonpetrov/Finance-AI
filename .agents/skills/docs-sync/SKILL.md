@@ -1,17 +1,17 @@
 ---
 name: docs-sync
-description: Сверка документации Finance AI с кодом и конфигурацией. Применять при изменении интерфейсов, безопасности, выпуска, запуска, окружения и агентских сценариев.
+description: Cross-checking Finance AI documentation against code and configuration. Apply when changing interfaces, security, release, launch, environment, or agent scenarios.
 ---
 
-# Синхронизация документации
+# Documentation synchronization
 
-Используй оглавление docs/README.md. Сверяй конкретные команды, параметры, пути и ограничения с их владельцем в коде. Сохраняй различие между реализованным и запланированным. Не переносись в соседние разделы без связи с задачей.
+Use the docs/README.md table of contents. Check specific commands, parameters, paths, and limitations against their owner in the code. Preserve the distinction between what is implemented and what is planned. Do not move into neighboring sections that are unrelated to the task.
 
-- Сети, порты, протоколы — docs/security/network.md.
-- PKI, TLS и шифрование данных — части I и II docs/security/pki.md. Часть III описывает целевую модель HSM и аппаратного анклава.
-- VPS и workflow выпуска — docs/deploy/vps.md. Локальный Compose — docs/deploy/local.md.
-- Настройки окружения — docs/deploy/env.md, .env.example и фактическое чтение в коде.
-- Границы сервисов — docs/architecture/src.md.
-- Работа агентов — AGENTS.md для обязательных правил, docs/development/agents.md для объяснения сценариев. Описание роли сверяй с конфигурацией соответствующей среды.
+- Networks, ports, protocols — docs/security/network.md.
+- PKI, TLS, and data encryption — parts I and II of docs/security/pki.md. Part III describes the target HSM and hardware enclave model.
+- VPS and release workflow — docs/deploy/vps.md. Local Compose — docs/deploy/local.md.
+- Environment settings — docs/deploy/env.md, .env.example, and the actual reads in the code.
+- Service boundaries — docs/architecture/src.md.
+- Agent work — AGENTS.md for mandatory rules, docs/development/agents.md for an explanation of scenarios. Check a role description against the configuration of the corresponding environment.
 
-Открывай изменённые ссылки и проверяй команды в подходящей среде, когда это уместно. Для примеров используй фиктивные значения.
+Open changed links and check commands in a suitable environment when appropriate. Use fictitious values in examples.

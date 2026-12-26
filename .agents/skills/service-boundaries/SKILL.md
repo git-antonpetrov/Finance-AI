@@ -1,12 +1,12 @@
 ---
 name: service-boundaries
-description: Размещение кода и контракты между сервисами Finance AI. Применять при новом импорте, переносе модуля или изменении межсервисного интерфейса.
+description: Code placement and contracts between Finance AI services. Apply when adding an import, moving a module, or changing an inter-service interface.
 ---
 
-# Границы сервисов
+# Service boundaries
 
-Начни с docs/architecture/src.md, контейнерного entrypoint и фактического вызывающего кода. `src/admin/servers`, `src/admin/client`, `src/agent_runtime`, `src/connectors` и `src/pki` не импортируют внутренние модули друг друга. Сохраняй договорённости HTTP, Redis и сертификатных томов. Скрипты PostgreSQL находятся в src/infra/storage/postgres. Для app-server и rag-api используй отдельные роли admin_app и rag_api_app. Воркеры используют document_app и vector_app. Ядро хранит состояние в PostgreSQL (runtime_db, роль runtime_app) через runtime_pg_net.
+Start with docs/architecture/src.md, the container entrypoint, and the actual calling code. `src/admin/servers`, `src/admin/client`, `src/agent_runtime`, `src/connectors`, and `src/pki` do not import each other's internal modules. Preserve the agreements on HTTP, Redis, and certificate volumes. PostgreSQL scripts are in src/infra/storage/postgres. app-server and rag-api use the separate admin_app and rag_api_app roles. Workers use document_app and vector_app. The core stores state in PostgreSQL (runtime_db, role runtime_app) over runtime_pg_net.
 
-Общие помощники без знания прикладного домена размещай в src/common. Проверь, что они доступны во всех Docker-образах, которые их импортируют. Секрет или закрытый ключ сервиса не читают из дерева соседнего сервиса.
+Place shared helpers that know nothing about the application domain in src/common. Check that they are available in all Docker images that import them. A service secret or private key is not read from a neighboring service's tree.
 
-Публичные маршруты к app-server описаны в src/infra/caddy/Caddyfile.app, внутренние к rag-api в src/infra/caddy/Caddyfile.rag. Исходящий TLS-шлюз к Vertex AI находится в src/infra/vertex_egress (основной стек Compose), а драйвер веб-поиска tavily-driver — в src/connectors (профиль web вместе с connectors). При изменении межсервисного контракта проверь клиента, сервер, расположение секретов, тесты и соответствующий раздел документации.
+Public routes to app-server are described in src/infra/caddy/Caddyfile.app, and internal routes to rag-api in src/infra/caddy/Caddyfile.rag. The outbound TLS gateway to Vertex AI is in src/infra/vertex_egress (the main Compose stack), and the tavily-driver web search driver is in src/connectors (the web profile together with connectors). When changing an inter-service contract, check the client, the server, the location of secrets, the tests, and the corresponding documentation section.

@@ -1,40 +1,40 @@
 ---
 name: documentation
-description: Написание и оформление документации Finance AI. Применять при создании, реорганизации и редактировании файлов в docs/ и README.md.
+description: Writing and formatting Finance AI documentation. Apply when creating, reorganizing, or editing files in docs/ and README.md.
 ---
 
-# Написание документации
+# Writing documentation
 
-Документация Finance AI пишется для любого разработчика, администратора или ревьюера, который впервые открыл репозиторий и не знаком с историей его создания.
+Finance AI documentation is written for any developer, administrator, or reviewer who has opened the repository for the first time and does not know the history of its creation.
 
-## Главный принцип: о системе, а не о процессе разработки
+## Main principle: describe the system, not the development process
 
-- Описывай текущее устройство репозитория: архитектуру, контракты, конфигурацию, запуск, безопасность и эксплуатацию.
-- Не пиши об истории разработки и прошлых итерациях. Запрещены упоминания этапов («Этап 2», «Этап 14», «в рамках этапа…»), формулировки «раньше было», «убрано при рефакторинге», «после отказа от…».
-- Не ссылайся на планы, чаты, диалоги, сессии агентов, внутренние обсуждения, номера задач и PR.
-- Если в документе описана ещё не реализованная целевая архитектура (например, аппаратный SGX или HSM), выноси её в отдельный явно обозначенный раздел и чётко отделяй от действующего поведения.
+- Describe the current state of the repository: architecture, contracts, configuration, launch, security, and operations.
+- Do not write about development history or past iterations. Mentions of stages («Этап 2», «Этап 14», «в рамках этапа…») and wording such as «раньше было», «убрано при рефакторинге», «после отказа от…» are prohibited.
+- Do not refer to plans, chats, dialogs, agent sessions, internal discussions, or task and PR numbers.
+- If a document describes a target architecture that is not yet implemented (for example, hardware SGX or HSM), move it into a separate, clearly marked section and distinctly separate it from the current behavior.
 
-## Язык и стиль
+## Language and style
 
-- Пиши на грамотном, естественном русском языке. Технические идентификаторы, имена переменных, команды, пути, названия протоколов и сервисов оставляй в оригинале.
-- Используй спокойный, предметный стиль без воды, канцелярита, разговорных оборотов и повествования от первого лица («мы решили», «я добавил»).
-- Держи единую терминологию по всему репозиторию (например, `VPS`, а не вперемешку `VPS` и `ВПС`).
-- Не включай реальные секреты, ключи, токены, пароли и боевые адреса — в примерах используй только фиктивные значения.
+- Write in correct, natural Russian. Keep technical identifiers, variable names, commands, paths, and names of protocols and services in their original form. Agent materials, including `docs/development/agents.md`, are written in English following [english-agent-materials](../english-agent-materials/SKILL.md).
+- Use a calm, factual style without filler, bureaucratic phrasing, colloquialisms, or first-person narration («мы решили», «я добавил»).
+- Keep terminology consistent across the whole repository (for example, `VPS`, not a mix of `VPS` and `ВПС`).
+- Do not include real secrets, keys, tokens, passwords, or production addresses — use only fictitious values in examples.
 
-## Структура и навигация
+## Structure and navigation
 
-- Один документ — одна ясная область ответственности. Выбирай краткие, понятные заголовки, которые отражают предмет, а не историю изменений.
-- Размещай файлы в профильных каталогах `docs/`:
-  - `docs/architecture/` — устройство сервисов, API, рантайм, анклав, коннекторы, инструменты и хранилища;
-  - `docs/rag/` — работа с RAG и конвейер обработки документов;
-  - `docs/security/` — сеть, PKI, шифрование и защита персональных данных;
-  - `docs/deploy/` — выпуск на VPS, локальный запуск, переменные окружения и мониторинг;
-  - `docs/development/` — организация агентской разработки и вспомогательные руководства.
-- Каждый документ в `docs/` должен быть отражён в оглавлении [docs/README.md](../../../docs/README.md).
-- Используй таблицы, списки и схемы Mermaid там, где они упрощают понимание связей и контрактов.
+- One document has one clear area of responsibility. Choose short, understandable headings that reflect the subject rather than the history of changes.
+- Place files in the corresponding `docs/` directories:
+  - `docs/architecture/` — services, API, runtime, enclave, connectors, tools, and storage;
+  - `docs/rag/` — working with RAG and the document processing pipeline;
+  - `docs/security/` — network, PKI, encryption, and personal data protection;
+  - `docs/deploy/` — VPS release, local launch, environment variables, and monitoring;
+  - `docs/development/` — organization of agentic development and auxiliary guides.
+- Every document in `docs/` must be listed in the [docs/README.md](../../../docs/README.md) table of contents.
+- Use tables, lists, and Mermaid diagrams where they make relationships and contracts easier to understand.
 
-## Проверка перед завершением
+## Checks before finishing
 
-- Сверь команды, пути, порты, переменные и ограничения с кодом и `.env.example` (см. [docs-sync](../docs-sync/SKILL.md)).
-- Проверь, что все внутренние Markdown-ссылки ведут на существующие файлы и якоря.
-- Прочитай итоговый текст глазами стороннего читателя: в нём не должно оставаться контекста, понятного только автору правки.
+- Check commands, paths, ports, variables, and limitations against the code and `.env.example` (see [docs-sync](../docs-sync/SKILL.md)).
+- Check that all internal Markdown links point to existing files and anchors.
+- Read the final text as an outside reader: no context understandable only to the author of the change should remain.

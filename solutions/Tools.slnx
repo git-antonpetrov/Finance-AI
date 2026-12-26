@@ -73,6 +73,9 @@
   <Folder Name="/Automation/AI Agents/Skills/Documentation/">
     <File Path="../.agents/skills/documentation/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/English Agent Materials/">
+    <File Path="../.agents/skills/english-agent-materials/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Finance AI Code Style/">
     <File Path="../.agents/skills/finance-ai-code-style/SKILL.md" />
   </Folder>
@@ -84,9 +87,6 @@
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/PKI and TLS/">
     <File Path="../.agents/skills/pki-and-tls/SKILL.md" />
-  </Folder>
-  <Folder Name="/Automation/AI Agents/Skills/Response Style/">
-    <File Path="../.agents/skills/response-style/SKILL.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Secrets/">
     <File Path="../.agents/skills/secrets/SKILL.md" />

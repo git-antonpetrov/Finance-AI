@@ -1,9 +1,9 @@
-# Cursor в этом репозитории
+# Cursor in this repository
 
-Общие инструкции начинаются в [AGENTS.md](../AGENTS.md). Cursor обнаруживает проектные навыки в [`.agents/skills`](../.agents/skills) напрямую.
+The common instructions start in [AGENTS.md](../AGENTS.md). Cursor discovers the project skills in [`.agents/skills`](../.agents/skills) directly.
 
-[Правило проекта](rules/project.mdc) подключает маршрутизацию. Основной агент вызывает `dev-lead` для реализации и `qa-lead` для проверки. Каждый лид координирует свою команду через Task.
+The [project rule](rules/project.mdc) connects the routing. The main agent calls `dev-lead` for implementation and `qa-lead` for verification. Each lead coordinates its team through Task.
 
-Профили в [`agents`](agents) соответствуют [профилям Codex](../.codex/agents) и [профилям Antigravity](../.gemini/agents). Для четырёх проверяющих включён `readonly`. Лиды и исполнители работают в пределах полномочий задачи. При изменении роли синхронизируй инструкции во всех трёх каталогах.
+The profiles in [`agents`](agents) correspond to the [Codex profiles](../.codex/agents) and the [Antigravity profiles](../.gemini/agents). `readonly` is enabled for the four reviewers. Leads and implementers work within the authority of the task. When changing a role, synchronize the instructions in all three directories.
 
-Вложенные вызовы требуют Cursor 2.5 или новее и доступа к Task в текущем режиме. Сценарии и состав обеих команд описаны в [docs/development/agents.md](../docs/development/agents.md). [Документация Cursor](https://cursor.com/docs/subagents)
+Nested calls require Cursor 2.5 or later and access to Task in the current mode. The scenarios and the composition of both teams are described in [docs/development/agents.md](../docs/development/agents.md). [Cursor documentation](https://cursor.com/docs/subagents)

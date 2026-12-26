@@ -1,12 +1,12 @@
 ---
 name: secrets
-description: Работа с секретами Finance AI. Применять при изменении .env.example, git-исключений, журналов, скриптов выпуска, сертификатов, 2FA и тестовых данных.
+description: Handling Finance AI secrets. Apply when changing .env.example, Git exclusions, logs, release scripts, certificates, 2FA, or test data.
 ---
 
-# Секреты
+# Secrets
 
-Имена переменных и фиктивные примеры проверяй в .env.example. Значения ключей, токенов, паролей и QR-кодов не показывай. При проверке хранения используй пути, права доступа, git-метаданные и код, который читает или пишет файл.
+Check variable names and fictitious examples in .env.example. Do not show the values of keys, tokens, passwords, or QR codes. When checking storage, use paths, access permissions, git metadata, and the code that reads or writes the file.
 
-Сохраняй исключения для .env, .secrets/, data/, certs/, *.pem, *.key, admin_2fa_qr.html и .cache/. Парольная фраза LUKS вводится интерактивно и не записывается. Первичный пароль администратора хранится в .secrets/initial_admin_password и не попадает в stdout. QR-код 2FA сохраняют за пределами отслеживаемого дерева или в .secrets.
+Preserve the exclusions for .env, .secrets/, data/, certs/, *.pem, *.key, admin_2fa_qr.html, and .cache/. The LUKS passphrase is entered interactively and is not recorded. The initial administrator password is stored in .secrets/initial_admin_password and does not reach stdout. The 2FA QR code is saved outside the tracked tree or in .secrets.
 
-На VPS .env и data/gcp-service-account.json доступны только владельцу. Скрипт setup_env.py заменяет известные заглушки и сохраняет прежние непустые значения, если они проходят правила настройки. Скрипты выпуска, workflow и ошибки не выводят секреты. В тестах используй временные каталоги и фиктивные материалы.
+On the VPS, .env and data/gcp-service-account.json are accessible only to the owner. The setup_env.py script replaces known placeholders and keeps previous non-empty values if they pass the configuration rules. Release scripts, workflows, and errors do not print secrets. Use temporary directories and fictitious materials in tests.

@@ -1,83 +1,83 @@
-# Инструкции для агентов Finance AI
+# Instructions for Finance AI agents
 
-Этот файл задаёт общие правила для любой среды агентской разработки. Используй его вместе с навыками ниже и явными требованиями задачи. Пути в этом файле считаются от корня репозитория.
+This file sets the common rules for any agentic development environment. Use it together with the skills below and the explicit requirements of the task. Paths in this file are relative to the repository root.
 
-## Работа с задачей
+## Working on a task
 
-- Отвечай по-русски, на «ты», с результата или главного вывода. Для сообщений человеку применяй `response-style`. Для ревью давай путь, строку и наблюдаемое последствие.
-- При задании на реализацию доводи согласованный объём до результата. При совместном проектировании предложи план и согласуй решения, от которых зависит реализация. Уточняй существенную неоднозначность и отдельно согласовывай действия с необратимыми последствиями.
-- Проверь состояние рабочего дерева и установи, какие изменения принадлежат задаче. Сохраняй работу пользователя и параллельных агентов. Открывай код по фактическому пути выполнения и проверяй контракты на штатных точках входа.
-- Сохраняй совместимость API, форматов и ранее сохранённых данных. Для изменений внешнего интерфейса или хранения проверь повторы, конкурентное выполнение и частичные отказы там, где они возможны.
-- Делай минимальную целостную правку. Обновляй профильную документацию при изменении контракта. Не начинай выпуск, не перенастраивай боевую среду и не меняй чужие настройки без отдельного задания.
-- При правке содержимого существующих файлов оставляй решения и проекты Visual Studio без перезаписи. Изменения состава файлов собирай вместе и обновляй проекты по навыку `visual-studio`. Для автоматизации IDE используй отдельную копию, чтобы не прерывать работу пользователя в открытом решении.
+- Reply in Russian, address the user as «ты», and start with the result or the main conclusion. For a review, give the path, the line, and the observable consequence.
+- For an implementation task, carry the agreed scope through to a result. During collaborative design, propose a plan and agree on the decisions the implementation depends on. Clarify material ambiguity and get separate approval for actions with irreversible consequences.
+- Check the working tree state and establish which changes belong to the task. Preserve the work of the user and of parallel agents. Open code along the actual execution path and verify contracts at the regular entry points.
+- Preserve compatibility of APIs, formats, and previously stored data. For changes to an external interface or to storage, check retries, concurrent execution, and partial failures wherever they are possible.
+- Make the smallest coherent change. Update the relevant documentation when a contract changes. Do not start a release, reconfigure the production environment, or change other people's settings without a separate task.
+- When editing the content of existing files, do not rewrite Visual Studio solutions and projects. Collect changes to the set of files together and update the projects following the `visual-studio` skill. For IDE automation, use a separate copy so that the user's work in an open solution is not interrupted.
 
-## Карта проекта
+## Project map
 
-| Область | Ответственность |
+| Area | Responsibility |
 | --- | --- |
-| `src/admin/servers` | Административный API, аутентификация, RBAC, аудит и индексирование RAG |
-| `src/admin/client` | Оболочка Avalonia на .NET 10, локальный Python sidecar и скрипты сборки |
-| `src/admin/document_processing` | Извлечение текста, OCR, локальная коррекция и управление пакетами моделей |
-| `src/agent_runtime` | Supervisor, privacy, состояние, доменные модули и подписанный API |
-| `src/connectors` | Изолированные сервисы API, MCP и Browser |
-| `src/infra/storage/postgres`, `src/infra/storage/minio` | Инициализация PostgreSQL, роли, правила доступа и политики бакетов MinIO |
-| `src/pki`, `src/infra/caddy` | Выпуск сертификатов и периметр платформы |
-| `src/infra/vertex_egress` | Исходящий TLS-шлюз к Vertex AI и внешним LLM |
-| `src/common` | Общие библиотеки без зависимости от внутренних модулей прикладных сервисов |
-| `scripts`, `tests`, `docs` | Операционные команды, автоматические проверки и документация |
+| `src/admin/servers` | Administrative API, authentication, RBAC, audit, and RAG indexing |
+| `src/admin/client` | Avalonia shell on .NET 10, local Python sidecar, and build scripts |
+| `src/admin/document_processing` | Text extraction, OCR, local correction, and model package management |
+| `src/agent_runtime` | Supervisor, privacy, state, domain modules, and the signed API |
+| `src/connectors` | Isolated API, MCP, and Browser services |
+| `src/infra/storage/postgres`, `src/infra/storage/minio` | PostgreSQL initialization, roles, access rules, and MinIO bucket policies |
+| `src/pki`, `src/infra/caddy` | Certificate issuance and the platform perimeter |
+| `src/infra/vertex_egress` | Outbound TLS gateway to Vertex AI and external LLMs |
+| `src/common` | Shared libraries with no dependency on internal modules of application services |
+| `scripts`, `tests`, `docs` | Operational commands, automated checks, and documentation |
 
-Полная карта и интерфейсы описаны в [docs/architecture/src.md](docs/architecture/src.md).
+The full map and the interfaces are described in [docs/architecture/src.md](docs/architecture/src.md).
 
-## Инварианты
+## Invariants
 
-- Боевые секреты, ключи, пароли и коды 2FA хранятся в предназначенных для этого местах. Их значения не попадают в git, тесты, отчёты, журналы и образы.
-- Публичный трафик проходит через Caddy. Caddy проверяет клиентский сертификат и передаёт внутренний прокси-секрет сам. Сохраняй разделение сетей и сертификатных томов, проверку имени PostgreSQL, TLS для Redis и HTTPS для MinIO.
-- Intel SGX ещё не подключён. Подписи запросов и каталогов проверяются в Python разными открытыми ключами. Закрытый ключ анклава в процесс API не кладут. Тестовые обходы разрешены только внутри изолированных тестов.
-- В денежных операциях сохраняй идемпотентность, блокировки и точность сумм. Учитывай границу транзакции, а при операции между БД — восстановление состояния после частичного отказа. Сохраняй шифрование чувствительных полей и отдельные роли БД.
-- Локальная среда использует учебные данные. На VPS подготовка диска, разблокировка LUKS и выпуск разделены. В проектных задачах проверки можно проводить локально без запуска боевого выпуска.
+- Production secrets, keys, passwords, and 2FA codes are kept in the places intended for them. Their values never reach git, tests, reports, logs, or images.
+- Public traffic goes through Caddy. Caddy verifies the client certificate and passes the internal proxy secret itself. Preserve the separation of networks and certificate volumes, PostgreSQL host name verification, TLS for Redis, and HTTPS for MinIO.
+- Intel SGX is not connected yet. Request and catalog signatures are verified in Python with different public keys. The enclave private key is never placed in the API process. Test bypasses are allowed only inside isolated tests.
+- In monetary operations, preserve idempotency, locks, and amount precision. Account for the transaction boundary, and for an operation spanning several databases, for state recovery after a partial failure. Preserve encryption of sensitive fields and separate database roles.
+- The local environment uses training data. On the VPS, disk preparation, LUKS unlocking, and release are separate. In project tasks, checks may be run locally without starting a production release.
 
-## Навыки проекта
+## Project skills
 
-До работы в соответствующей области открой указанный файл. Если среда не обнаруживает навыки автоматически, открой их по этим путям. Проектные требования имеют приоритет перед персональными настройками в рамках этого репозитория.
+Before working in the corresponding area, open the listed file. If the environment does not discover skills automatically, open them at these paths. Within this repository, project requirements take precedence over personal settings.
 
-| Когда | Навык |
+| When | Skill |
 | --- | --- |
-| Ответы, объяснения, планы и отчёты пользователю | [response-style](.agents/skills/response-style/SKILL.md) |
-| Правка или ревью кода | [finance-ai-code-style](.agents/skills/finance-ai-code-style/SKILL.md) |
-| Правка тестов или поведения, которое они проверяют | [testing](.agents/skills/testing/SKILL.md) |
-| Avalonia, C#, Python sidecar и их границы | [desktop-client](.agents/skills/desktop-client/SKILL.md) |
-| Решения Visual Studio, состав проектов, добавление, удаление или перенос отслеживаемых файлов | [visual-studio](.agents/skills/visual-studio/SKILL.md) |
-| Размещение кода, новый межсервисный интерфейс или импорт | [service-boundaries](.agents/skills/service-boundaries/SKILL.md) |
-| Переводы, счета, инвестиции, цифровой рубль, закрытие дня, контракты | [ledger](.agents/skills/ledger/SKILL.md) |
-| Caddy, Compose, JWT, аутентификация и криптография | [security-baseline](.agents/skills/security-baseline/SKILL.md) |
-| Выпуск сертификатов, тома ключей, TLS-клиенты PostgreSQL, Redis и MinIO | [pki-and-tls](.agents/skills/pki-and-tls/SKILL.md) |
-| Параметры секретов, git, журналы, сертификаты, тестовые данные | [secrets](.agents/skills/secrets/SKILL.md) |
-| Скрипты VPS, workflow выпуска и его документация | [deploy](.agents/skills/deploy/SKILL.md) |
-| Запуск Docker Compose на машине разработчика | [local-run](.agents/skills/local-run/SKILL.md) |
-| Новый импорт сторонней Python-библиотеки, списки зависимостей, образы сервисов и зависимости хоста | [dependencies](.agents/skills/dependencies/SKILL.md) |
-| Написание, структура и стиль файлов в `docs/` и `README.md` | [documentation](.agents/skills/documentation/SKILL.md) |
-| Изменение контракта, эксплуатации или инструкций агентов | [docs-sync](.agents/skills/docs-sync/SKILL.md) |
+| Creating or editing agent materials, delegated tasks, handoffs and reports between agents, descriptions, or titles | [english-agent-materials](.agents/skills/english-agent-materials/SKILL.md) |
+| Editing or reviewing code | [finance-ai-code-style](.agents/skills/finance-ai-code-style/SKILL.md) |
+| Editing tests or the behavior they verify | [testing](.agents/skills/testing/SKILL.md) |
+| Avalonia, C#, the Python sidecar, and their boundaries | [desktop-client](.agents/skills/desktop-client/SKILL.md) |
+| Visual Studio solutions, project membership, adding, deleting, or moving tracked files | [visual-studio](.agents/skills/visual-studio/SKILL.md) |
+| Code placement, a new inter-service interface or import | [service-boundaries](.agents/skills/service-boundaries/SKILL.md) |
+| Transfers, accounts, investments, digital ruble, day closing, contracts | [ledger](.agents/skills/ledger/SKILL.md) |
+| Caddy, Compose, JWT, authentication, and cryptography | [security-baseline](.agents/skills/security-baseline/SKILL.md) |
+| Certificate issuance, key volumes, PostgreSQL, Redis, and MinIO TLS clients | [pki-and-tls](.agents/skills/pki-and-tls/SKILL.md) |
+| Secret settings, git, logs, certificates, test data | [secrets](.agents/skills/secrets/SKILL.md) |
+| VPS scripts, the release workflow, and its documentation | [deploy](.agents/skills/deploy/SKILL.md) |
+| Running Docker Compose on a developer machine | [local-run](.agents/skills/local-run/SKILL.md) |
+| A new import of a third-party Python library, dependency lists, service images, and host dependencies | [dependencies](.agents/skills/dependencies/SKILL.md) |
+| Writing, structure, and style of files in `docs/` and `README.md` | [documentation](.agents/skills/documentation/SKILL.md) |
+| Changing a contract, operations, or agent instructions | [docs-sync](.agents/skills/docs-sync/SKILL.md) |
 
-## Управление командами
+## Team management
 
-- Основной агент согласует задачу и передаёт разработку и эксплуатационные правки `dev-lead` или эквивалентному лиду, если роль доступна. Лид назначает исполнителям границы записи, отвечает за стыки и возвращает интегрированный результат. Настройку самих агентских команд ведёт основной агент. Если роль недоступна, основной агент выполняет реализацию в пределах задачи.
-- `dev-lead` поручает Python-рантайм агента и его инструменты `backend-developer`. За оболочку Gramine, манифест, упаковку, конфигурацию запуска и границу доверия анклава отвечает `enclave-developer`. Лид закрепляет владельца каждого общего файла и согласует контракт запуска.
-- После правки вызови доступного в среде `qa-lead`. Если роль принимает контекст, передай сценарий, критерии и область. Для обычного и критичного ревью кода укажи точный diff или способ его получить. Для полного аудита передай текущий снимок без пересказа реализации и списка последних правок.
-- `qa-lead` управляет проверяющими и подтверждает результат проверочных команд. Проверяющие возвращают доказательства, основной агент передаёт необходимые исправления лиду разработки, а QA проверяет итоговое состояние. Если QA назначает автора тестов, тот получает конкретный пробел и границы записи, согласованные с владельцами файлов.
-- Лиды вызывают нужные роли в доступных пределах параллельности. Если среда не поддерживает вложенное делегирование, лид выполняет посильные проверки сам и сообщает об ограничении независимости.
-- Исполнитель не запускает повторный цикл QA внутри своей подзадачи. Общая проверка начинается после завершения записи в проверяемую область. Если среда не предоставляет роли, выполни доступные проверки и явно укажи, какие независимые проходы не состоялись.
+- The main agent agrees on the task and hands development and operational changes to `dev-lead` or an equivalent lead, if the role is available. The lead assigns write boundaries to implementers, owns the integration points, and returns the integrated result. Configuring the agent teams themselves is the main agent's job. If the role is unavailable, the main agent performs the implementation within the task.
+- `dev-lead` assigns the Python agent runtime and its tools to `backend-developer`. `enclave-developer` is responsible for the Gramine shell, the manifest, packaging, launch configuration, and the enclave trust boundary. The lead fixes an owner for every shared file and agrees on the launch contract.
+- After a change, call the `qa-lead` available in the environment. If the role accepts context, pass it the scenario, criteria, and scope. For a routine or critical code review, give the exact diff or a way to obtain it. For a full audit, pass the current snapshot without a retelling of the implementation or a list of recent changes.
+- `qa-lead` directs the reviewers and confirms the result of verification commands. Reviewers return evidence, the main agent passes the necessary fixes to the development lead, and QA checks the final state. If QA assigns a test author, the author receives a specific gap and write boundaries agreed with the file owners.
+- Leads call the needed roles within the available parallelism limits. If the environment does not support nested delegation, the lead performs the feasible checks itself and reports the limit on independence.
+- An implementer does not start another QA cycle inside its own subtask. The overall check begins after writing to the area under review has finished. If the environment provides no roles, run the available checks and state explicitly which independent passes did not take place.
 
-## Проверка результата
+## Verifying the result
 
-| Сценарий | Что проверять |
+| Scenario | What to check |
 | --- | --- |
-| Обычная правка | Проверки затронутых контрактов. Для содержательного изменения кода независимый рецензент получает критерии и точный diff. Для инструкций проверь ссылки, схему конфигурации и маршрутизацию ролей. |
-| Критичная правка | Независимое ревью, профильный аудит и полный набор проверок затронутого контура. К критичным относятся денежные инварианты, аутентификация, границы доверия, PKI/TLS, секреты и выпуск. |
-| Полный аудит по запросу | Слепой проход по текущему дереву, полный pytest, сборка фронтенда и проходы по деньгам, безопасности и выпуску. Если аудит выявил конкретный пробел, предложи целевой тест. Запись во время аудита требует разрешения задачи. |
+| Routine change | Checks of the affected contracts. For a substantive code change, an independent reviewer receives the criteria and the exact diff. For instructions, check links, the configuration schema, and role routing. |
+| Critical change | Independent review, a specialized audit, and the full set of checks for the affected area. Critical areas are monetary invariants, authentication, trust boundaries, PKI/TLS, secrets, and release. |
+| Full audit on request | A blind pass over the current tree, the full pytest run, the frontend build, and passes over money, security, and release. If the audit reveals a specific gap, propose a targeted test. Writing during an audit requires the task's permission. |
 
-- Сценарии задают общий минимум. Если встроенный процесс среды принимает только слепой вызов, дополни его проверками критериев задачи и по возможности проведи независимое ревью diff через лида, который принимает контекст. Для аудита без записи используй режим только чтения, если роль по умолчанию может менять файлы. При недоступности нужной роли или режима выполни доступные проверки сам и укажи ограничение.
-- Полный прогон Python запускай из корня через `python -m pytest`, профильный через `python -m pytest tests/<путь>`. В CI используется Python 3.11.
-- Для настольной оболочки Avalonia запускай `dotnet build src/admin/client/frontend/desktop/FinancialAdmin.csproj -c Release` и `dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release`. Изменения транспорта проверяй также с собранным Python sidecar.
-- Для проверки CI перед готовностью PR сверяйся с [.github/workflows/ci.yml](.github/workflows/ci.yml). Отчёт отличает пройденные проверки, ошибки и ограничения среды. Успешный запуск отдельных проверок не означает успешный полный прогон.
+- The scenarios set a common minimum. If the environment's built-in process accepts only a blind call, supplement it with checks of the task criteria and, where possible, run an independent diff review through a lead that accepts context. For an audit without writes, use read-only mode if the role can change files by default. If the needed role or mode is unavailable, run the available checks yourself and state the limitation.
+- Run the full Python suite from the root with `python -m pytest`, and a targeted run with `python -m pytest tests/<path>`. CI uses Python 3.11.
+- For the Avalonia desktop shell, run `dotnet build src/admin/client/frontend/desktop/FinancialAdmin.csproj -c Release` and `dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release`. Also check transport changes with the built Python sidecar.
+- To check CI before a PR is ready, consult [.github/workflows/ci.yml](.github/workflows/ci.yml). The report distinguishes passed checks, errors, and environment limitations. Successful individual checks do not mean a successful full run.
 
-Подробнее о командах и примерах вызова см. [docs/development/agents.md](docs/development/agents.md).
+For more about commands and example invocations, see [docs/development/agents.md](docs/development/agents.md).

@@ -1,12 +1,12 @@
 ---
 name: local-run
-description: Локальный запуск и безопасная проверка Docker Compose Finance AI. Применять на машине разработчика с учебными данными.
+description: Local launch and safe verification of the Finance AI Docker Compose stack. Apply on a developer machine with training data.
 ---
 
-# Локальный запуск
+# Local launch
 
-Используй docs/deploy/local.md. Разверни конфигурацию из .env.example, если локального .env ещё нет. Для подготовки значений предназначен scripts/deploy/setup_env.py. Не заменяй существующее окружение ради проверки. Если требуется проверить Compose, используй docker compose config --quiet, чтобы не печатать развёрнутые переменные.
+Use docs/deploy/local.md. Create the configuration from .env.example if there is no local .env yet. scripts/deploy/setup_env.py is intended for preparing values. Do not replace an existing environment for the sake of a check. If Compose needs to be checked, use docker compose config --quiet so that expanded variables are not printed.
 
-Из корня запусти docker compose up -d --build при необходимости живого стенда. Проверь docker compose ps и журналы конкретного сервиса с учётом правил secrets. Проверка /health выполняется внутри каждого из контейнеров caddy-app и caddy-rag. Ключ GCP в data/gcp-service-account.json нужен для обращений к Vertex. Исходящий шлюз vertex-egress запускается в основном стеке, а tavily-driver — отдельно в профиле web вместе с connectors.
+From the root, run docker compose up -d --build when a live stack is needed. Check docker compose ps and the logs of a specific service, following the secrets rules. The /health check is performed inside each of the caddy-app and caddy-rag containers. The GCP key in data/gcp-service-account.json is needed for calls to Vertex. The vertex-egress outbound gateway runs in the main stack, while tavily-driver runs separately in the web profile together with connectors.
 
-Для проверки хранилищ используй python tests/smoke/smoke_storage.py, для диагностического pgAdmin — docker compose --profile tools up -d pgadmin. Для остановки используй docker compose down. Локальный режим использует учебные данные. Скрипты боевого выпуска и удаления томов не являются частью проверки.
+To check storage, use python tests/smoke/smoke_storage.py; for diagnostic pgAdmin, docker compose --profile tools up -d pgadmin. To stop, use docker compose down. Local mode uses training data. Production release and volume deletion scripts are not part of verification.

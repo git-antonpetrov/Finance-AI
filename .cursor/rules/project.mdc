@@ -1,12 +1,12 @@
 ---
-description: Маршрутизация разработки и QA в Finance AI
+description: Development and QA routing in Finance AI
 alwaysApply: true
 ---
 
-Открой корневой `AGENTS.md` и следуй ему. Проектные навыки лежат в `.agents/skills`.
+Open the root `AGENTS.md` and follow it. Project skills are in `.agents/skills`.
 
-Основной агент передаёт разработку и эксплуатационные правки `dev-lead` через инструмент Task. Лид сам вызывает нужных разработчиков. После интеграции основной агент передаёт результат `qa-lead`, а тот вызывает проверяющих по выбранному сценарию.
+The main agent hands development and operational changes to `dev-lead` through the Task tool. The lead calls the needed developers itself. After integration, the main agent passes the result to `qa-lead`, which calls the reviewers according to the chosen scenario.
 
-В обычном и критичном сценариях передавай критерии, область и точный diff или способ его получить. При полном аудите передавай текущий снимок без истории реализации и списка последних правок. Режим записи определяет задача.
+In the routine and critical scenarios, pass the criteria, the scope, and the exact diff or a way to obtain it. In a full audit, pass the current snapshot without the implementation history or a list of recent changes. The task determines the write mode.
 
-Если ты выполняешь работу как назначенный субагент, действуй по своей роли и не запускай общий цикл заново. При недоступности Task или вложенных вызовов следуй режиму работы из `AGENTS.md` и сообщи, что удалось делегировать.
+If you are working as an assigned subagent, act according to your role and do not restart the overall cycle. If Task or nested calls are unavailable, follow the working mode from `AGENTS.md` and report what you managed to delegate.

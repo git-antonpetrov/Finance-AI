@@ -1,12 +1,12 @@
 ---
 name: desktop-client
-description: Изменения оболочки Avalonia, локального Python sidecar, IPC и упаковки рабочей станции Finance AI.
+description: Changes to the Avalonia shell, the local Python sidecar, IPC, and packaging of the Finance AI workstation.
 ---
 
-# Рабочая станция администратора
+# Administrator workstation
 
-Оболочка Avalonia находится в `src/admin/client/frontend/desktop`, локальный Python API — в `src/admin/client/backend`, скрипты сборки — в `src/admin/client/scripts`. Сборку и проверку описывает `src/admin/client/README.md`.
+The Avalonia shell is in `src/admin/client/frontend/desktop`, the local Python API is in `src/admin/client/backend`, and the build scripts are in `src/admin/client/scripts`. `src/admin/client/README.md` describes building and verification.
 
-Выполняй операции через существующий локальный транспорт. Сохраняй привязку к 127.0.0.1, передачу порта из дочернего процесса и проверку X-Local-Secret на стороне Python. Секрет действует только в пределах запуска. Токены и настройки OCR остаются в sidecar. Проверяй завершение процессов при закрытии окна, загрузку, успешный ответ и отказ. Не выводи секреты в сообщениях и журналах.
+Perform operations through the existing local transport. Preserve binding to 127.0.0.1, passing the port from the child process, and the X-Local-Secret check on the Python side. The secret is valid only for the duration of a launch. Tokens and OCR settings stay in the sidecar. Check process termination when the window is closed, loading, a successful response, and a failure. Do not expose secrets in messages or logs.
 
-Для оболочки Avalonia запускай `dotnet build src/admin/client/frontend/desktop/FinancialAdmin.csproj -c Release` и `dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release`. Изменения транспорта проверяй также с собранным Python sidecar.
+For the Avalonia shell, run `dotnet build src/admin/client/frontend/desktop/FinancialAdmin.csproj -c Release` and `dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release`. Also check transport changes with the built Python sidecar.

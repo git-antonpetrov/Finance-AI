@@ -1,58 +1,58 @@
-# Агентская разработка
+# Agentic development
 
-[AGENTS.md](../../AGENTS.md) задаёт общие правила и критерии готовности. В [.agents/skills](../../.agents/skills) лежат предметные инструкции. Постоянные роли хранятся в [.codex/agents](../../.codex/agents) для Codex, [.cursor/agents](../../.cursor/agents) для Cursor и [.gemini/agents](../../.gemini/agents) для Antigravity. При изменении роли синхронизируй её описание и инструкции во всех трёх форматах. Личные настройки, черновики прогонов и секреты остаются вне общих инструкций.
+[AGENTS.md](../../AGENTS.md) sets the common rules and readiness criteria. [.agents/skills](../../.agents/skills) holds the subject instructions. Permanent roles are stored in [.codex/agents](../../.codex/agents) for Codex, [.cursor/agents](../../.cursor/agents) for Cursor, and [.gemini/agents](../../.gemini/agents) for Antigravity. When changing a role, synchronize its description and instructions in all three formats. Personal settings, run drafts, and secrets stay outside the common instructions.
 
-## Работа в разных средах
+## Working in different environments
 
-| Среда | Как подключается проект |
+| Environment | How the project is connected |
 | --- | --- |
-| Antigravity | Читает `AGENTS.md` и обнаруживает навыки в `.agents/skills`. Манифест [`.agents/agents.json`](../../.agents/agents.json) подключает роли из [`.gemini/agents`](../../.gemini/agents). Детали входов, прав и проверки описаны в [`.gemini/README.md`](../../.gemini/README.md). |
-| Codex | Читает `AGENTS.md` и обнаруживает навыки в `.agents/skills`. В доверенном проекте применяет [`.codex/config.toml`](../../.codex/config.toml) и загружает роли из [`.codex/agents`](../../.codex/agents). Детали описаны в [`.codex/README.md`](../../.codex/README.md). |
-| Cursor | Читает `AGENTS.md` и обнаруживает навыки в `.agents/skills`. [Правило проекта](../../.cursor/rules/project.mdc) подключает команды из [`.cursor/agents`](../../.cursor/agents). Вложенные вызовы требуют Cursor 2.5 или новее и доступа к Task в текущем режиме. Детали описаны в [`.cursor/README.md`](../../.cursor/README.md). |
-| Любая другая среда | Используй `AGENTS.md` как инструкцию проекта. Если навыки не обнаружены автоматически, открывай их по указанным в нём путям. |
+| Antigravity | Reads `AGENTS.md` and discovers skills in `.agents/skills`. The [`.agents/agents.json`](../../.agents/agents.json) manifest connects the roles from [`.gemini/agents`](../../.gemini/agents). Entry points, permissions, and verification are described in [`.gemini/README.md`](../../.gemini/README.md). |
+| Codex | Reads `AGENTS.md` and discovers skills in `.agents/skills`. In a trusted project, applies [`.codex/config.toml`](../../.codex/config.toml) and loads roles from [`.codex/agents`](../../.codex/agents). Details are in [`.codex/README.md`](../../.codex/README.md). |
+| Cursor | Reads `AGENTS.md` and discovers skills in `.agents/skills`. The [project rule](../../.cursor/rules/project.mdc) connects the teams from [`.cursor/agents`](../../.cursor/agents). Nested calls require Cursor 2.5 or later and access to Task in the current mode. Details are in [`.cursor/README.md`](../../.cursor/README.md). |
+| Any other environment | Use `AGENTS.md` as the project instruction. If skills are not discovered automatically, open them at the paths it lists. |
 
-Проектный навык стиля называется `finance-ai-code-style`. Персональный `code-style` может быть установлен на той же машине и использоваться в других проектах.
+The project style skill is called `finance-ai-code-style`. A personal `code-style` may be installed on the same machine and used in other projects.
 
-## Команда разработки
+## Development team
 
-Основной агент передаёт критерии задачи [`dev-lead`](../../.codex/agents/dev-lead.toml). Лид назначает одного исполнителя для задачи в одной области. Для межконтурной задачи он согласует контракт и владельцев общих файлов, запускает независимые части параллельно и проверяет стыки. Исполнители возвращают лиду изменения и результаты профильных проверок.
+The main agent passes the task criteria to [`dev-lead`](../../.codex/agents/dev-lead.toml). For a task in one area, the lead assigns one implementer. For a cross-area task, it agrees on the contract and the owners of shared files, runs independent parts in parallel, and checks the integration points. Implementers return their changes and the results of targeted checks to the lead.
 
-| Разработчик | Ответственность | Профильные навыки |
+| Developer | Responsibility | Relevant skills |
 | --- | --- | --- |
-| [`backend-developer`](../../.codex/agents/backend-developer.toml) | Python-рантайм агента и его инструменты, `src/admin/servers`, `src/admin/document_processing` и `src/connectors`. Серверный API, RAG, данные, банк, инвестиции, цифровой рубль и воркеры. | `ledger` для денежных операций, `service-boundaries` для контрактов, `security-baseline` и `pki-and-tls` для доверия и TLS. |
-| [`desktop-developer`](../../.codex/agents/desktop-developer.toml) | `src/admin/client`. Avalonia на .NET 10, IPC и локальный Python sidecar. | `desktop-client` для рабочего стола, `service-boundaries` для стыков с сервером, `security-baseline`, `pki-and-tls` и `secrets` по области изменения. |
-| [`platform-developer`](../../.codex/agents/platform-developer.toml) | Compose, Caddy, PKI, шлюзы, CI, скрипты эксплуатации и выпуска. | `security-baseline`, `pki-and-tls` и `secrets` для границ доверия, `deploy` и `local-run` для разных сред, `dependencies` для образов и пакетов. |
-| [`enclave-developer`](../../.codex/agents/enclave-developer.toml) | Манифест и шаблоны Gramine, сборка и запуск анклава, разрешения его файлов и сети, будущая аттестация. Сейчас используется `gramine-direct` на Linux с учебными данными. | `local-run` для запуска, `service-boundaries` для стыков, `security-baseline`, `pki-and-tls` и `secrets` для границы доверия. |
+| [`backend-developer`](../../.codex/agents/backend-developer.toml) | Python agent runtime and its tools, `src/admin/servers`, `src/admin/document_processing`, and `src/connectors`. Server API, RAG, data, banking, investments, digital ruble, and workers. | `ledger` for monetary operations, `service-boundaries` for contracts, `security-baseline` and `pki-and-tls` for trust and TLS. |
+| [`desktop-developer`](../../.codex/agents/desktop-developer.toml) | `src/admin/client`. Avalonia on .NET 10, IPC, and the local Python sidecar. | `desktop-client` for the desktop, `service-boundaries` for integration with the server, `security-baseline`, `pki-and-tls`, and `secrets` according to the area of change. |
+| [`platform-developer`](../../.codex/agents/platform-developer.toml) | Compose, Caddy, PKI, gateways, CI, and operations and release scripts. | `security-baseline`, `pki-and-tls`, and `secrets` for trust boundaries, `deploy` and `local-run` for the different environments, `dependencies` for images and packages. |
+| [`enclave-developer`](../../.codex/agents/enclave-developer.toml) | Gramine manifest and templates, building and launching the enclave, its file and network permissions, future attestation. `gramine-direct` on Linux with training data is currently used. | `local-run` for launch, `service-boundaries` for integration points, `security-baseline`, `pki-and-tls`, and `secrets` for the trust boundary. |
 
-При разработке рантайма и анклава лид согласует контракт запуска между `backend-developer` и `enclave-developer`. Настройки манифеста и доступа принадлежат `enclave-developer`. Изменения общего периметра и инфраструктуры платформы проходят через `platform-developer` с назначением одного владельца каждого общего файла.
+When the runtime and the enclave are developed together, the lead agrees on the launch contract between `backend-developer` and `enclave-developer`. Manifest and access settings belong to `enclave-developer`. Changes to the common perimeter and platform infrastructure go through `platform-developer`, with a single owner assigned to each shared file.
 
-Общие навыки разработки — `finance-ai-code-style` для кода и `testing` для применимых проверок. При изменении контракта или эксплуатации используют `docs-sync`. Общие файлы, тесты и списки зависимостей правит назначенный лидом владелец.
+The common development skills are `finance-ai-code-style` for code and `testing` for applicable checks. `docs-sync` is used when a contract or operations change. Shared files, tests, and dependency lists are edited by the owner the lead assigns.
 
-После завершения записи лид передаёт основному агенту итог, изменённые файлы, способ получить точный diff и фактические результаты проверок. Основной агент вызывает `qa-lead`. Если QA находит дефект реализации, основной агент возвращает его в `dev-lead` и передаёт исправленный результат на повторную проверку.
+After writing is finished, the lead gives the main agent the outcome, the changed files, a way to obtain the exact diff, and the actual check results. The main agent calls `qa-lead`. If QA finds an implementation defect, the main agent returns it to `dev-lead` and submits the corrected result for re-verification.
 
-## Команда QA
+## QA team
 
-Основной агент вызывает `qa-lead`. Лид определяет применимые проверки, запускает команды и распределяет независимую работу.
+The main agent calls `qa-lead`. The lead determines the applicable checks, runs commands, and distributes independent work.
 
-| Сотрудник QA | Ответственность |
+| QA member | Responsibility |
 | --- | --- |
-| `code-reviewer` | Проверяет контракты и регрессии. В обычной работе получает diff и требования. В полном аудите проверяет текущий снимок без истории реализации. |
-| `bank-auditor` | Проверяет банк, инвестиции и цифровой рубль, включая подтверждения, повторную отправку, сверку статуса и контракты. |
-| `security-auditor` | Проверяет периметр и доверие запросам, PKI/TLS и криптографию, обращение с секретами. |
-| `deploy-auditor` | Сверяет документацию, скрипты VPS, workflow выпуска и критерии готовности. |
-| `test-author` | Добавляет целевой регрессионный тест по подтверждённому пробелу, если задача разрешает запись. |
+| `code-reviewer` | Checks contracts and regressions. In regular work, receives the diff and requirements. In a full audit, checks the current snapshot without the implementation history. |
+| `bank-auditor` | Checks banking, investments, and the digital ruble, including confirmations, resubmission, status reconciliation, and contracts. |
+| `security-auditor` | Checks the perimeter and request trust, PKI/TLS and cryptography, and secret handling. |
+| `deploy-auditor` | Cross-checks documentation, VPS scripts, the release workflow, and readiness criteria. |
+| `test-author` | Adds a targeted regression test for a confirmed gap, if the task permits writing. |
 
-Лид назначает аудиторов по риску. При полном аудите он охватывает все области и при необходимости запускает сотрудников по очереди. Автор тестов подключается по конкретной находке. В пределах одного рабочего дерева лид разводит права записи по файлам и запускает итоговую проверку после окончания записи.
+The lead assigns auditors by risk. In a full audit it covers all areas and, if necessary, runs members one after another. The test author is brought in for a specific finding. Within one working tree, the lead separates write permissions by file and runs the final check after writing has finished.
 
-[Настройка Codex](../../.codex/config.toml) разрешает два уровня вложенности на механизме V1. Механизм V2 игнорирует параметр глубины. Фактическая параллельность зависит от среды. Если вложенные вызовы недоступны, лид выполняет доступную часть и сообщает, какие работы не делегировал.
+The [Codex configuration](../../.codex/config.toml) allows two levels of nesting on the V1 mechanism. The V2 mechanism ignores the depth parameter. Actual parallelism depends on the environment. If nested calls are unavailable, the lead performs the feasible part and reports which work it did not delegate.
 
-В Cursor у рецензента и трёх аудиторов включён `readonly`. В Codex нередактирование входит в инструкции этих ролей, а технические права наследуются от основной сессии. Для технической блокировки записи выбери режим только чтения в родительской сессии Codex. В Antigravity у `code-reviewer`, `bank-auditor`, `security-auditor` и `deploy-auditor` отключены инструменты записи и командной строки (`read_file`, `manage_task`, `search_web`, `send_message`), у `qa-lead` отключены `edit_file` и `write_file`, а ограничения на пути и `run_command` заданы инструкциями ролей; при недоступности `invoke_subagent` основной агент вызывает роли по плану лида и возвращает ему результаты для сводки. Проверки, которые создают кэш или артефакты, запускай в разрешённой изолированной среде, если исходное дерево должно остаться в режиме чтения. [Права субагентов Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents#approvals-and-sandbox-controls) · [Поля ролей Cursor](https://cursor.com/docs/subagents#configuration-fields) · [Субагенты Antigravity](https://antigravity.google/docs/subagents)
+In Cursor, `readonly` is enabled for the reviewer and the three auditors. In Codex, not editing is part of these roles' instructions, while technical permissions are inherited from the main session. To block writing technically, choose read-only mode in the parent Codex session. In Antigravity, `code-reviewer`, `bank-auditor`, `security-auditor`, and `deploy-auditor` have write and command line tools disabled (`read_file`, `manage_task`, `search_web`, `send_message`), `qa-lead` has `edit_file` and `write_file` disabled, and restrictions on paths and `run_command` are set by the role instructions; if `invoke_subagent` is unavailable, the main agent calls the roles according to the lead's plan and returns their results to it for the summary. Run checks that create caches or artifacts in a permitted isolated environment if the source tree must stay read-only. [Codex subagent permissions](https://learn.chatgpt.com/docs/agent-configuration/subagents#approvals-and-sandbox-controls) · [Cursor role fields](https://cursor.com/docs/subagents#configuration-fields) · [Antigravity subagents](https://antigravity.google/docs/subagents)
 
-## Примеры запросов
+## Example requests
 
-- Реализация на стыке. «Передай в `dev-lead` задачу, которая меняет ответ API и экран. Пусть лид согласует формат ответа и распределит работу между серверным и клиентским разработчиками. После интеграции передай результат в `qa-lead`».
-- Обычная правка. «Проверь изменение по обычному сценарию. Дай QA критерии задачи и точный diff».
-- Критичная правка. «Проверь риск изменения повторного исполнения перевода. Пусть QA подключит `bank-auditor` и прогонит проверки денежного контура».
-- Полный аудит. «Вызови `qa-lead` для полного аудита текущего дерева. Проверь без истории реализации. Команды с кэшем и артефактами запускай в изолированной среде, чтобы оставить исходное рабочее дерево в режиме чтения».
+- Implementation across a boundary. "Give `dev-lead` a task that changes an API response and a screen. Have the lead agree on the response format and divide the work between the server and client developers. After integration, pass the result to `qa-lead`."
+- Routine change. "Check the change using the routine scenario. Give QA the task criteria and the exact diff."
+- Critical change. "Check the risk of the change to repeated execution of a transfer. Have QA bring in `bank-auditor` and run the checks of the monetary area."
+- Full audit. "Call `qa-lead` for a full audit of the current tree. Check without the implementation history. Run commands that create caches and artifacts in an isolated environment to keep the source working tree read-only."
 
-Для проверки конфигурации открой новый чат Antigravity, Codex или Cursor в корне репозитория (передачу между Antigravity и Codex веди через общее рабочее дерево). Для пробного вызова разработки попроси `dev-lead` через профильного исполнителя проверить, где находится тест нужного контракта, в режиме чтения. Для пробного вызова QA попроси `qa-lead` через вложенного `code-reviewer` проверить инструкции проекта.
+To verify the configuration, open a new Antigravity, Codex, or Cursor chat in the repository root (hand over between Antigravity and Codex through the shared working tree). For a trial development call, ask `dev-lead` to use the relevant implementer to find, in read-only mode, where the test for a given contract is located. For a trial QA call, ask `qa-lead` to check the project instructions through a nested `code-reviewer`.

@@ -1,12 +1,12 @@
 ---
 name: pki-and-tls
-description: Выпуск сертификатов и TLS-клиенты Finance AI. Применять при правке src/pki, сертификатных томов, Caddy и подключения PostgreSQL, Redis или MinIO.
+description: Certificate issuance and TLS clients of Finance AI. Apply when editing src/pki, certificate volumes, Caddy, or PostgreSQL, Redis, or MinIO connections.
 ---
 
-# PKI и TLS
+# PKI and TLS
 
-Сверяй src/pki/bootstrap_pki.py, монтирования в docker-compose.yml, TLS-клиенты и части I и II docs/security/pki.md. Часть III описывает целевую аппаратную модель. root-ca выпускает материалы и завершается. Ключ корня шифруется с ROOT_CA_PASSPHRASE. Текущие сроки выпуска сверяют с конфигурацией эмитента.
+Check src/pki/bootstrap_pki.py, the mounts in docker-compose.yml, the TLS clients, and parts I and II of docs/security/pki.md. Part III describes the target hardware model. root-ca issues the materials and exits. The root key is encrypted with ROOT_CA_PASSPHRASE. Current validity periods are checked against the issuer configuration.
 
-Проследи выпуск, экспорт, монтирование и чтение каждого изменённого закрытого ключа. Публичный ca_public не содержит закрытых ключей. Ключ клиента администратора изолирован в admin_client_certs. JWT остаётся в admin_certs, у caddy-app отдельный edge_certs. Для caddy-rag выделен caddy_internal_certs, для rag-api выделен rag_api_certs. Сертификаты поиска по базе знаний выделены в agent_runtime_rag_certs. SSL_CERT_FILE для клиентов платформы указывает на её ca.crt.
+Trace the issuance, export, mounting, and reading of every changed private key. The public ca_public contains no private keys. The administrator client key is isolated in admin_client_certs. JWT stays in admin_certs, and caddy-app has a separate edge_certs. caddy_internal_certs is dedicated to caddy-rag, and rag_api_certs to rag-api. Knowledge base search certificates are placed in agent_runtime_rag_certs. SSL_CERT_FILE for platform clients points to the platform's ca.crt.
 
-Для клиента проверь доверенный CA, имя сервера, отсутствие перехода на открытое соединение и профили ошибок. Действующие сертификаты не перевыпускают без задания на ротацию. FORCE_REGENERATE может заменить выпущенные материалы. Обрабатывай хостовый certs/ по правилам выпуска и не переноси боевые ключи в рабочее дерево.
+For a client, check the trusted CA, the server name, the absence of a fallback to a plaintext connection, and the error profiles. Do not reissue valid certificates without a rotation task. FORCE_REGENERATE may replace issued materials. Handle the host certs/ according to the release rules and do not move production keys into the working tree.

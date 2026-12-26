@@ -1,4 +1,4 @@
 interface:
-  display_name: "Решения Visual Studio"
-  short_description: "Организация проектов и папок решений Visual Studio"
-  default_prompt: "Примени $visual-studio для синхронизации решений с деревом репозитория."
+  display_name: "Visual Studio Solutions"
+  short_description: "Organize Visual Studio solution projects and folders"
+  default_prompt: "Apply $visual-studio to synchronize the solutions with the repository tree."
