@@ -125,7 +125,7 @@ def registered_key(identity: WindowsIdentity) -> SigningKey:
 
 
 def hardware_key(
-    key_name: str,
+    key_name: str | None,
     require_biometrics: bool,
     cert_path: str | None,
     cert_pem: str | None,

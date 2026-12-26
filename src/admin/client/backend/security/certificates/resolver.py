@@ -31,11 +31,14 @@ def find_certificate_file(
         if sys.platform == "win32":
             appdata = os.getenv("APPDATA")
             if appdata:
+                candidates.append(os.path.join(appdata, "FinanceAI", "certs", fname))
                 candidates.append(os.path.join(appdata, "FinancialAgent", "certs", fname))
             localappdata = os.getenv("LOCALAPPDATA")
             if localappdata:
+                candidates.append(os.path.join(localappdata, "FinanceAI", "certs", fname))
                 candidates.append(os.path.join(localappdata, "FinancialAgent", "certs", fname))
         else:
+            candidates.append(os.path.expanduser(f"~/.finance-ai/certs/{fname}"))
             candidates.append(os.path.expanduser(f"~/.financial_agent/certs/{fname}"))
 
     for c in candidates:

@@ -2,7 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.pki.core.cert_issuer import admin_device_subject
+from src.pki.core.cert_issuer import admin_device_subject, sign_admin_device_certificate
 from src.pki.issue_admin_device import issue_admin_device
 from src.pki.renew_admin_device import CA_COMMON_NAME, RenewalError, RenewalIssuer, _RenewalSocket
 
@@ -67,6 +67,34 @@ def _initial_leaf(project_ca: RootCAEngine, key: rsa.RSAPrivateKey, monkeypatch:
     csr = _request(key).public_bytes(serialization.Encoding.DER)
     pem = issue_admin_device(csr, sha256(csr).hexdigest(), project_ca.data_dir)
     return x509.load_pem_x509_certificate(pem)
+
+
+@pytest.mark.parametrize("brand", ["Financial AI Agent", "Finance AI"])
+def test_renewal_preserves_profile_of_installed_authority(
+    workspace: tuple[RootCAEngine, Path, Path], monkeypatch: pytest.MonkeyPatch, brand: str,
+) -> None:
+    """Проверяет выпуск для старой станции после загрузки сохранённого ЦС каждого поколения."""
+    project_ca, private_dir, public_path = workspace
+    old_key = _new_key()
+    with monkeypatch.context() as setup:
+        setup.setattr("src.pki.renew_admin_device.CA_COMMON_NAME", f"{brand} Admin Device Renewal Authority")
+        RenewalIssuer(private_dir, public_path, project_ca.cert_path)
+    old = sign_admin_device_certificate(
+        old_key.public_key(), x509.random_serial_number() | (1 << 158), datetime.now(UTC),
+        project_ca.get_ca_cert(), project_ca.get_ca_private_key(), legacy=True,
+    )
+    signer = RenewalIssuer(private_dir, public_path, project_ca.cert_path)
+    request = _request(_new_key())
+    result = signer.renew(
+        old.public_bytes(serialization.Encoding.DER),
+        request.public_bytes(serialization.Encoding.PEM),
+        _proof(old_key, old, request),
+        now=old.not_valid_after_utc - timedelta(days=10),
+    )
+    issued = x509.load_pem_x509_certificate(result["certificate_pem"].encode("ascii"))
+    issued.verify_directly_issued_by(x509.load_pem_x509_certificate(public_path.read_bytes()))
+    assert issued.subject == admin_device_subject(legacy=brand == "Financial AI Agent")
+    assert issued.public_key() == request.public_key()
 
 
 def test_duplicate_signer_requests_and_restart_keep_one_successor(

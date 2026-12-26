@@ -108,7 +108,7 @@ cat >"$BUNDLE_DIR/finance-ai-admin.desktop" <<'EOF'
 Type=Application
 Version=1.0
 Name=Finance AI Admin
-Comment=Рабочая станция администратора Financial AI Agent
+Comment=Рабочая станция администратора Finance AI
 Exec=./FinancialAdmin
 Terminal=false
 Categories=Office;Finance;
@@ -146,7 +146,7 @@ if [[ "$INSTALLER" -eq 1 ]]; then
 Package: finance-ai-admin
 Version: $version
 Architecture: amd64
-Maintainer: Financial AI Agent <git-antonpetrov@users.noreply.github.com>
+Maintainer: Finance AI <git-antonpetrov@users.noreply.github.com>
 Depends: libc6, libstdc++6, libx11-6, libice6, libsm6, libfontconfig1, libxext6, libxrender1, libicu74 | libicu72 | libicu76 | libicu78
 Description: Finance AI Admin desktop client
 EOF

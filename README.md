@@ -1,4 +1,4 @@
-# Financial AI Agent
+# Finance AI
 
 Платформа финансового ИИ-агента с оркестрацией на LangGraph, базой знаний (RAG), обработкой документов, контуром защиты персональных данных и настольной рабочей станцией администратора.
 
@@ -26,7 +26,7 @@
 
 ### Visual Studio на Windows
 
-Через **Open a project or solution** открой [Financial-AI-Agent.slnx](Financial-AI-Agent.slnx) для всего репозитория или одно из [профильных решений](solutions/). Например, [Admin.Client.slnx](solutions/Admin.Client.slnx) объединяет клиент и его проверки. Оба представления используют одни и те же исходники и проекты. [Таблица охвата](docs/development/visual-studio.md) указывает рабочий каталог, зависимости и команды для каждой группы.
+Через **Open a project or solution** открой [Finance-AI.slnx](Finance-AI.slnx) для всего репозитория или одно из [профильных решений](solutions/). Например, [Admin.Client.slnx](solutions/Admin.Client.slnx) объединяет клиент и его проверки. Оба представления используют одни и те же исходники и проекты. [Таблица охвата](docs/development/visual-studio.md) указывает рабочий каталог, зависимости и команды для каждой группы.
 
 - Для `.slnx` нужна Visual Studio с поддержкой этого формата. Конфигурация для проверки — Visual Studio Enterprise 18.13.12514.329. Для `.csproj` нужны **.NET desktop development** и SDK .NET 10, для `.pyproj` — **Python development**.
 - Если проект помечен как несовместимый, посмотри причину в **Output** и проверь компоненты в Visual Studio Installer. Список доступных SDK показывает `dotnet --list-sdks`. Смешанные решения открывай в Visual Studio. В терминале и CI запускай `dotnet` для конкретного проекта.

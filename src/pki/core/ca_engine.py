@@ -22,8 +22,8 @@ class RootCAEngine:
     3. Корневой сертификат выпускается со сроком 10 лет и флагом CA=True.
     """
 
-    DEFAULT_COMMON_NAME = "Financial AI Agent Root Authority"
-    DEFAULT_ORG = "Financial AI Agent Core System"
+    DEFAULT_COMMON_NAME = "Finance AI Root Authority"
+    DEFAULT_ORG = "Finance AI Core System"
     DEFAULT_OU = "Zero-Trust PKI Security Architecture"
 
     def __init__(

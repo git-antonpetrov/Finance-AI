@@ -79,11 +79,12 @@ def _leaf(
     *,
     expires_in_days: int = 7,
     legacy_san: bool = False,
+    organization: str = "Finance AI Platform",
 ) -> x509.Certificate:
     """Выпускает удостоверение Windows с профилем действующего офлайн-выпуска."""
     subject = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Platform"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization),
         x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "admin_operator"),
         x509.NameAttribute(NameOID.COMMON_NAME, "superadmin-workstation"),
     ])
@@ -130,13 +131,14 @@ def _write_crl(path: Path, issuer: Issuer, revoked_serial: int | None = None) ->
 
 
 @pytest.fixture
-def flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RenewalFixture:
+def flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> RenewalFixture:
     """Подключает текущие JWT/CRL/Redis локально, оставляя только signer за тестовой границей."""
     root = _issuer("Test Platform Root Authority")
-    issuer = _issuer("Financial AI Agent Admin Device Renewal Authority", dedicated=True)
+    brand = getattr(request, "param", "Finance AI")
+    issuer = _issuer(f"{brand} Admin Device Renewal Authority", dedicated=True)
     old_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     new_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    old = _leaf(root, old_key.public_key())
+    old = _leaf(root, old_key.public_key(), organization=f"{brand} Platform")
     new = _leaf(issuer, new_key.public_key(), expires_in_days=89)
     ca_file, issuer_file, crl_file = (tmp_path / filename for filename in ("ca.crt", "renewal.crt", "ca.crl"))
     ca_file.write_text(_pem(root.cert), encoding="ascii")
@@ -177,8 +179,14 @@ def _headers(cert: x509.Certificate, *, amr: bool = True, role: security.Role = 
     }
 
 
-def test_route_returns_validated_successor_through_signed_admin_session(flow: RenewalFixture) -> None:
+@pytest.mark.parametrize("flow", ["Finance AI", "Financial AI Agent"], indirect=True)
+def test_route_returns_validated_successor_through_signed_admin_session(
+    flow: RenewalFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Возвращает только согласованные PEM из выделенного ЦС и передаёт DER самого Caddy."""
+    issuer_cn = flow.issuer.cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    allowed = [flow.root.cert.subject.rfc4514_string(), issuer_cn]
+    monkeypatch.setattr(security.settings, "ALLOWED_MTLS_ISSUERS", allowed)
     response = flow.client.post(_ENDPOINT, headers=_headers(flow.old), json=flow.request)
 
     assert response.status_code == 200, response.text

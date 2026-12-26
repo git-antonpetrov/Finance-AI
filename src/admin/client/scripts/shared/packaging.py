@@ -102,6 +102,7 @@ TEXT_SCAN_SUFFIXES: frozenset[str] = frozenset(
 )
 TEXT_SCAN_MAX_BYTES: int = 1 << 20
 FORBIDDEN_TEXT_MARKERS: tuple[str, ...] = (
+    "FINANCE_AI_ALLOW_TEST_BRIDGES",
     "FINANCIAL_AI_ALLOW_TEST_BRIDGES",
     "PRIVATE KEY-----",
 )

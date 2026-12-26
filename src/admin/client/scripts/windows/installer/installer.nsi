@@ -4,12 +4,13 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "x64.nsh"
 !define PRODUCT "Finance AI Admin"
-!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FinancialAIAdmin"
+!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FinanceAIAdmin"
+!define OLD_REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FinancialAIAdmin"
 !define MUI_ICON "${ICON_PATH}"
 !define MUI_UNICON "${ICON_PATH}"
 Name "${PRODUCT}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\FinancialAIAdmin"
+InstallDir "$LOCALAPPDATA\Programs\FinanceAIAdmin"
 InstallDirRegKey HKCU "${REGKEY}" "InstallLocation"
 ; Суммарный размер распакованных компонентов может превышать 2 ГиБ.
 SetCompressor zlib
@@ -17,7 +18,7 @@ VIProductVersion "0.2.0.0"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "Finance AI Admin Setup"
 VIAddVersionKey "FileVersion" "0.2.0"
-VIAddVersionKey "LegalCopyright" "Finance AI Agent"
+VIAddVersionKey "LegalCopyright" "Finance AI"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
@@ -34,10 +35,19 @@ Function .onInit
         MessageBox MB_ICONSTOP "Windows x64 required"
         Abort
     ${EndIf}
+    ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+    ${If} $0 == ""
+        ReadRegStr $0 HKCU "${OLD_REGKEY}" "InstallLocation"
+        ${If} $0 != ""
+            StrCpy $INSTDIR $0
+        ${EndIf}
+    ${EndIf}
 FunctionEnd
 
 LangString CloseClient ${LANG_RUSSIAN} "Закрой Finance AI Admin и повтори попытку."
 LangString CloseClient ${LANG_ENGLISH} "Close Finance AI Admin and try again."
+LangString RegistrationFailed ${LANG_RUSSIAN} "Не удалось зарегистрировать Finance AI Admin в Windows."
+LangString RegistrationFailed ${LANG_ENGLISH} "Could not register Finance AI Admin in Windows."
 
 ; Проверяет доступность целевого исполняемого файла до изменения установки.
 !macro CheckClosed EXE
@@ -76,6 +86,7 @@ Section
     ${EndIf}
     SetOutPath "$INSTDIR"
     Delete "$INSTDIR\admin-backend.exe"
+    ClearErrors
     WriteUninstaller "$INSTDIR\UninstallFinancialAdmin.exe"
     CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\FinancialAdmin.exe"
     WriteRegStr HKCU "${REGKEY}" "DisplayName" "${PRODUCT}"
@@ -85,6 +96,19 @@ Section
     WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\UninstallFinancialAdmin.exe"'
     WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
     WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
+    ReadRegStr $1 HKCU "${REGKEY}" "InstallLocation"
+    ReadRegStr $2 HKCU "${REGKEY}" "UninstallString"
+    ${If} ${Errors}
+    ${OrIf} $1 != $INSTDIR
+    ${OrIf} $2 != '"$INSTDIR\UninstallFinancialAdmin.exe"'
+        MessageBox MB_ICONSTOP "$(RegistrationFailed)" /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+    ReadRegStr $0 HKCU "${OLD_REGKEY}" "InstallLocation"
+    ${If} $0 == $INSTDIR
+        DeleteRegKey HKCU "${OLD_REGKEY}"
+    ${EndIf}
 SectionEnd
 
 Section "Uninstall"

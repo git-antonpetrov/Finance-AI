@@ -23,26 +23,27 @@ PROFILES = {
 }
 PYTHON_TYPE = "888888a0-9f3d-457c-b088-3a5042f75d52"
 DOTNET_EXTENSIONS = {".cs", ".xaml", ".axaml", ".ico"}
-PYTHON_PROJECT_NAMES = {
-    "Admin.Api": "Admin API",
-    "Admin.Backend": "Local Backend",
-    "Admin.Package": "Admin Package",
-    "Admin.Shared": "Shared Server Modules",
-    "Client.Scripts": "Client Build Scripts",
-    "Common": "Shared Libraries",
-    "Connectors": "Service Connectors",
-    "Documents": "Document Processing Pipeline",
-    "Pki": "Certificate Services",
-    "Rag.Api": "RAG API",
-    "Rag.Documents": "Document Worker",
-    "Rag.Engine": "RAG Engine",
-    "Rag.Vectors": "Vector Worker",
-    "Rag.Workers.Shared": "RAG Worker Shared",
-    "Runtime": "Agent Runtime Services",
-    "Solutions": "Solution Generator",
-    "Tests": "Python Tests",
-    "Tools": "Repository Tools",
-    "Workstation": "Workstation Tools",
+# Сохраняет имена и GUID проектов независимо от имени репозитория.
+PYTHON_PROJECTS = {
+    "Admin.Api": ("Admin API", "a69e2f3d-4ff6-5de5-975a-b23f0423cab2"),
+    "Admin.Backend": ("Local Backend", "6e01e1b2-5276-5588-bb08-0f148d877ec2"),
+    "Admin.Package": ("Admin Package", "8ab40652-493f-5b55-9fac-4bb9ccd78cf9"),
+    "Admin.Shared": ("Shared Server Modules", "9e52303f-aa09-5fad-b728-f8d7b58b7dd7"),
+    "Client.Scripts": ("Client Build Scripts", "b5b29419-3356-5c55-a4c8-5da18e10e748"),
+    "Common": ("Shared Libraries", "60cd0ace-7519-5d2e-ae32-c711e084e5d0"),
+    "Connectors": ("Service Connectors", "94f6d81c-53bc-5423-8889-bd0fa29aca88"),
+    "Documents": ("Document Processing Pipeline", "bbe147ee-f582-58dd-87a8-8ca265b55f5d"),
+    "Pki": ("Certificate Services", "05b4cdb3-0d80-5da1-a167-eab8db684c55"),
+    "Rag.Api": ("RAG API", "af04a5a3-cf98-5d2b-86ac-bd20015f0746"),
+    "Rag.Documents": ("Document Worker", "991fbc3a-9bba-538e-8277-6427adbd4199"),
+    "Rag.Engine": ("RAG Engine", "12784c5a-deaa-54d7-a0fe-e36558d2c836"),
+    "Rag.Vectors": ("Vector Worker", "d0e92b34-8ae7-5df9-9f13-db9880f6a958"),
+    "Rag.Workers.Shared": ("RAG Worker Shared", "efe6f509-cd71-5de2-a7b3-0ee25466998f"),
+    "Runtime": ("Agent Runtime Services", "3d4b2957-c37c-53c8-a3be-accae66eab31"),
+    "Solutions": ("Solution Generator", "d0ab2f42-3de7-5929-a59c-7666b9e7e550"),
+    "Tests": ("Python Tests", "dad6a15e-4858-568a-9517-9ff3847f65e1"),
+    "Tools": ("Repository Tools", "79e2cb27-37de-522b-84be-d4adbb9130fe"),
+    "Workstation": ("Workstation Tools", "baf516b5-7ee9-5fb4-a03d-97aa51096a85"),
 }
 
 
@@ -59,7 +60,8 @@ class Group(NamedTuple):
         """Возвращает путь к общему проекту от корня репозитория."""
         if self.kind == "csproj":
             return f"{self.source}/{self.name}.csproj"
-        return f"solutions/python/{PYTHON_PROJECT_NAMES.get(self.name, self.name)}.pyproj"
+        label = PYTHON_PROJECTS[self.name][0] if self.name in PYTHON_PROJECTS else self.name
+        return f"solutions/python/{label}.pyproj"
 
 
 def inventory() -> set[str]:
@@ -202,7 +204,9 @@ def project_directory(group: Group) -> PurePosixPath:
 
 def python_project_id(group: Group) -> uuid.UUID:
     """Связывает ProjectGuid и Id во всех решениях со стабильным именем группы."""
-    return uuid.uuid5(uuid.NAMESPACE_URL, "Financial-AI-Agent/" + group.name)
+    if group.name in PYTHON_PROJECTS:
+        return uuid.UUID(PYTHON_PROJECTS[group.name][1])
+    return uuid.uuid5(uuid.NAMESPACE_URL, "Finance-AI/" + group.name)
 
 
 def python_project(group: Group, paths: list[str]) -> str:
@@ -324,7 +328,7 @@ def generate(members: dict[Group, list[str]]) -> dict[str, str]:
         owner = owners.setdefault(display.casefold(), directory)
         if owner != directory:
             raise ValueError(f"Совпадают имена папок {display}: {owner} и {directory}")
-    outputs = {"Financial-AI-Agent.slnx": solution("", members)}
+    outputs = {"Finance-AI.slnx": solution("", members)}
     for profile, name in PROFILES.items():
         outputs[f"solutions/{name}.slnx"] = solution(profile, members)
     for group, paths in members.items():

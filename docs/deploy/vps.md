@@ -11,7 +11,7 @@ flowchart TD
     Operator["Оператор, интерактивный SSH"]
     Bootstrap["sudo bash scripts/deploy/bootstrap_host.sh"]
     Volume["LUKS2 aes-xts, ключ 512 бит<br/>/mnt/fin_agent_encrypted_volumes"]
-    Link["/opt/financial-ai-agent"]
+    Link["/opt/finance-ai"]
     Deploy["bash scripts/deploy/deploy_prod.sh"]
     Action["GitHub Action: CD Pipeline"]
     Stack["docker compose up --build"]
@@ -34,7 +34,7 @@ flowchart TD
 | `/mnt/fin_agent_encrypted_volumes` | Точка монтирования, режим `750`, группа `finagent` | подготовка |
 | `/mnt/fin_agent_encrypted_volumes/docker` | `data-root` Docker: базы, объекты, сертификаты | подготовка |
 | `/mnt/fin_agent_encrypted_volumes/app` | Клон репозитория | подготовка |
-| `/opt/financial-ai-agent` | Ссылка на клон | подготовка |
+| `/opt/finance-ai` | Ссылка на клон | подготовка |
 | `.env` | Секреты приложения, режим `0600` | `setup_env.py` |
 | `.secrets/initial_admin_password` | Первичный пароль администратора, режим `0600` | тот же скрипт |
 | `data/gcp-service-account.json` | Ключ учётной записи GCP, владелец `10001:10001` и режим `0400` (или группа `10001`, режим `0640`) | оператор |
@@ -53,7 +53,7 @@ flowchart TD
 sudo bash scripts/deploy/bootstrap_host.sh
 ```
 
-Скрипт ставит Docker, Compose, Buildx, Python 3, `cryptsetup` и `rsync`, останавливает Docker и вызывает `scripts/deploy/setup_volumes.sh`. Если `/opt/financial-ai-agent` уже является обычным каталогом, ссылка не подменяется. Тогда каталог нужно убрать вручную и создать ссылку командой, которую скрипт печатает.
+Скрипт ставит Docker, Compose, Buildx, Python 3, `cryptsetup` и `rsync`, останавливает Docker и вызывает `scripts/deploy/setup_volumes.sh`. Если `/opt/finance-ai` уже является обычным каталогом, ссылка не подменяется. Тогда каталог нужно убрать вручную и создать ссылку командой, которую скрипт печатает.
 
 При первой установке Docker на пустом хосте скрипт выбирает классическое хранилище Docker, чтобы образы и слои контейнеров располагались в каталоге Docker на LUKS. Перед первым выпуском проверь хранилище командой `docker info --format '{{.DockerRootDir}} {{.Driver}} {{json .DriverStatus}}'`. Если Docker был установлен заранее или подготовка прервалась после установки пакетов, проверь признак отдельного хранилища `io.containerd.snapshotter.v1`. При включённом отдельном хранилище выпуск остановится. На новом сервере до сборки или загрузки образов можно явно выбрать классическое хранилище через `features.containerd-snapshotter=false` в `/etc/docker/daemon.json` и перезапустить Docker. Смена драйвера на используемом сервере делает старые образы и контейнеры недоступными текущему драйверу. [Хранилище Docker Engine](https://docs.docker.com/engine/daemon/#daemon-data-directory)
 
@@ -61,7 +61,7 @@ sudo bash scripts/deploy/bootstrap_host.sh
 
 ```bash
 sudo install -D -o 10001 -g 10001 -m 0400 /path/to/gcp-service-account.json \
-  /opt/financial-ai-agent/data/gcp-service-account.json
+  /opt/finance-ai/data/gcp-service-account.json
 ```
 
 Без этого файла выпуск не стартует контейнеры. Для вызовов моделей укажи проект в `VERTEX_PROJECT` и обеспечь исходящий HTTPS-доступ к Google OAuth и Vertex AI. Владельцу ключа нужны разрешения на вызов моделей в выбранном проекте.
@@ -71,6 +71,8 @@ sudo install -D -o 10001 -g 10001 -m 0400 /path/to/gcp-service-account.json \
 ## 4. Каждый выпуск
 
 Перед переходом со старой версии выполни [проверки хранилищ и вывода из эксплуатации](../architecture/storage.md). Обычная пересборка контейнеров не удаляет данные прежней установки.
+
+На действующем сервере сохрани физический каталог клона, `.env` и имя проекта из `docker compose ls --all`. Если имя зависит от пути, закрепи его в `.env` через `COMPOSE_PROJECT_NAME`. На открытом томе проверь, что `/mnt/fin_agent_encrypted_volumes/app` содержит действующий клон. Если ссылка отсутствует, создай её командой `sudo ln -sT /mnt/fin_agent_encrypted_volumes/app /opt/finance-ai`. Сверь результат `realpath /opt/finance-ai` и оставь действующие ссылки до обновления [мониторинга](monitoring.md) и обработчика GitHub. Повторная подготовка диска для этого не требуется.
 
 Если в проекте ещё работают сети `admin_backend_net` и `rag_driver_net`, запланируй окно остановки. До смены ревизии выполни в каталоге действующего проекта `docker compose --profile connectors down --remove-orphans`. Старые сети занимают подсети новых мостов. Сохрани тома данных и сертификатов, не добавляй `-v`. После обновления запусти штатный выпуск и верни используемые профили.
 
@@ -103,11 +105,13 @@ Workflow принимает только `main` и ждёт успешного C
 Нужны секреты репозитория `VPS_HOST`, `VPS_SSH_KEY` (отдельный ключ развёртывания)
 и `VPS_KNOWN_HOSTS` (проверенная строка OpenSSH для Ed25519-ключа сервера).
 
-На VPS установи `scripts/deploy/deploy_github.sh` как `/usr/local/sbin/financial-ai-agent-github-deploy`
+Перед первым CD после переименования репозитория обнови установленный обработчик из проверенной ревизии и путь команды у действующего ключа. Обработчик обращается к `git-antonpetrov/Finance-AI` для получения коммита и проверки CI.
+
+На VPS установи `scripts/deploy/deploy_github.sh` как `/usr/local/sbin/finance-ai-github-deploy`
 с владельцем `root:root` и режимом 0755. После каждого изменения этого файла повтори установку:
 GitHub CD запускает установленную копию и сам её не обновляет. В `/root/.ssh/authorized_keys`
 добавь только публичный ключ развёртывания с префиксом
-`restrict,command="/usr/local/sbin/financial-ai-agent-github-deploy"`.
+`restrict,command="/usr/local/sbin/finance-ai-github-deploy"`.
 Команда `probe` через этот ключ проверяет подключение без деплоя. Обычный административный
 SSH-ключ в GitHub не загружается.
 
@@ -137,7 +141,7 @@ SSH-ключ в GitHub не загружается.
 После первого выпуска PKI вручную установи открытый `ca.crt` в «Доверенные корневые центры сертификации» текущего пользователя Windows. Перед установкой сравни SHA-256 файла из `Get-FileHash .\ca.crt -Algorithm SHA256` с `sha256sum ca.crt`, полученным от оператора VPS по доверенному SSH. При выпусках поверх того же корневого центра этот шаг повторять не требуется.
 
 1. В административном клиенте создай запрос на сертификат Windows и сохрани `admin-device.req`. Приложение покажет SHA-256 DER-запроса. Закрытый ключ создаётся в хранилище Windows как неэкспортируемый.
-2. Передай `admin-device.req` на VPS через настроенный SSH. В доверенной сессии из `/opt/financial-ai-agent` выполни команду, указав отпечаток, который показало приложение. Оператор сверяет отпечаток с ноутбуком до запуска выпуска.
+2. Передай `admin-device.req` на VPS через настроенный SSH. В доверенной сессии из `/opt/finance-ai` выполни команду, указав отпечаток, который показало приложение. Оператор сверяет отпечаток с ноутбуком до запуска выпуска.
 
    ```bash
    bash scripts/security/issue_admin_device_cert.sh SHA256_DER_CSR < admin-device.req > admin-device.cer
@@ -174,7 +178,7 @@ HTML с QR-кодом создаётся только при явном `--html`
 | Условие | Что сделать |
 | --- | --- |
 | Каталог Docker не на открытом LUKS | `sudo bash scripts/deploy/bootstrap_host.sh` или `sudo bash scripts/deploy/unlock_volumes.sh` |
-| Клон лежит не на том же томе | Работать из `/opt/financial-ai-agent` |
+| Клон лежит не на том же томе | Работать из `/opt/finance-ai` |
 | Нет `data/gcp-service-account.json`, права слишком широкие или нет чтения для `10001:10001` | Положить ключ с `sudo install -D -o 10001 -g 10001 -m 0400 ...` (или `gid=10001` и `0640`) и проходным каталогом `data/` |
 | Хостовый `*.key` в `certs/` имеет режим не `0600` | Исправить режим. Каталог после проверки удаляется: боевые сертификаты живут в томах Docker |
 | Контейнер не стал `healthy` за 180 секунд | `docker compose logs`. Код выхода выпуска — 1 |

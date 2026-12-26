@@ -39,6 +39,7 @@ def test_enrollment_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(security, "is_windows", lambda: True)
     monkeypatch.setattr(windows_profile, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert windows_profile.state_path() == tmp_path / "FinanceAI" / "enrollment" / "state.json"
     active = {"thumbprint": "A" * 40, "expires_at": "2030-01-01T00:00:00+00:00", "certificate_pem": "example"}
     request = {"request_id": "1" * 32, "csr_pem": "example", "csr_sha256": "2" * 64}
     profile = {"active": active, "renewal": {**request, "previous_sha256": "3" * 64}}

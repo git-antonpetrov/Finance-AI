@@ -32,16 +32,16 @@ PY
 
 ```bash
 docker compose ls
-project=financial-ai-agent
+project=finance-ai
 python3 -I -B scripts/monitoring/collect_metrics.py --project "$project"
 docker compose exec -T app-server python -c 'from src.admin.servers.app.services.monitoring.snapshot import read_snapshot; print(read_snapshot()[0])'
 ```
 
-Успех чтения даёт `ok`. На Windows для разовой проверки используется `python -X utf8 scripts/monitoring/collect_metrics.py --project financial-ai-agent`. Если отсутствует Linux `/proc`, недоступны загрузка CPU, потребление памяти, время работы и данные интерфейсов. Ёмкость диска и число процессоров относятся к хосту сборщика.
+Успех чтения даёт `ok`. На Windows для разовой проверки используется `python -X utf8 scripts/monitoring/collect_metrics.py --project finance-ai`. Если отсутствует Linux `/proc`, недоступны загрузка CPU, потребление памяти, время работы и данные интерфейсов. Ёмкость диска и число процессоров относятся к хосту сборщика.
 
 ## Автоматический сбор на Linux
 
-Для установки на [VPS](vps.md) проверь, что `/opt/financial-ai-agent` указывает на доверенный клон на открытом зашифрованном томе. Применяй команды только после успешной ручной проверки. Установку выполняет оператор хоста один раз, обновление unit-файлов требует повторной установки.
+Для установки на [VPS](vps.md) проверь, что `/opt/finance-ai` указывает на доверенный клон на открытом зашифрованном томе. Применяй команды только после успешной ручной проверки. Установку выполняет оператор хоста один раз, обновление unit-файлов требует повторной установки.
 
 ```bash
 install -m 0644 scripts/monitoring/systemd/financial-monitoring@.{service,timer} /etc/systemd/system/

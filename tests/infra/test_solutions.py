@@ -62,7 +62,7 @@ def test_nested_sources_have_one_owner_and_relative_links() -> None:
     assert project.findtext(".//{*}Compile/{*}Link") == "app.py"
     assert project.find(".//{*}StartupFile") is None
 
-    root = ET.fromstring(outputs["Financial-AI-Agent.slnx"])
+    root = ET.fromstring(outputs["Finance-AI.slnx"])
     client = ET.fromstring(outputs["solutions/Admin.Client.slnx"])
     assert sorted(item.get("Path") for item in root.iter("Project")) == [
         "solutions/python/Repository Tools.pyproj",
@@ -108,7 +108,7 @@ def test_solution_items_are_relative_to_each_solution() -> None:
     paths = {"solutions/coverage.csv", "solutions/guides/README.md"}
     for name, body in generate(assign([group], paths)).items():
         files = {node.get("Path") for node in ET.fromstring(body).iter("File")}
-        if name == "Financial-AI-Agent.slnx":
+        if name == "Finance-AI.slnx":
             assert files == paths | {".env", "data/gcp-service-account.json"}
         else:
             assert files == {"coverage.csv", "guides/README.md", "../.env", "../data/gcp-service-account.json"}
@@ -118,7 +118,7 @@ def test_pyproject_is_in_code_quality() -> None:
     """Проверяет размещение настроек Ruff в решении."""
     group = Group("Configuration", "pyproject.toml", "U", "items")
     outputs = generate(assign([group], {"pyproject.toml"}))
-    root = ET.fromstring(outputs["Financial-AI-Agent.slnx"])
+    root = ET.fromstring(outputs["Finance-AI.slnx"])
     assert root.find("Folder[@Name='/Configuration/Code Quality/']/File[@Path='pyproject.toml']") is not None
 
 
@@ -126,7 +126,7 @@ def test_skill_folder_preserves_acronyms() -> None:
     """Проверяет отображение сокращений в имени навыка."""
     group = Group("Automation", ".agents", "U", "items")
     outputs = generate(assign([group], {".agents/skills/pki-and-tls/SKILL.md"}))
-    root = ET.fromstring(outputs["Financial-AI-Agent.slnx"])
+    root = ET.fromstring(outputs["Finance-AI.slnx"])
     assert root.find("Folder[@Name='/Automation/AI Agents/Skills/PKI and TLS/']/File") is not None
 
 
@@ -143,7 +143,7 @@ def test_profile_preserves_source_hierarchy_and_acronyms() -> None:
     assert not outputs[group.project].endswith("\n")
     assert project.findtext(".//{*}Compile/{*}Link") == r"RAG\API\reader.py"
     assert project.find(".//{*}Compile").get("Include") == "..\\..\\" + module.replace("/", "\\")
-    for path in ("Financial-AI-Agent.slnx", "solutions/Admin.Client.slnx"):
+    for path in ("Finance-AI.slnx", "solutions/Admin.Client.slnx"):
         solution = ET.fromstring(outputs[path])
         folder = solution.find("Folder[@Name='/Source Code/Admin/Document Processing/']")
         assert [child.tag for child in folder] == ["File", "Project"]
@@ -172,7 +172,7 @@ def test_desktop_projects_keep_separate_resources() -> None:
     sample = Group("FinancialAdmin", "src/admin/client/frontend/sample", "CT", "csproj")
     files = {desktop.project, sample.project, f"{desktop.source}/Shell.axaml", f"{desktop.source}/packages.lock.json"}
     outputs = generate(assign([desktop, sample], files))
-    for solution in ("Financial-AI-Agent.slnx", "solutions/Admin.Client.slnx", "solutions/Tests.slnx"):
+    for solution in ("Finance-AI.slnx", "solutions/Admin.Client.slnx", "solutions/Tests.slnx"):
         root = ET.fromstring(outputs[solution])
         prefix = "../" if solution.startswith("solutions/") else ""
         for name, group in (("Desktop", desktop), ("Sample", sample)):

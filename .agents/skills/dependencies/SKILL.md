@@ -1,6 +1,6 @@
 ---
 name: dependencies
-description: Согласование прямых Python-зависимостей Financial-AI-Agent. Применять при правке requirements.txt, scripts/requirements.txt, образов и импорта новых библиотек.
+description: Согласование прямых Python-зависимостей Finance AI. Применять при правке requirements.txt, scripts/requirements.txt, образов и импорта новых библиотек.
 ---
 
 # Зависимости

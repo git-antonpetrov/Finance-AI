@@ -193,7 +193,7 @@ fi
 mkdir -p /etc/systemd/system/docker.service.d
 cat > /etc/systemd/system/fin-agent-storage.service <<EOF
 [Unit]
-Description=Проверяет, что том Financial AI Agent смонтирован
+Description=Проверяет, что том Finance AI смонтирован
 DefaultDependencies=no
 
 [Service]

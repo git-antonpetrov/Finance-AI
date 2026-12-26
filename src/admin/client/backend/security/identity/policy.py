@@ -11,17 +11,25 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID, NameOID
 from ...platforms import security as platform
 from .state import EnrollmentError
 
-_ROOT_NAME = "Financial AI Agent Root Authority"
-_RENEWAL_CA_NAME = "Financial AI Agent Admin Device Renewal Authority"
+# Ранее выпущенные сертификаты сохраняют подписанные имена до истечения срока.
+_BRANDS = ("Finance AI", "Financial AI Agent")
+_ROOT_NAMES = tuple(f"{brand} Root Authority" for brand in _BRANDS)
+_RENEWAL_CA_SUBJECTS = tuple(
+    x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"{brand} Admin Device Renewal Authority")])
+    for brand in _BRANDS
+)
 _WORKSTATION_NAME = "superadmin-workstation"
 _WORKSTATION_ROLE = "admin_operator"
-_WORKSTATION_SUBJECT = x509.Name(
-    [
-        x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Platform"),
-        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, _WORKSTATION_ROLE),
-        x509.NameAttribute(NameOID.COMMON_NAME, _WORKSTATION_NAME),
-    ]
+_WORKSTATION_SUBJECTS = tuple(
+    x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, f"{brand} Platform"),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, _WORKSTATION_ROLE),
+            x509.NameAttribute(NameOID.COMMON_NAME, _WORKSTATION_NAME),
+        ]
+    )
+    for brand in _BRANDS
 )
 _MAX_PEM_BYTES = 32 * 1024
 _RENEWAL_WINDOW = timedelta(days=15)
@@ -71,7 +79,7 @@ def _find_trusted_root(
             if fingerprint is not None and root.fingerprint(hashes.SHA256()).hex() != fingerprint:
                 continue
             names = root.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-            if len(names) != 1 or names[0].value != _ROOT_NAME:
+            if len(names) != 1 or names[0].value not in _ROOT_NAMES:
                 continue
             if not root.not_valid_before_utc <= now < root.not_valid_after_utc:
                 continue
@@ -83,7 +91,7 @@ def _find_trusted_root(
             return root
         except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm, x509.ExtensionNotFound):
             continue
-    raise EnrollmentError("Цепочка сертификата не соответствует доверенному центру Financial AI Agent в Windows.")
+    raise EnrollmentError("Цепочка сертификата не соответствует доверенному центру Finance AI в Windows.")
 
 
 def _validate_response(pem: str, csr: x509.CertificateSigningRequest) -> x509.Certificate:
@@ -120,15 +128,14 @@ def _validate_renewal_issuer(pem: str, fingerprint: str | None) -> x509.Certific
         if not isinstance(pem, str) or len(pem) > _MAX_PEM_BYTES:
             raise ValueError("invalid CA response")
         (issuer,) = x509.load_pem_x509_certificates(pem.encode("ascii"))
-        expected_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _RENEWAL_CA_NAME)])
         now = datetime.now(UTC)
         constraints = issuer.extensions.get_extension_for_class(x509.BasicConstraints)
         usage = issuer.extensions.get_extension_for_class(x509.KeyUsage)
         eku = issuer.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
         key = issuer.public_key()
         if (
-            issuer.subject != expected_name
-            or issuer.issuer != expected_name
+            issuer.subject not in _RENEWAL_CA_SUBJECTS
+            or issuer.issuer != issuer.subject
             or not issuer.not_valid_before_utc <= now < issuer.not_valid_after_utc
             or constraints.value != x509.BasicConstraints(ca=True, path_length=0)
             or not constraints.critical
@@ -157,7 +164,7 @@ def _verify_renewed_certificate(certificate: x509.Certificate, issuer: x509.Cert
         key = certificate.public_key()
         now = datetime.now(UTC)
         if (
-            certificate.subject != _WORKSTATION_SUBJECT
+            certificate.subject not in _WORKSTATION_SUBJECTS
             or constraints.value.ca
             or not constraints.critical
             or not usage.critical

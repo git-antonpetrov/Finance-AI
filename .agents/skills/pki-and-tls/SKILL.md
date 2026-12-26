@@ -1,6 +1,6 @@
 ---
 name: pki-and-tls
-description: Выпуск сертификатов и TLS-клиенты Financial-AI-Agent. Применять при правке src/pki, сертификатных томов, Caddy и подключения PostgreSQL, Redis или MinIO.
+description: Выпуск сертификатов и TLS-клиенты Finance AI. Применять при правке src/pki, сертификатных томов, Caddy и подключения PostgreSQL, Redis или MinIO.
 ---
 
 # PKI и TLS

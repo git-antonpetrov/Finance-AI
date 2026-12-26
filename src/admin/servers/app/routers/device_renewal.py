@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Annotated
 
+from cryptography.x509.oid import NameOID
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import ValidationError
 
@@ -12,7 +13,6 @@ from src.admin.servers.app.services import device_renewal as renewal_service
 from src.admin.servers.app.services.device_renewal import (
     CERTIFICATE_ERRORS,
     MAX_FRAME_BYTES,
-    RENEWAL_CA_CN,
     DeviceRenewalRequest,
     DeviceRenewalResponse,
 )
@@ -51,7 +51,8 @@ async def renew_admin_device_certificate(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Сервис продления сертификата недоступен") from exc
     predecessor = renewal_service.verify_predecessor(request, issuer, now)
     issuer_allowlist = security.settings.ALLOWED_MTLS_ISSUERS
-    issuer_names = {RENEWAL_CA_CN, issuer.subject.rfc4514_string()}
+    issuer_cn = issuer.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    issuer_names = {issuer_cn, issuer.subject.rfc4514_string()}
     if issuer_allowlist and issuer_names.isdisjoint(issuer_allowlist):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "ЦС продления не входит в ALLOWED_MTLS_ISSUERS")
 

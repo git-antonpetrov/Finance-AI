@@ -42,7 +42,7 @@ except ImportError:
     def generate_totp_secret() -> str:
         return base64.b32encode(secrets.token_bytes(20)).decode("utf-8").rstrip("=")
 
-    def get_totp_uri(secret: str, username: str = "admin", issuer: str = "Financial-AI-Agent") -> str:
+    def get_totp_uri(secret: str, username: str = "admin", issuer: str = "Finance AI") -> str:
         import urllib.parse
         enc_issuer = urllib.parse.quote(issuer)
         enc_user = urllib.parse.quote(username)
@@ -128,7 +128,7 @@ def save_html_qr(uri: str, secret: str, output_path: str = "admin_2fa_qr.html"):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Настройка 2FA: Financial-AI-Agent</title>
+    <title>Настройка 2FA: Finance AI</title>
     <style>
         body {{
             background: #0f0a1c;
@@ -258,7 +258,7 @@ def update_env_file(secret: str, env_path: str = ".env"):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Настройка 2FA (TOTP RFC 6238) для Financial-AI-Agent")
+    parser = argparse.ArgumentParser(description="Настройка 2FA (TOTP RFC 6238) для Finance AI")
     parser.add_argument("--new", action="store_true", help="Сгенерировать новый секретный ключ принудительно")
     parser.add_argument("--secret", type=str, default="", help="Использовать конкретный секретный Base32-ключ")
     parser.add_argument("--verify", type=str, default="", help="Проверить 6-значный код и завершить работу")
@@ -305,7 +305,7 @@ def main():
         print("[*] Обнаружен настроенный секрет в конфигурации (.env).")
         secret = env_secret
 
-    uri = get_totp_uri(secret, username="admin", issuer="Financial-AI-Agent")
+    uri = get_totp_uri(secret, username="admin", issuer="Finance AI")
 
     print("\n" + "=" * 60)
     print("      НАСТРОЙКА ДВУХФАКТОРНОЙ АУТЕНТИФИКАЦИИ (2FA TOTP)")

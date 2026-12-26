@@ -1,6 +1,6 @@
 ---
 name: qa-lead
-description: "Руководит проверкой Financial-AI-Agent. Вызывать после правки и для запрошенного ревью или полного аудита."
+description: "Руководит проверкой Finance AI. Вызывать после правки и для запрошенного ревью или полного аудита."
 model: inherit
 mainAgent: false
 subagent: true

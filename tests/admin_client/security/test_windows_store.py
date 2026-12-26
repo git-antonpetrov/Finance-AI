@@ -18,6 +18,7 @@ from src.admin.client.backend.platforms.windows import certificate_store, keys, 
 from src.admin.client.backend.platforms.windows import signing_key_resolver as windows_store
 from src.admin.client.backend.remote.session import RemoteAdminClient
 from src.admin.client.backend.security import mtls
+from src.admin.client.backend.security.certificates import find_root_ca_in_windows_store
 from src.admin.client.backend.security.identity import EnrollmentError, WindowsIdentity, enrollment
 from src.admin.client.backend.security.identity import state as storage
 from src.admin.client.backend.security.signing import signer as client_signer
@@ -32,10 +33,11 @@ def windows_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def authority() -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
+def authority(request: pytest.FixtureRequest) -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
     """Создаёт учебный корень с именем проекта и независимым ключом."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Financial AI Agent Root Authority")])
+    cn = getattr(request, "param", "Finance AI Root Authority")
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = datetime.now(UTC)
     cert = (
         x509.CertificateBuilder()
@@ -49,6 +51,17 @@ def authority() -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
         .sign(key, hashes.SHA256())
     )
     return key, cert
+
+
+@pytest.mark.parametrize("authority", ["Finance AI Root Authority", "Financial AI Agent Root Authority"], indirect=True)
+def test_project_root_lookup(monkeypatch: pytest.MonkeyPatch, authority: tuple) -> None:
+    """Находит оба поколения корневого центра без обращения к системному профилю."""
+    root = authority[1]
+    der = root.public_bytes(serialization.Encoding.DER)
+    monkeypatch.setattr(certificate_store, "_store_records", lambda store: iter([der]) if store == "ROOT" else iter([]))
+    found = find_root_ca_in_windows_store()
+    assert found is not None and found[1] == root
+    assert find_root_ca_in_windows_store("other root") is None
 
 
 def _device_csr() -> x509.CertificateSigningRequest:

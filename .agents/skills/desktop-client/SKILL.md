@@ -1,6 +1,6 @@
 ---
 name: desktop-client
-description: Изменения оболочки Avalonia, локального Python sidecar, IPC и упаковки рабочей станции Financial-AI-Agent.
+description: Изменения оболочки Avalonia, локального Python sidecar, IPC и упаковки рабочей станции Finance AI.
 ---
 
 # Рабочая станция администратора

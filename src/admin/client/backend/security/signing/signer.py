@@ -60,7 +60,7 @@ class ZeroTrustClientSigner:
         ca_cert_path: str | None = None,
         cert_pem: str | None = None,
         signing_scheme: str = "PSS",
-        hardware_key_name: str = "FinancialAI_Admin_TPM_Key",
+        hardware_key_name: str | None = None,
         require_biometrics: bool = False,
         windows_identity: WindowsIdentity | None = None,
     ) -> None:

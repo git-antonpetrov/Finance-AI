@@ -63,7 +63,7 @@ def signed_upload(client_keypair, client_x509_cert, root_ca_fixture, monkeypatch
             {
                 "X-Proxy-Secret": os.environ["PROXY_APP_SECRET"],
                 "X-Client-Cert-Verify": "SUCCESS",
-                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinancialAI",
+                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinanceAI",
                 "X-Client-Cert-Serial": serial,
             }
         )
@@ -188,7 +188,7 @@ def test_v2_origins_capability_header_and_rbac(
             {
                 "X-Proxy-Secret": os.environ["PROXY_APP_SECRET"],
                 "X-Client-Cert-Verify": "SUCCESS",
-                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinancialAI",
+                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinanceAI",
                 "X-Client-Cert-Serial": "100500",
             }
         )
@@ -305,7 +305,7 @@ def test_v2_finish_rbac_and_audit_dedup(
             {
                 "X-Proxy-Secret": os.environ["PROXY_APP_SECRET"],
                 "X-Client-Cert-Verify": "SUCCESS",
-                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinancialAI",
+                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinanceAI",
                 "X-Client-Cert-Serial": "100500",
             }
         )

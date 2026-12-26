@@ -35,8 +35,8 @@ def create_test_ca_and_client_cert(
     ca_name = x509.Name(
         [
             x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Root Authority"),
-            x509.NameAttribute(NameOID.COMMON_NAME, "Financial AI Agent Root CA"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Root Authority"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "Finance AI Root CA"),
         ]
     )
     now = datetime.datetime.now(datetime.UTC)
@@ -55,7 +55,7 @@ def create_test_ca_and_client_cert(
     cli_name = x509.Name(
         [
             x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Workstation"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Workstation"),
             x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, role),
             x509.NameAttribute(NameOID.COMMON_NAME, cn),
         ]

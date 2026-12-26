@@ -61,7 +61,7 @@ async def run_revocation_listener(redis_client_instance=None):
 
 
 def extract_cn_from_subject(subject: str | None) -> str | None:
-    """Извлекает Common Name (CN) из строки Subject сертификата (например, 'CN=admin-client,O=FinancialAI')."""
+    """Извлекает Common Name (CN) из строки Subject сертификата (например, 'CN=admin-client,O=FinanceAI')."""
     if not subject:
         return None
     match = re.search(r"(?:^|[\/,\s])CN\s*=\s*([^,\/]+)", subject, re.IGNORECASE)

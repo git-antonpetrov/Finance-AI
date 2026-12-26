@@ -722,7 +722,7 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
         этот диск уже является открытым LUKS-томом.
     """
     print("=" * 78)
-    print("    FINANCIAL AI AGENT — РАЗВЁРТЫВАНИЕ НА VPS")
+    print("    FINANCE AI — РАЗВЁРТЫВАНИЕ НА VPS")
     print("=" * 78)
 
     if not no_docker:

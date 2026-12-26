@@ -515,7 +515,7 @@ def test_pki_caddy_internal_and_agent_runtime_cert_isolation(pki_test_env):
     rag_runtime = x509.load_pem_x509_certificate((export_dir / "rag_runtime.crt").read_bytes())
     assert rag_runtime.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "agent-runtime-rag"
     assert rag_runtime.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)[0].value == (
-        "Financial AI RAG Reader"
+        "Finance AI RAG Reader"
     )
     assert ExtendedKeyUsageOID.CLIENT_AUTH in (
         rag_runtime.extensions.get_extension_for_oid(x509.ExtensionOID.EXTENDED_KEY_USAGE).value

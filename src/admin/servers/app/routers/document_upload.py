@@ -63,7 +63,7 @@ router = APIRouter(tags=["Загрузка документов"])
 
 _TIMESTAMP_WINDOW_SECONDS = 300
 _NONCE_TTL_SECONDS = 2 * _TIMESTAMP_WINDOW_SECONDS + 1
-_READER_ONLY_OUS = frozenset({"Financial AI RAG Reader"})
+_READER_ONLY_OUS = frozenset({"Finance AI RAG Reader", "Financial AI RAG Reader"})
 _READER_ONLY_CNS = frozenset({"rag-runtime", "agent-runtime-rag"})
 
 

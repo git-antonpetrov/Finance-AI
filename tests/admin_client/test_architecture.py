@@ -44,7 +44,7 @@ PLATFORM_LIBRARIES = frozenset(
     }
 )
 PLATFORM_MODULE_PREFIXES = ("platforms.windows", "platforms.macos", "platforms.linux")
-TEST_SWITCH_TOKENS = ("FINANCIAL_AI_ALLOW_TEST_BRIDGES", "isolated_backend")
+TEST_SWITCH_TOKENS = ("FINANCE_AI_ALLOW_TEST_BRIDGES", "FINANCIAL_AI_ALLOW_TEST_BRIDGES", "isolated_backend")
 
 CSHARP_HTTP_TRANSPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("new HttpClient", re.compile(r"\bnew\s+(?:System\.Net\.Http\.)?HttpClient\b")),
@@ -66,6 +66,7 @@ CSHARP_FORBIDDEN_UI_SYMBOLS: tuple[str, ...] = (
     "refresh_token",
     "Authorization",
     "Bearer",
+    "FINANCE_AI_ALLOW_TEST_BRIDGES",
     "FINANCIAL_AI_ALLOW_TEST_BRIDGES",
     "ApiStub",
     "isolated_backend",
@@ -590,7 +591,7 @@ def test_python_architecture_detects_test_switches(tmp_path: Path) -> None:
     """Обнаруживает тестовые переключатели в рабочем коде Python и в spec-файле сборки."""
     (tmp_path / "__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "bridge.py").write_text(
-        "import os\nENABLED = os.getenv('FINANCIAL_AI_ALLOW_TEST_BRIDGES') == '1'\n",
+        "import os\nENABLED = os.getenv('FINANCE_AI_ALLOW_TEST_BRIDGES') == '1'\n",
         encoding="utf-8",
     )
     spec = tmp_path / "admin-backend.spec"
@@ -600,7 +601,7 @@ def test_python_architecture_detects_test_switches(tmp_path: Path) -> None:
     report = _format_violations(violations)
     switch_violations = [item for item in violations if item.boundary == "python-no-test-switches"]
     assert len(switch_violations) == 2, report
-    assert "FINANCIAL_AI_ALLOW_TEST_BRIDGES" in report
+    assert "FINANCE_AI_ALLOW_TEST_BRIDGES" in report
     assert "isolated_backend" in report
 
 

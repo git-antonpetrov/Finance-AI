@@ -1,4 +1,4 @@
-# Antigravity в Financial-AI-Agent
+# Antigravity в Finance AI
 
 Конфигурация рассчитана на Antigravity App (`hub-2.36.0` / v2.36.0) и совместима с общей структурой обнаружения Antigravity (`.agents/` + `~/.gemini/config/`). Настройки Codex ([`.codex/`](../.codex/config.toml)) и Cursor ([`.cursor/`](../.cursor/README.md)) сохранены без изменений.
 
@@ -45,7 +45,7 @@ Antigravity App v2.36.0 поддерживает вложенную делега
 
 ## Как проверить настройку
 
-1. Открой корень `Financial-AI-Agent` как активный проект в Antigravity App (**Settings > Projects > Financial AI Agent > Customizations**).
+1. Открой корень `Finance-AI` как активный проект в Antigravity App (**Settings > Projects > Finance AI > Customizations**).
 2. Убедись, что отображаются:
    - **Rules:** `user_global` и проектный `AGENTS.md`.
    - **Skills:** 15 проектных навыков из `.agents/skills` и глобальные `code-style`, `tech-stack`, `test-writer`.

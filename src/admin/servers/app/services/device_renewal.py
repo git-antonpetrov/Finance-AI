@@ -22,7 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.admin.servers.app import security
 from src.admin.servers.shared.security.mtls import verify_client_certificate_revocation
 
-RENEWAL_CA_CN = "Financial AI Agent Admin Device Renewal Authority"
+_RENEWAL_CA_NAMES = frozenset({
+    "Finance AI Admin Device Renewal Authority",
+    "Financial AI Agent Admin Device Renewal Authority",
+})
 _RENEWAL_CA_PATH = "/run/admin-device-renewal-ca/ca.crt"
 _SOCKET_PATH = "/run/admin-device-renewal/issuer.sock"
 _TIMEOUT_SECONDS = 5.0
@@ -31,13 +34,14 @@ _MAX_CSR_BYTES = 16 * 1024
 _MAX_CERT_BASE64_BYTES = 12 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 CERTIFICATE_ERRORS = (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm, x509.ExtensionNotFound)
-_WORKSTATION_SUBJECT = x509.Name(
-    [
+_WORKSTATION_SUBJECTS = tuple(
+    x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Platform"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization),
         x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "admin_operator"),
         x509.NameAttribute(NameOID.COMMON_NAME, "superadmin-workstation"),
-    ]
+    ])
+    for organization in ("Finance AI Platform", "Financial AI Agent Platform")
 )
 _WORKSTATION_EXTENSIONS = frozenset(
     {
@@ -80,7 +84,7 @@ def _has_workstation_profile(cert: x509.Certificate, now: datetime) -> bool:
     """Отличает удостоверение Windows от остальных выданных клиентских сертификатов."""
     public_key = cert.public_key()
     if (
-        cert.subject != _WORKSTATION_SUBJECT
+        cert.subject not in _WORKSTATION_SUBJECTS
         or not _is_current(cert, now)
         or not isinstance(public_key, rsa.RSAPublicKey)
         or not 2048 <= public_key.key_size <= 4096
@@ -126,7 +130,8 @@ def load_renewal_ca(now: datetime) -> x509.Certificate:
     extended = issuer.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
     common_names = issuer.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
     if (
-        [attribute.value for attribute in common_names] != [RENEWAL_CA_CN]
+        len(common_names) != 1
+        or common_names[0].value not in _RENEWAL_CA_NAMES
         or not _is_current(issuer, now)
         or not basic.critical
         or not basic.value.ca
@@ -185,7 +190,7 @@ def get_rag_workstation_issuer(
     """Выбирает ЦС продления лишь для точного удостоверения, предъявленного в Caddy и X-Cert."""
     if not security.settings.REQUIRE_MTLS or not explicit_certificate:
         return None
-    if security.extract_cn_from_subject(identity.get("issuer")) != RENEWAL_CA_CN:
+    if security.extract_cn_from_subject(identity.get("issuer")) not in _RENEWAL_CA_NAMES:
         return None
     try:
         cert = _caddy_certificate(request, identity)

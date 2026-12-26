@@ -111,7 +111,7 @@ def send(
         env["SystemRoot"] = system_root
     try:
         with TemporaryDirectory() as temp:
-            ca_path = Path(temp) / "financial-ai-ca.crt"
+            ca_path = Path(temp) / "finance-ai-ca.crt"
             ca_path.write_text(identity.ca_pem, encoding="ascii")
             command = [
                 str(windows_system_binary("curl.exe")),

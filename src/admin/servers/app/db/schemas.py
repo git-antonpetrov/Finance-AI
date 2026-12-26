@@ -205,5 +205,5 @@ class TwoFactorPairResponse(BaseModel):
     secret: str = Field(..., description="Секретный ключ Base32 TOTP")
     provisioning_uri: str = Field(..., description="URI формата otpauth://totp/...")
     qr_svg: str = Field(..., description="Векторный SVG код для встраивания без CDN")
-    issuer: str = Field(default="Financial-AI-Agent", description="Эмитент токена")
+    issuer: str = Field(default="Finance AI", description="Эмитент токена")
     is_enrolled: bool = Field(default=False, description="Признак завершенности первичной настройки")

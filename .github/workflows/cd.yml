@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: financial-ai-agent-production-vps
+  group: finance-ai-production-vps
   cancel-in-progress: false
 
 jobs:

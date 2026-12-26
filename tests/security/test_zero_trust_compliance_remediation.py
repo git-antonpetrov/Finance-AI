@@ -164,7 +164,7 @@ def test_receipt_verification_intermediate_ca_and_expiration(pki_setup, tmp_path
     int_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     int_name = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "FinancialAI"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "FinanceAI"),
         x509.NameAttribute(NameOID.COMMON_NAME, "Enclave Intermediate CA"),
     ])
     now = datetime.datetime.now(datetime.timezone.utc)

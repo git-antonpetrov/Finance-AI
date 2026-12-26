@@ -32,7 +32,9 @@ def create_upload_client(
             signer,
             refresh_auth=refresh_auth,
         )
-        client.pending_dir = Path.home() / ".financial-ai-agent" / "pending-receipts"
+        current = Path.home() / ".finance-ai" / "pending-receipts"
+        previous = Path.home() / ".financial-ai-agent" / "pending-receipts"
+        client.pending_dir = previous if previous.is_dir() and not current.exists() else current
         return client
     except BaseException:
         session.close()

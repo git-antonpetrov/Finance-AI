@@ -73,8 +73,8 @@
   <Folder Name="/Automation/AI Agents/Skills/Documentation/">
     <File Path=".agents/skills/documentation/SKILL.md" />
   </Folder>
-  <Folder Name="/Automation/AI Agents/Skills/Financial AI Code Style/">
-    <File Path=".agents/skills/financial-ai-code-style/SKILL.md" />
+  <Folder Name="/Automation/AI Agents/Skills/Finance AI Code Style/">
+    <File Path=".agents/skills/finance-ai-code-style/SKILL.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Ledger/">
     <File Path=".agents/skills/ledger/SKILL.md" />

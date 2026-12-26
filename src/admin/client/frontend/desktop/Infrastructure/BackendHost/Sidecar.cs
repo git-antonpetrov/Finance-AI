@@ -9,7 +9,7 @@ namespace FinancialAdmin;
 /// <summary>Связывает время жизни sidecar и его дочерних процессов с окном клиента.</summary>
 internal sealed class Sidecar : IDisposable
 {
-    internal const string ApplicationId = "FinancialAI.Admin";
+    internal const string ApplicationId = "FinanceAI.Admin";
     private readonly WindowsJob? job;
     internal int ProcessId => process.Id;
     private readonly Process process;

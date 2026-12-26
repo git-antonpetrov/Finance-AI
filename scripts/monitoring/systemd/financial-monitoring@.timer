@@ -1,5 +1,5 @@
 [Unit]
-Description=Collect Financial AI diagnostics for %i every 30 seconds
+Description=Collect Finance AI diagnostics for %i every 30 seconds
 
 [Timer]
 OnCalendar=*-*-* *:*:00,30

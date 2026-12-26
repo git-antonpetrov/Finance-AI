@@ -33,7 +33,7 @@ def generate_totp_secret() -> str:
     return base64.b32encode(raw_bytes).decode("utf-8").rstrip("=")
 
 
-def get_totp_uri(secret: str, username: str = "admin", issuer: str = "Financial-AI-Agent") -> str:
+def get_totp_uri(secret: str, username: str = "admin", issuer: str = "Finance AI") -> str:
     """Формирует URI otpauth://totp/... для сканирования QR-кода в Google Authenticator / FreeOTP."""
     try:
         if pyotp is not None:

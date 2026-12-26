@@ -1,6 +1,6 @@
 # Проекты Visual Studio и внешние команды
 
-Открой [Financial-AI-Agent.slnx](../../Financial-AI-Agent.slnx) для всего репозитория или выбери один из [профилей](../../solutions/). В таблице C означает Admin.Client, S — Admin.Servers, D — DocumentProcessing, R — AgentRuntime, K — Connectors, P — Platform, U — Tools, T — Tests. Все строки входят в общее решение. Для файлов внутри нескольких каталогов действует самое точное совпадение пути из [реестра](../../solutions/coverage.csv). Например, файлы Java и сборка Office относятся к Workstation, хотя их путь начинается с scripts.
+Открой [Finance-AI.slnx](../../Finance-AI.slnx) для всего репозитория или выбери один из [профилей](../../solutions/). В таблице C означает Admin.Client, S — Admin.Servers, D — DocumentProcessing, R — AgentRuntime, K — Connectors, P — Platform, U — Tools, T — Tests. Все строки входят в общее решение. Для файлов внутри нескольких каталогов действует самое точное совпадение пути из [реестра](../../solutions/coverage.csv). Например, файлы Java и сборка Office относятся к Workstation, хотя их путь начинается с scripts.
 
 ## Навигация в Solution Explorer
 

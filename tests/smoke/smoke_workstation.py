@@ -104,7 +104,7 @@ def _exercise(client: requests.Session, base: str, root: Path) -> None:
     with client.get(base + "/ipc/events", params=cursor, stream=True, timeout=15) as stream:
         frame = next(line for line in stream.iter_lines() if line.startswith(b"data:"))
         assert json.loads(frame[5:]) == {"reset": True}
-    assert not (root / "financial_ai_admin_uploads" / job).exists()
+    assert not (root / "workstation" / "temp_uploads" / job).exists()
 
 
 def _probe(client: requests.Session, base: str, secret: str) -> int:

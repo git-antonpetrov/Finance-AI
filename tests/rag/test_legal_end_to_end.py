@@ -90,7 +90,7 @@ def legal_api(rag_system, queue, registry_sessions, client_keypair, client_x509_
                 "Authorization": f"Bearer {upload_token}",
                 "X-Proxy-Secret": os.environ["PROXY_APP_SECRET"],
                 "X-Client-Cert-Verify": "SUCCESS",
-                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinancialAI",
+                "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinanceAI",
                 "X-Client-Cert-Serial": "100500",
             }
         )

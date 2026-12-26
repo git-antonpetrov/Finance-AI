@@ -139,6 +139,7 @@ def test_write_manifest_and_verify_valid_bundle(tmp_path: Path) -> None:
         (".secrets/token", "TOK", ".secrets"),
         ("state.runtime-locks/lock", "LOCK", ".runtime-locks"),
         ("processor/runtime/secret.key", "KEY", ".key"),
+        ("config/settings.json", '{"flag": "FINANCE_AI_ALLOW_TEST_BRIDGES"}', "FINANCE_AI_ALLOW_TEST_BRIDGES"),
         ("config/settings.json", '{"flag": "FINANCIAL_AI_ALLOW_TEST_BRIDGES"}', "FINANCIAL_AI_ALLOW_TEST_BRIDGES"),
         ("config/leak.txt", "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n", "PRIVATE KEY-----"),
     ],
@@ -282,6 +283,7 @@ def test_admin_backend_spec_icon_processor_manifest_and_excludes() -> None:
     assert (REPO_ROOT / "src" / "admin" / "client" / icon_rel).is_file()
     assert "--processor-manifest" in spec_text
     assert "isolated_backend" not in spec_text
+    assert "FINANCE_AI_ALLOW_TEST_BRIDGES" not in spec_text
     assert "FINANCIAL_AI_ALLOW_TEST_BRIDGES" not in spec_text
     for excluded in ("'pdb'", "'unittest'", "'test'"):
         assert excluded in spec_text

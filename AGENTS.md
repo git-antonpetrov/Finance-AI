@@ -1,4 +1,4 @@
-# Инструкции для агентов Financial-AI-Agent
+# Инструкции для агентов Finance AI
 
 Этот файл задаёт общие правила для любой среды агентской разработки. Используй его вместе с навыками ниже и явными требованиями задачи. Пути в этом файле считаются от корня репозитория.
 
@@ -43,7 +43,7 @@
 | Когда | Навык |
 | --- | --- |
 | Ответы, объяснения, планы и отчёты пользователю | [response-style](.agents/skills/response-style/SKILL.md) |
-| Правка или ревью кода | [financial-ai-code-style](.agents/skills/financial-ai-code-style/SKILL.md) |
+| Правка или ревью кода | [finance-ai-code-style](.agents/skills/finance-ai-code-style/SKILL.md) |
 | Правка тестов или поведения, которое они проверяют | [testing](.agents/skills/testing/SKILL.md) |
 | Avalonia, C#, Python sidecar и их границы | [desktop-client](.agents/skills/desktop-client/SKILL.md) |
 | Решения Visual Studio, состав проектов, добавление, удаление или перенос отслеживаемых файлов | [visual-studio](.agents/skills/visual-studio/SKILL.md) |

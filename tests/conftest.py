@@ -1,7 +1,7 @@
 """
 tests/conftest.py
 
-Глобальная конфигурация Pytest для тестов Financial-AI-Agent.
+Глобальная конфигурация Pytest для тестов Finance AI.
 Настраивает тестовые криптографические ключи, сертификаты на диске и параметры окружения
 для соответствия модели Zero-Trust без использования небезопасных in-memory фолбэков в проде.
 """
@@ -33,9 +33,9 @@ _ca_key = rsa.generate_private_key(
 _now = datetime.datetime.now(datetime.timezone.utc)
 _ca_subject = x509.Name([
     x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Core"),
+    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Core"),
     x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Root Security Authority"),
-    x509.NameAttribute(NameOID.COMMON_NAME, "Financial AI Agent Root CA"),
+    x509.NameAttribute(NameOID.COMMON_NAME, "Finance AI Root CA"),
 ])
 _ca_cert = (
     x509.CertificateBuilder()
@@ -74,7 +74,7 @@ _ca_key_pem = _ca_key.private_bytes(
 _server_key = rsa.generate_private_key(65537, 2048, default_backend())
 _server_subject = x509.Name([
     x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Test"),
+    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Test"),
     x509.NameAttribute(NameOID.COMMON_NAME, "admin-server.test"),
 ])
 _server_cert = (
@@ -135,7 +135,7 @@ _DEFAULT_ENV = {
     "ADMIN_PASSWORD": "TestAdminPassword123!",
     "ADMIN_TOTP_SECRET": "JBSWY3DPEHPK3PXP",
     "POSTGRES_PASSWORD": "test_postgres_secret",
-    "FINANCIAL_AGENT_CERTS_CACHE_DIR": str(_certs_dir),
+    "FINANCE_AI_CERTS_CACHE_DIR": str(_certs_dir),
     "SSL_CERT_FILE": str(_certs_dir / "ca.crt"),
 }
 

@@ -39,7 +39,10 @@ else:
     from issue_admin_device import load_device_request, validate_device_request
 
 
-CA_COMMON_NAME = "Financial AI Agent Admin Device Renewal Authority"
+CA_COMMON_NAME = "Finance AI Admin Device Renewal Authority"
+_LEGACY_CA_SUBJECT = x509.Name([
+    x509.NameAttribute(NameOID.COMMON_NAME, "Financial AI Agent Admin Device Renewal Authority"),
+])
 PROOF_CONTEXT = b"FIAA-ADMIN-DEVICE-RENEWAL-V1\n"
 RENEWAL_WINDOW = timedelta(days=15)
 IPC_LIMIT = 64 * 1024
@@ -152,7 +155,7 @@ def _validate_predecessor(cert: x509.Certificate, ca: x509.Certificate, now: dat
     """Проверяет точный профиль Windows, действующую цепочку и окно продления."""
     pub = cert.public_key()
     if (
-        cert.subject != admin_device_subject()
+        cert.subject not in (admin_device_subject(), admin_device_subject(legacy=True))
         or not isinstance(pub, rsa.RSAPublicKey)
         or not 2048 <= pub.key_size <= 4096
         or pub.public_numbers().e != 65537
@@ -236,7 +239,11 @@ class RenewalIssuer:
                 if self._key_ca.not_valid_after_utc <= moment + RENEWAL_WINDOW:
                     raise RenewalError("unavailable")
                 serial = x509.random_serial_number() | (1 << 158)
-                successor = sign_admin_device_certificate(new_key, serial, moment, self._key_ca, self._key)
+                # Старый клиент требует точный DN станции при продлении через действующий ЦС.
+                successor = sign_admin_device_certificate(
+                    new_key, serial, moment, self._key_ca, self._key,
+                    legacy=self._key_ca.subject == _LEGACY_CA_SUBJECT,
+                )
                 pem = successor.public_bytes(serialization.Encoding.PEM).decode("ascii")
                 records.execute(
                     "INSERT INTO device_renewals VALUES (?, ?, ?, ?)",

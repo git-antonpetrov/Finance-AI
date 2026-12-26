@@ -1,9 +1,9 @@
 ---
-name: financial-ai-code-style
-description: Стиль исходного кода Financial-AI-Agent. Применять при написании, правке и ревью Python, TypeScript, JavaScript, Rust, SQL и скриптов. Описывает типизацию, русские докстринги, комментарии и проверки.
+name: finance-ai-code-style
+description: Стиль исходного кода Finance AI. Применять при написании, правке и ревью Python, TypeScript, JavaScript, Rust, SQL и скриптов. Описывает типизацию, русские докстринги, комментарии и проверки.
 ---
 
-# Стиль кода Financial-AI-Agent
+# Стиль кода Finance AI
 
 Основа — [личный навык code-style из AI Workspace](https://github.com/git-antonpetrov/AI-Workspace/blob/main/skills/code-skills/code-style/SKILL.md). Правила ниже учитывают языки и инструменты проекта.
 

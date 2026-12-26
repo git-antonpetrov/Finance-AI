@@ -119,10 +119,10 @@ def test_caddyfile_tls_and_mtls_configuration():
 
 def test_extract_cn_from_subject():
     """Проверяет корректность извлечения Common Name (CN) из Subject сертификата."""
-    assert extract_cn_from_subject("CN=admin-client,O=FinancialAI,C=RU") == "admin-client"
-    assert extract_cn_from_subject("/C=RU/O=FinancialAI/CN=desktop-operator") == "desktop-operator"
+    assert extract_cn_from_subject("CN=admin-client,O=FinanceAI,C=RU") == "admin-client"
+    assert extract_cn_from_subject("/C=RU/O=FinanceAI/CN=desktop-operator") == "desktop-operator"
     assert extract_cn_from_subject("CN=user.name@example.com") == "user.name@example.com"
-    assert extract_cn_from_subject("O=FinancialAI,OU=Dev") is None
+    assert extract_cn_from_subject("O=FinanceAI,OU=Dev") is None
     assert extract_cn_from_subject(None) is None
 
 
@@ -133,8 +133,8 @@ def test_parse_mtls_client_certificate():
         "headers": [
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
-            (b"x-client-cert-subject", b"CN=admin-client,O=FinancialAI,C=RU"),
-            (b"x-client-cert-issuer", b"CN=FinancialAI Internal Root CA,O=FinancialAI"),
+            (b"x-client-cert-subject", b"CN=admin-client,O=FinanceAI,C=RU"),
+            (b"x-client-cert-issuer", b"CN=FinanceAI Internal Root CA,O=FinanceAI"),
             (b"x-client-cert-serial", b"1001"),
             (b"x-client-cert-fingerprint", b"AABBCCDDEEFF"),
         ]
@@ -144,8 +144,8 @@ def test_parse_mtls_client_certificate():
 
     assert cert_info["verified"] is True
     assert cert_info["common_name"] == "admin-client"
-    assert cert_info["subject"] == "CN=admin-client,O=FinancialAI,C=RU"
-    assert cert_info["issuer"] == "CN=FinancialAI Internal Root CA,O=FinancialAI"
+    assert cert_info["subject"] == "CN=admin-client,O=FinanceAI,C=RU"
+    assert cert_info["issuer"] == "CN=FinanceAI Internal Root CA,O=FinanceAI"
     assert cert_info["serial"] == "1001"
     assert cert_info["fingerprint"] == "AABBCCDDEEFF"
     assert cert_info["is_present"] is True
@@ -208,7 +208,7 @@ def test_verify_mtls_strict_mode_allowed_subjects(monkeypatch):
         "headers": [
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
-            (b"x-client-cert-subject", b"CN=admin-client,O=FinancialAI"),
+            (b"x-client-cert-subject", b"CN=admin-client,O=FinanceAI"),
         ]
     }
     res = verify_mtls_client_certificate(Request(auth_scope))
@@ -221,7 +221,7 @@ def test_verify_mtls_strict_mode_allowed_subjects(monkeypatch):
         "headers": [
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
-            (b"x-client-cert-subject", b"CN=untrusted-client,O=FinancialAI"),
+            (b"x-client-cert-subject", b"CN=untrusted-client,O=FinanceAI"),
         ]
     }
     with pytest.raises(HTTPException) as exc_info:
@@ -234,7 +234,7 @@ def test_verify_mtls_strict_mode_allowed_subjects(monkeypatch):
         "headers": [
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
-            (b"x-client-cert-subject", b"CN=not-admin-client,O=FinancialAI"),
+            (b"x-client-cert-subject", b"CN=not-admin-client,O=FinanceAI"),
         ],
     }
     with pytest.raises(HTTPException) as embedded_error:
@@ -248,7 +248,7 @@ def test_verify_mtls_strict_mode_allowed_issuers(monkeypatch):
     """
     monkeypatch.setattr(settings, "REQUIRE_MTLS", True)
     monkeypatch.setattr(settings, "ALLOWED_MTLS_SUBJECTS", [])
-    monkeypatch.setattr(settings, "ALLOWED_MTLS_ISSUERS", ["FinancialAI Internal Root CA"])
+    monkeypatch.setattr(settings, "ALLOWED_MTLS_ISSUERS", ["FinanceAI Internal Root CA"])
 
     # 1. Доверенный эмитент -> Успех
     auth_scope = {
@@ -257,7 +257,7 @@ def test_verify_mtls_strict_mode_allowed_issuers(monkeypatch):
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
             (b"x-client-cert-subject", b"CN=admin-client"),
-            (b"x-client-cert-issuer", b"CN=FinancialAI Internal Root CA,O=FinancialAI"),
+            (b"x-client-cert-issuer", b"CN=FinanceAI Internal Root CA,O=FinanceAI"),
         ]
     }
     res = verify_mtls_client_certificate(Request(auth_scope))
@@ -284,7 +284,7 @@ def test_verify_mtls_strict_mode_allowed_issuers(monkeypatch):
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
             (b"x-client-cert-subject", b"CN=admin-client"),
-            (b"x-client-cert-issuer", b"CN=Not FinancialAI Internal Root CA,O=Other"),
+            (b"x-client-cert-issuer", b"CN=Not FinanceAI Internal Root CA,O=Other"),
         ],
     }
     with pytest.raises(HTTPException) as embedded_issuer_error:
@@ -315,8 +315,8 @@ def test_api_auth_mtls_status_endpoint(monkeypatch):
     headers = {
         "X-Proxy-Secret": os.environ["PROXY_APP_SECRET"],
         "X-Client-Cert-Verify": "SUCCESS",
-        "X-Client-Cert-Subject": "CN=admin-client,O=FinancialAI",
-        "X-Client-Cert-Issuer": "CN=FinancialAI Internal Root CA",
+        "X-Client-Cert-Subject": "CN=admin-client,O=FinanceAI",
+        "X-Client-Cert-Issuer": "CN=FinanceAI Internal Root CA",
         "X-Client-Cert-Serial": "20261005",
         "X-Client-Cert-Fingerprint": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
     }

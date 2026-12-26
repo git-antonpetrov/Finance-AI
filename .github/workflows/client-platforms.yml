@@ -60,7 +60,7 @@ jobs:
           plist="$app/Contents/Info.plist"
           plutil -create xml1 "$plist"
           plutil -insert CFBundleExecutable -string FinancialAdmin.Smoke "$plist"
-          plutil -insert CFBundleIdentifier -string org.financialai.admin.smoke "$plist"
+          plutil -insert CFBundleIdentifier -string org.financeai.admin.smoke "$plist"
           plutil -insert CFBundlePackageType -string APPL "$plist"
           codesign --force --deep --sign - "$app"
           codesign --verify --strict --deep "$app"

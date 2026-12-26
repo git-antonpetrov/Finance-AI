@@ -20,7 +20,11 @@ def root_path() -> Path:
         parent = Path(os.environ.get("PROGRAMDATA", "C:/ProgramData"))
     else:
         parent = Path("/Library/Application Support" if sys.platform == "darwin" else "/var/lib")
-    return Path(os.environ.get("FAA_WORKSTATION_ROOT", parent / "Financial-AI-Agent" / "workstation")).resolve()
+    if "FAA_WORKSTATION_ROOT" in os.environ:
+        return Path(os.environ["FAA_WORKSTATION_ROOT"]).resolve()
+    current = parent / "Finance-AI" / "workstation"
+    previous = parent / "Financial-AI-Agent" / "workstation"
+    return (previous if previous.is_dir() and not current.exists() else current).resolve()
 
 
 def _defaults() -> dict:

@@ -48,7 +48,7 @@ def root_ca_fixture():
     ca_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "FinancialAI"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "FinanceAI"),
         x509.NameAttribute(NameOID.COMMON_NAME, "Zero-Trust Root CA"),
     ])
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -90,7 +90,7 @@ def client_x509_cert(client_keypair, root_ca_fixture):
     ca_priv, ca_cert, _ = root_ca_fixture
     subject = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "FinancialAI"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "FinanceAI"),
         x509.NameAttribute(NameOID.COMMON_NAME, "superadmin-workstation"),
     ])
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -199,7 +199,7 @@ def test_mtls_blocks_revoked_certificate():
         "headers": [
             (b"x-proxy-secret", os.environ["PROXY_APP_SECRET"].encode()),
             (b"x-client-cert-verify", b"SUCCESS"),
-            (b"x-client-cert-subject", b"CN=superadmin-workstation,O=FinancialAI"),
+            (b"x-client-cert-subject", b"CN=superadmin-workstation,O=FinanceAI"),
             (b"x-client-cert-serial", revoked_serial.encode("utf-8")),
         ]
     }

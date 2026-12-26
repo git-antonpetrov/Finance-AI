@@ -1,6 +1,7 @@
 """Проверяет выбор платформы и безопасный запуск без аппаратных ключей."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -44,6 +45,21 @@ def test_windows_without_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(requests.exceptions.SSLError, match="TPM"):
         schannel.send(requests.Request("GET", "https://example.invalid/").prepare(),
                        WindowsIdentity("A" * 40, "", "", ""), 1.0)
+
+
+def test_default_tpm_key_reuses_existing_container() -> None:
+    """Проверяет выбор прежнего контейнера только при отсутствии нового ключа по умолчанию."""
+    open_key = Mock(side_effect=[0x80090016, 0])
+    assert tpm._open_signing_key(None, open_key) == ("FinancialAI_Admin_TPM_Key", 0)
+    assert [call.args[0] for call in open_key.call_args_list] == [
+        "FinanceAI_Admin_TPM_Key", "FinancialAI_Admin_TPM_Key",
+    ]
+    open_key = Mock(return_value=0x80090016)
+    assert tpm._open_signing_key("custom", open_key) == ("custom", 0x80090016)
+    open_key.assert_called_once_with("custom")
+    open_key = Mock(return_value=5)
+    assert tpm._open_signing_key(None, open_key) == ("FinanceAI_Admin_TPM_Key", 5)
+    open_key.assert_called_once_with("FinanceAI_Admin_TPM_Key")
 
 
 def test_hardware_rsa_lengths() -> None:

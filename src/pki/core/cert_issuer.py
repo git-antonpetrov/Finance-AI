@@ -17,11 +17,12 @@ ADMIN_CLIENT_ROLE = "admin_operator"
 ADMIN_DEVICE_VALIDITY_DAYS = 90
 
 
-def admin_device_subject() -> x509.Name:
-    """Возвращает фиксированный субъект сертификата рабочей станции администратора."""
+def admin_device_subject(*, legacy: bool = False) -> x509.Name:
+    """Возвращает профиль станции для выпуска или проверки уже выданного сертификата."""
+    organization = "Financial AI Agent Platform" if legacy else "Finance AI Platform"
     return x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Platform"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization),
         x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ADMIN_CLIENT_ROLE),
         x509.NameAttribute(NameOID.COMMON_NAME, ADMIN_CLIENT_COMMON_NAME),
     ])
@@ -48,12 +49,14 @@ def sign_admin_device_certificate(
     now: datetime.datetime,
     ca_cert: x509.Certificate,
     ca_key: rsa.RSAPrivateKey,
+    *,
+    legacy: bool = False,
 ) -> x509.Certificate:
     """Выпускает ClientAuth для рабочего места без права подписывать сертификаты."""
     expires_at = min(ca_cert.not_valid_after_utc, now + datetime.timedelta(days=ADMIN_DEVICE_VALIDITY_DAYS))
     return (
         x509.CertificateBuilder()
-        .subject_name(admin_device_subject())
+        .subject_name(admin_device_subject(legacy=legacy))
         .issuer_name(ca_cert.subject)
         .public_key(public_key)
         .serial_number(serial_number)
@@ -111,7 +114,7 @@ class CertificateIssuer:
         subject = x509.Name(
             [
                 x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI Agent Platform"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Platform"),
                 x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, role),
                 x509.NameAttribute(NameOID.COMMON_NAME, common_name),
             ]

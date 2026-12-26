@@ -81,13 +81,16 @@ def find_root_ca_in_windows_store(
     """
     Ищет доверенный корневой сертификат Root CA в системном хранилище Windows 'ROOT'.
     """
-    target_cn = expected_issuer_cn or "Financial AI Agent Root CA"
-    result = find_cert_in_windows_store(store_name="ROOT", subject_cn=target_cn, is_ca=True)
-    if result:
-        return result
-
-    if not expected_issuer_cn:
-        result = find_cert_in_windows_store(store_name="ROOT", subject_cn="Root CA", is_ca=True)
+    defaults = (
+        "Finance AI Root Authority",
+        "Financial AI Agent Root Authority",
+        "Finance AI Root CA",
+        "Financial AI Agent Root CA",
+        "Root CA",
+    )
+    names = (expected_issuer_cn,) if expected_issuer_cn else defaults
+    for name in names:
+        result = find_cert_in_windows_store(store_name="ROOT", subject_cn=name, is_ca=True)
         if result:
             return result
     return None
@@ -110,6 +113,7 @@ def find_client_cert_in_windows_store(
         else [
             "superadmin-workstation",
             "admin_client",
+            "Finance AI Workstation",
             "Financial AI Agent Workstation",
             "admin_operator",
         ]
@@ -125,23 +129,22 @@ def find_client_cert_in_windows_store(
 
 def export_windows_cert_to_cache(pem_data: str, filename: str) -> str:
     """
-    Сохраняет PEM-сертификат в защищенную локальную директорию кэша (%LOCALAPPDATA%/FinancialAgent/certs/).
+    Сохраняет PEM-сертификат в защищенную локальную директорию кэша (%LOCALAPPDATA%/FinanceAI/certs/).
     Возвращает абсолютный путь к файлу сертификата на диске для requests / caddy.
     """
-    custom_cache = os.getenv("FINANCIAL_AGENT_CERTS_CACHE_DIR")
+    custom_cache = os.getenv("FINANCE_AI_CERTS_CACHE_DIR") or os.getenv("FINANCIAL_AGENT_CERTS_CACHE_DIR")
     if custom_cache:
         cache_dir = custom_cache
     elif sys.platform == "win32":
         base_dir = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or tempfile.gettempdir()
-        cache_dir = os.path.join(base_dir, "FinancialAgent", "certs")
+        cache_dir = os.path.join(base_dir, "FinanceAI", "certs")
     else:
-        base_dir = os.path.expanduser("~/.financial_agent")
-        cache_dir = os.path.join(base_dir, "FinancialAgent", "certs")
+        cache_dir = os.path.expanduser("~/.finance-ai/certs")
 
     try:
         os.makedirs(cache_dir, exist_ok=True)
     except OSError:
-        cache_dir = os.path.join(tempfile.gettempdir(), "FinancialAgent", "certs")
+        cache_dir = os.path.join(tempfile.gettempdir(), "FinanceAI", "certs")
         os.makedirs(cache_dir, exist_ok=True)
 
     target_path = os.path.join(cache_dir, filename)

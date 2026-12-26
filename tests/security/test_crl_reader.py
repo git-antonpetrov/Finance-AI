@@ -62,7 +62,7 @@ def _material(tmp_path: Path, serials: list[int], forged: bool = False) -> tuple
     tmp_path.mkdir(parents=True, exist_ok=True)
     root_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     signer = rsa.generate_private_key(public_exponent=65537, key_size=2048) if forged else root_key
-    name = _identity("Financial AI Root CA")
+    name = _identity("Finance AI Root CA")
     crl_path = tmp_path / "ca.crl"
     ca_path = tmp_path / "ca.crt"
     _write_crl(crl_path, name, signer, serials)

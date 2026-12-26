@@ -117,6 +117,14 @@ def restrict_private_key_permissions(root: Path) -> None:
             os.chmod(key_path, 0o600)
 
 
+# Сохраняет выданные пары до плановой ротации при смене названия платформы.
+_LEGACY_ROLES = {
+    "Finance AI RAG Receipt Signer": "Financial AI RAG Receipt Signer",
+    "Finance AI Knowledge Driver": "Financial AI Knowledge Driver",
+    "Finance AI RAG Reader": "Financial AI RAG Reader",
+}
+
+
 def _certificate_subject_matches(
     certificate: x509.Certificate,
     common_name: str,
@@ -127,7 +135,7 @@ def _certificate_subject_matches(
     ou_attrs = certificate.subject.get_attributes_for_oid(x509.NameOID.ORGANIZATIONAL_UNIT_NAME)
     present_cns = {str(attr.value) for attr in cn_attrs}
     present_ous = {str(attr.value) for attr in ou_attrs}
-    return common_name in present_cns and role in present_ous
+    return common_name in present_cns and (role in present_ous or _LEGACY_ROLES.get(role) in present_ous)
 
 
 # uid:gid процессов, которые читают ключ со своего тома.
@@ -585,7 +593,7 @@ def bootstrap_pki(
             "cert_filename": "rag_api.crt",
             "key_filename": "rag_api.key",
             "cn": "rag-api",
-            "role": "Financial AI RAG Receipt Signer",
+            "role": "Finance AI RAG Receipt Signer",
             "san_dns": ["rag-api"],
             "is_server": True,
             "is_client": False,
@@ -597,7 +605,7 @@ def bootstrap_pki(
             "cert_filename": "rag_driver.crt",
             "key_filename": "rag_driver.key",
             "cn": "rag-driver",
-            "role": "Financial AI Knowledge Driver",
+            "role": "Finance AI Knowledge Driver",
             "san_dns": ["rag-driver"],
             "is_server": False,
             "is_client": True,
@@ -608,7 +616,7 @@ def bootstrap_pki(
             "cert_filename": "rag_runtime.crt",
             "key_filename": "rag_runtime.key",
             "cn": "agent-runtime-rag",
-            "role": "Financial AI RAG Reader",
+            "role": "Finance AI RAG Reader",
             "san_dns": ["agent-runtime-rag", "localhost"],
             "san_ip": ["127.0.0.1"],
             "is_server": False,

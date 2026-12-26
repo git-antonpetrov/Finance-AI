@@ -1,6 +1,6 @@
 """
 tests/e2e/conftest.py
-Global Shared Fixtures and Runner Configuration for Financial-AI-Agent E2E Test Suite.
+Global Shared Fixtures and Runner Configuration for Finance AI E2E Test Suite.
 Implements Zero-Trust cryptography, in-memory databases, and strict test timeout controls.
 """
 
@@ -151,8 +151,8 @@ def pki_ca_authority():
     now = datetime.datetime.now(datetime.timezone.utc)
     ca_subject = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI E2E Authority"),
-        x509.NameAttribute(NameOID.COMMON_NAME, "Financial AI E2E Root CA"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI E2E Authority"),
+        x509.NameAttribute(NameOID.COMMON_NAME, "Finance AI E2E Root CA"),
     ])
     ca_cert = (
         x509.CertificateBuilder()
@@ -220,7 +220,7 @@ def cert_factory(pki_ca_authority):
         now = datetime.datetime.now(datetime.timezone.utc)
         subject = x509.Name([
             x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Financial AI E2E Entity"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI E2E Entity"),
             x509.NameAttribute(NameOID.COMMON_NAME, common_name),
         ])
         issuer = subject if self_signed else ca_subject

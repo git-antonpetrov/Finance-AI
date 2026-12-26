@@ -257,7 +257,7 @@ async def pair_2fa(
         action="AUTH_2FA_PAIR_PROVISIONED",
         status="SUCCESS",
         actor_ip=client_ip,
-        details={"issuer": "Financial-AI-Agent", "initial_enrollment": not is_enrolled},
+        details={"issuer": "Finance AI", "initial_enrollment": not is_enrolled},
     )
 
     return schemas.TwoFactorPairResponse(
@@ -265,7 +265,7 @@ async def pair_2fa(
         secret=secret,
         provisioning_uri=uri,
         qr_svg=qr_svg,
-        issuer="Financial-AI-Agent",
+        issuer="Finance AI",
         is_enrolled=is_enrolled,
     )
 
@@ -309,7 +309,7 @@ async def get_2fa_setup(
     return {
         "secret": secret,
         "provisioning_uri": uri,
-        "issuer": "Financial-AI-Agent",
+        "issuer": "Finance AI",
         "qr_svg": qr_svg,
         "is_configured": is_configured,
     }
@@ -332,7 +332,7 @@ async def setup_2fa(
     return {
         "secret": new_secret,
         "provisioning_uri": uri,
-        "issuer": "Financial-AI-Agent",
+        "issuer": "Finance AI",
         "qr_svg": qr_svg,
         "is_configured": False,
     }

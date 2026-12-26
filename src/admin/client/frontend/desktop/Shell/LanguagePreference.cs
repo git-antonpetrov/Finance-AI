@@ -11,7 +11,9 @@ internal static class LanguagePreference
         if (!Path.IsPathFullyQualified(folder ?? ""))
             folder = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         if (string.IsNullOrEmpty(folder)) throw new IOException();
-        return Path.Combine(folder, "Financial-AI-Agent", "desktop", "language");
+        var current = Path.Combine(folder, "Finance-AI", "desktop", "language");
+        var previous = Path.Combine(folder, "Financial-AI-Agent", "desktop", "language");
+        return File.Exists(current) || !File.Exists(previous) ? current : previous;
     }
 
     internal static bool Read()

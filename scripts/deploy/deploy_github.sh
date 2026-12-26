@@ -14,8 +14,8 @@ if [[ ! "$revision" =~ ^[a-f0-9]{40}$ ]]; then
     exit 64
 fi
 
-repository=git-antonpetrov/Financial-AI-Agent
-project=$(realpath /opt/financial-ai-agent)
+repository=git-antonpetrov/Finance-AI
+project=$(realpath /opt/finance-ai)
 cd "$project"
 owner=$(stat -c '%U' "$project")
 [[ "$owner" != root && "$owner" != UNKNOWN ]]

@@ -50,6 +50,18 @@ def rsa_bits() -> int:
             ncrypt.NCryptFreeObject(provider)
 
 
+def _open_signing_key(name: str | None, open_key: Callable[[str], int]) -> tuple[str, int]:
+    """Проверяет прежнее имя только при отсутствии ключа по умолчанию."""
+    current = "FinanceAI_Admin_TPM_Key" if name is None else name
+    status = open_key(current)
+    if name is None and (status & 0xFFFFFFFF) == 0x80090016:
+        previous = "FinancialAI_Admin_TPM_Key"
+        status = open_key(previous)
+        if status == 0:
+            return previous, status
+    return current, status
+
+
 class HardwareSigningBridge:
     """
     Мост к аппаратному модулю безопасности TPM 2.0 через Windows CNG API (ncrypt.dll).
@@ -66,7 +78,7 @@ class HardwareSigningBridge:
 
     def __init__(
         self,
-        key_name: str = "FinancialAI_Admin_TPM_Key",
+        key_name: str | None = None,
         require_biometrics: bool = False,
         cert_path: str | None = None,
         cert_pem: str | None = None,
@@ -132,8 +144,12 @@ class HardwareSigningBridge:
 
         h_key = wintypes.HANDLE()
         flags = self.NCRYPT_SILENT_FLAG if not self.require_biometrics else 0
-        open_status = ncrypt.NCryptOpenKey(self._provider_handle, ctypes.byref(h_key), self.key_name, 0, flags)
 
+        def open_key(name: str) -> int:
+            """Пробует открыть существующий контейнер в текущем провайдере."""
+            return ncrypt.NCryptOpenKey(self._provider_handle, ctypes.byref(h_key), name, 0, flags)
+
+        self.key_name, open_status = _open_signing_key(self.key_name, open_key)
         if open_status == 0 and h_key.value:
             self._key_handle = h_key
             return

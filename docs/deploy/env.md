@@ -97,7 +97,7 @@
 | `FORCE_REGENERATE` | Перевыпустить сертификаты при следующем запуске `root-ca` |
 | `REQUIRE_MTLS` | Требовать клиентский сертификат |
 | `ALLOWED_MTLS_SUBJECTS` | Допустимые субъекты через запятую. Пустое значение скрипт заполняет CN выпущенного клиента или `superadmin-workstation` |
-| `ALLOWED_MTLS_ISSUERS` | Допустимые издатели через запятую. Если список задан, для продления Windows включи `Financial AI Agent Admin Device Renewal Authority` вместе с корневым издателем платформы. Пустое значение оставляет проверку доверенных CA в Caddy. |
+| `ALLOWED_MTLS_ISSUERS` | Допустимые издатели через запятую. Для продления Windows укажи фактические имена корневого ЦС и ЦС продления. На новой установке это `Finance AI Root Authority` и `Finance AI Admin Device Renewal Authority`. При обновлении сохрани имена действующих ЦС до их ротации. Пустое значение оставляет проверку доверенных CA в Caddy. |
 | `CADDY_CLIENT_AUTH_MODE` | Скрипт настройки фиксирует `require_and_verify`. Оба шлюза Compose используют этот режим независимо от значения в `.env` |
 | `PROXY_APP_SECRET` | Внутренний секрет между `caddy-app` и `app-server` |
 | `PROXY_RAG_SECRET` | Внутренний секрет между `caddy-rag` и `rag-api` |

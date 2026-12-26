@@ -139,7 +139,7 @@ def test_upload(root_ca_fixture, client_keypair, client_x509_cert, tmp_path: Pat
                     **headers,
                     "X-Proxy-Secret": os.environ["PROXY_APP_SECRET"],
                     "X-Client-Cert-Verify": "SUCCESS",
-                    "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinancialAI",
+                    "X-Client-Cert-Subject": "CN=superadmin-workstation,O=FinanceAI",
                     "X-Client-Cert-Serial": "100500",
                 },
             )

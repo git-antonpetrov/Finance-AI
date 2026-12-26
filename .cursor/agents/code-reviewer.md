@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: "Независимое ревью поведения, контрактов и границ Financial-AI-Agent. Получает задачу от qa-lead."
+description: "Независимое ревью поведения, контрактов и границ Finance AI. Получает задачу от qa-lead."
 model: inherit
 readonly: true
 ---

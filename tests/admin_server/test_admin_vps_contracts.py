@@ -130,8 +130,9 @@ def _issue_self_signed_cert(
     return cert, key
 
 
+@pytest.mark.parametrize("reader_role", ["Finance AI RAG Reader", "Financial AI RAG Reader"])
 def test_admin_server_ecdsa_receipt_cert_scope_totp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_role: str
 ) -> None:
     """Проверяет подпись ECDSA, запрет записи сертификатом чтения и настройку TOTP."""
     security = import_module("src.admin.servers.app.security")
@@ -170,7 +171,7 @@ def test_admin_server_ecdsa_receipt_cert_scope_totp(
         .sign(ca_key, hashes.SHA256())
     )
     monkeypatch.setattr("src.admin.servers.shared.security.x509._trusted_root_ca_cache", ca_cert)
-    reader_cert, _ = _issue_self_signed_cert(ca_key, ca_cert, cn="rag-runtime", ou="Financial AI RAG Reader")
+    reader_cert, _ = _issue_self_signed_cert(ca_key, ca_cert, cn="rag-runtime", ou=reader_role)
     reader_fp = reader_cert.fingerprint(hashes.SHA256()).hex()
     fp_file = tmp_path / "rag_runtime.sha256"
     fp_file.write_text(f"{reader_fp}\n", encoding="utf-8")

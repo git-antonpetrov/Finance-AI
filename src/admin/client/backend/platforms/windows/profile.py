@@ -14,7 +14,10 @@ def state_path() -> Path:
     profile = os.environ.get("LOCALAPPDATA")
     if sys.platform != "win32" or not profile:
         raise EnrollmentError("Регистрация сертификата доступна только в профиле Windows.")
-    return Path(profile) / "FinancialAgent" / "enrollment" / "state.json"
+    current = Path(profile) / "FinanceAI" / "enrollment"
+    previous = Path(profile) / "FinancialAgent" / "enrollment"
+    directory = previous if previous.is_dir() and not current.exists() else current
+    return directory / "state.json"
 
 
 @contextmanager
