@@ -21,6 +21,7 @@ import uvicorn
 
 from src.agent_runtime.agents.supervisor import execution
 from src.agent_runtime.api import server as service
+from src.agent_runtime.storage.thread_owners import PostgresThreadOwnerStore
 
 _DIALOGS = "/v1/dialogs"
 
@@ -242,3 +243,216 @@ def test_queue_session_loss_stops_server(issuer: Ed25519PrivateKey, probe: str) 
         for worker in jobs._threads:
             worker.join(2)
             assert not worker.is_alive()
+
+
+_ROUTES = {
+    "entitlements/sync": "entitlements:sync",
+    "goals/list": "goals:read",
+    "goals/upsert": "goals:write",
+    "goals/archive": "goals:archive",
+    "memory/list": "memory:read",
+    "memory/upsert": "memory:write",
+    "memory/delete": "memory:delete",
+}
+
+
+def _post_state(
+    client: TestClient, issuer: Ed25519PrivateKey, route: str, data: dict, status: int = 200, **claims: object,
+) -> dict:
+    """Подписывает исходное тело и проверяет отсутствие тестового маркера в ошибке."""
+    path = "/v1/" + route
+    body = json.dumps(data).encode()
+    response = client.post(path, content=body, headers=_signed(issuer, path, _ROUTES[route], body, **claims))
+    assert response.status_code == status, response.text
+    if status >= 400:
+        assert "confidential" not in response.text
+        assert isinstance(response.json()["detail"], str)
+    return response.json()
+
+
+def test_state_perimeter(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет точные полномочия, подпись до разбора JSON и ограничения потока."""
+    with TestClient(service._create_app()) as client:
+        for route, scope in _ROUTES.items():
+            path = "/v1/" + route
+            body = b'{"client_id":"confidential"}'
+            wrong = _signed(issuer, path, "dialogs:create", body)
+            assert client.post(path, headers=wrong, content=body).status_code == 403
+            _post_state(client, issuer, route, {"client_id": "confidential"}, 422)
+            _post_state(client, issuer, route, {"confidential": 1}, 422)
+        path, scope = "/v1/goals/list", "goals:read"
+        for claims in ({"iss": "other"}, {"aud": "other"}, {"method": "GET"}, {"sub": " alice"}):
+            headers = _signed(issuer, path, scope, b"{}", **claims)
+            assert client.post(path, headers=headers, content=b"{}").status_code == 401
+        headers = _signed(issuer, "/v1/memory/list", scope, b"{}")
+        assert client.post(path, headers=headers, content=b"{}").status_code == 401
+        headers = _signed(issuer, path, scope, b"{}")
+        assert client.post(path, headers=headers, content=b"bad json").status_code == 401
+        assert client.post(path + "?x=1", headers=headers, content=b"{}").status_code == 400
+        assert client.post("/v1/goals/%6cist", headers=headers, content=b"{}").status_code == 401
+        for encoding in ("gzip", ""):
+            encoded = {**headers, "Content-Encoding": encoding}
+            assert client.post(path, headers=encoded, content=b"{}").status_code == 400
+        assert client.post(path, headers=headers, content=b"{}").status_code == 200
+        assert client.post(path, headers=headers, content=b"{}").status_code == 401
+        for size, status in ((65536, 200), (65537, 413)):
+            body = b"{}".ljust(size)
+            headers = _signed(issuer, path, scope, body)
+            response = client.post(path, headers=headers, content=iter([body[:32768], body[32768:]]))
+            assert "content-length" not in response.request.headers
+            assert response.status_code == status
+        for body in (b'{"limit":1,"limit":2}', b'{"limit":NaN}', b'{"limit":Infinity}', b'{"limit":1e400}'):
+            headers = _signed(issuer, path, scope, body)
+            assert client.post(path, headers=headers, content=body).status_code == 422
+            assert client.post(path, headers=headers, content=body).status_code == 401
+
+
+def test_signed_entitlements(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет доверенный снимок, идемпотентность, конфликт, откат и срок действия."""
+    route = "entitlements/sync"
+    data = {
+        "snapshot_id": "snapshot", "version": 2, "tier": "Free", "expires_at": "2099-01-01T00:00:00Z",
+        "modes": {"payment": "manual", "investment": "disabled", "transfer_self": "automatic"},
+    }
+    request_id = str(uuid4())
+    with TestClient(service._create_app()) as client:
+        for _ in range(2):
+            assert _post_state(client, issuer, route, data, request_id=request_id) == {
+                "snapshot_id": "snapshot", "version": 2,
+            }
+        for change in ({"tier": "Pro"}, {"snapshot_id": "other", "version": 1}, {"version": 3}):
+            _post_state(client, issuer, route, data | change, 409, request_id=request_id)
+        for change in ({"sub": "bob"}, {"authority": "model"}, {"version": True}, {"modes": {"x": "confidential"}}):
+            _post_state(client, issuer, route, data | change, 422)
+        expired = data | {"snapshot_id": "next", "version": 3, "expires_at": "2000-01-01T00:00:00Z"}
+        _post_state(client, issuer, route, expired, 409)
+        with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+            assert db.execute("SELECT client_id, version FROM entitlement_versions").fetchall() == [["alice", 2]]
+
+
+def test_signed_goal_lifecycle(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет точность сумм, ревизии, переносы, циклы и архивирование."""
+    route = "goals/upsert"
+    progress = {"current_amount": "25.00000000000000000001", "target_amount": "100.00"}
+    data = {"goal_id": "goal", "payload": {"title": "Goal", "progress": progress}}
+    with TestClient(service._create_app()) as client:
+        for value in (True, 1.25):
+            payload = {"title": "Goal", "progress": {"target_amount": value}}
+            _post_state(client, issuer, route, data | {"payload": payload}, 422)
+        goal = _post_state(client, issuer, route, data)
+        assert goal["payload"]["progress"]["current_amount"] == progress["current_amount"]
+        assert goal["payload"]["progress"]["completion_pct"] == "25.00"
+        assert goal["payload"]["feasibility"]["status"] == "unknown"
+        pending = {
+            "scope": "shared", "kind": "pending_task", "content": {"title": "Check", "goal_id": "goal"},
+            "provenance": {"source": "user"},
+        }
+        _post_state(client, issuer, "memory/upsert", pending, 404, sub="bob")
+        _post_state(client, issuer, "memory/upsert", pending)
+        _post_state(client, issuer, route, data, 409)
+        update = data | {"expected_revision": goal["revision"], "payload": {"title": "Updated"}}
+        updated = _post_state(client, issuer, route, update)
+        assert updated["revision"] != goal["revision"]
+        _post_state(client, issuer, route, update, 409)
+        _post_state(client, issuer, route, update, 404, sub="bob")
+        _post_state(client, issuer, route, data | {"goal_id": "child", "parent_id": "goal"}, 404, sub="bob")
+        child = _post_state(client, issuer, route, data | {"goal_id": "child", "parent_id": "goal"})
+        move = {"goal_id": "goal", "expected_revision": updated["revision"], "parent_id": "child"}
+        _post_state(client, issuer, route, move, 422)
+        detach = {"goal_id": "child", "expected_revision": child["revision"], "parent_id": None}
+        assert _post_state(client, issuer, route, detach)["parent_id"] is None
+        _post_state(client, issuer, route, detach, 409)
+        archive = {"goal_id": "goal", "expected_revision": updated["revision"]}
+        saved = _post_state(client, issuer, "goals/archive", archive)
+        assert saved["payload"]["progress"]["status"] == "cancelled"
+        _post_state(client, issuer, "goals/archive", archive, 409)
+        assert _post_state(client, issuer, "goals/list", {"status": "cancelled"})["goals"] == [saved]
+        assert _post_state(client, issuer, "goals/list", {}, sub="bob")["goals"] == []
+
+
+def test_signed_memory_scopes(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет жизненный цикл, происхождение, срок и привязки памяти."""
+    with TestClient(service._create_app()) as client:
+        with PostgresThreadOwnerStore() as owners:
+            assert owners.claim_thread_owner("thread", "alice")
+        for scope in ({"scope": "shared"}, {"scope": "agent", "agent_id": "a"}, {"scope": "thread", "thread_id": "thread"}):
+            key = scope | {"memory_id": "record"}
+            data = key | {
+                "kind": "episode", "content": {"summary": "First"}, "provenance": {"source": "user"}, "ttl_seconds": 60,
+            }
+            record = _post_state(client, issuer, "memory/upsert", data)
+            assert record["expires_at"] and record["provenance"]["source"] == "user"
+            updated = _post_state(client, issuer, "memory/upsert", data | {"content": {"summary": "Second"}})
+            result = _post_state(client, issuer, "memory/list", scope | {"summarize": True})
+            assert result["memories"] == [updated] and result["summary"]
+            if scope["scope"] == "thread":
+                _post_state(client, issuer, "memory/list", scope, 404, sub="bob")
+                _post_state(client, issuer, "memory/upsert", data, 404, sub="bob")
+            else:
+                assert _post_state(client, issuer, "memory/list", scope, sub="bob")["memories"] == []
+            _post_state(client, issuer, "memory/delete", key, 404, sub="bob")
+            other = {"memory_id": "record", "scope": "agent", "agent_id": "other"}
+            _post_state(client, issuer, "memory/delete", other, 404)
+            _post_state(client, issuer, "memory/delete", other | {"thread_id": "thread"}, 422)
+            foreign = data | {"provenance": {"source": "user", "thread_id": "confidential"}}
+            _post_state(client, issuer, "memory/upsert", foreign, 404)
+            _post_state(client, issuer, "memory/upsert", data | {"content": {"confidential": 1}}, 422)
+            assert _post_state(client, issuer, "memory/delete", key) == {"deleted": True}
+            assert _post_state(client, issuer, "memory/list", scope)["memories"] == []
+
+
+def test_signed_state_missing_schema(issuer: Ed25519PrivateKey) -> None:
+    """Закрывает доступ к операциям при отсутствии нужной версии схемы."""
+    with TestClient(service._create_app()) as client, closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+        db.execute("DELETE FROM schema_migrations WHERE version = 4")
+        data = {"snapshot_id": "s", "version": 1, "expires_at": "2099-01-01T00:00:00Z", "tier": "Free", "modes": {}}
+        _post_state(client, issuer, "entitlements/sync", data, 503)
+        db.execute("DELETE FROM schema_migrations WHERE version = 3")
+        _post_state(client, issuer, "memory/list", {"scope": "shared"}, 503)
+        _post_state(client, issuer, "goals/list", {}, 503)
+
+
+def test_memory_content_and_strict_json(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет типы содержимого и отклоняет неоднозначные вложенные данные."""
+    route = "memory/upsert"
+    base = {"scope": "shared", "provenance": {"source": "user"}}
+    with TestClient(service._create_app()) as client:
+        for kind, content in (
+            ("preference", {"key": "currency", "value": "RUB"}),
+            ("action", {"action_type": "read"}),
+            ("decision", {"summary": "Save"}),
+            ("pending_task", {"title": "Check"}),
+            ("outcome", {"summary": "Done", "result_status": "ok"}),
+            ("general", {"summary": "Note"}),
+        ):
+            data = base | {"kind": kind, "content": content}
+            assert _post_state(client, issuer, route, data)["kind"] == kind
+        path = "/v1/" + route
+        for token in ("NaN", "Infinity", "-Infinity", "1e500", '1,"x":2'):
+            body = json.dumps(base | {"kind": "general", "content": {"data": {"x": 123}}}).replace("123", token)
+            raw = body.encode()
+            headers = _signed(issuer, path, _ROUTES[route], raw)
+            assert client.post(path, headers=headers, content=raw).status_code == 422
+        with patch.object(service.memory.PostgresMemoryStore, "list_memories",
+                          side_effect=service.memory.MemoryStorageError("confidential")):
+            _post_state(client, issuer, "memory/list", {"scope": "shared"}, 503)
+
+
+def test_state_stream_cumulative_limit() -> None:
+    """Проверяет суммарный размер отдельных событий ASGI без Content-Length."""
+    async def read(extra: bytes) -> bytes:
+        """Передаёт последнее событие отдельно после достижения границы."""
+        chunks = iter((b" " * 32768, b" " * 32768, extra))
+
+        async def receive() -> dict:
+            """Возвращает очередную часть тела запроса."""
+            chunk = next(chunks)
+            return {"type": "http.request", "body": chunk, "more_body": len(chunk) > 1}
+
+        scope = {"type": "http", "headers": [], "query_string": b""}
+        return await service._read_body(fastapi.Request(scope, receive))
+
+    assert len(asyncio.run(read(b""))) == 65536
+    with pytest.raises(fastapi.HTTPException) as error:
+        asyncio.run(read(b"x"))
+    assert error.value.status_code == 413
