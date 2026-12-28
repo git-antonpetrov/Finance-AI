@@ -234,6 +234,41 @@ class Cluster:
         assert self.sql("SELECT to_regclass('conversations.memory_entries') IS NULL", **owner) == "t"
         self.sql("ALTER TABLE analytics.usage_records RENAME TO legacy_usage", **owner)
 
+    def verify_reservations(self) -> None:
+        """Проверяет права роли рантайма и неизменность завершённого резерва после перезапуска."""
+        runtime = {"user": "runtime_app", "database": "runtime_db"}
+        payload = "decode('50454e433100' || repeat('00', 28), 'hex')"
+        self.sql(
+            "INSERT INTO operations.authority_grants (client_id, grant_id, agent_id, payload, expires_at) "
+            f"VALUES ('a', 'g', 'bank', {payload}, now() + interval '1 day') ON CONFLICT DO NOTHING; "
+            "INSERT INTO operations.limit_buckets (client_id, grant_id, bucket_id, payload) "
+            f"VALUES ('a', 'g', 'day', {payload}) ON CONFLICT DO NOTHING; "
+            "INSERT INTO operations.limit_reservations "
+            "(client_id, grant_id, bucket_id, reservation_id, idempotency_key, status, payload) "
+            f"VALUES ('a', 'g', 'day', 'r', 'once', 'reserved', {payload}) ON CONFLICT DO NOTHING; "
+            "UPDATE operations.limit_reservations SET status='committed' WHERE status='reserved'",
+            **runtime,
+        )
+        for statement in (
+            "DELETE FROM operations.authority_grants",
+            "DELETE FROM operations.limit_buckets",
+            "DELETE FROM operations.limit_reservations",
+            "TRUNCATE operations.limit_reservations",
+            "UPDATE operations.limit_reservations SET idempotency_key='new'",
+            "UPDATE operations.limit_reservations SET payload=payload",
+            "DELETE FROM operations.decision_records",
+            "UPDATE conversations.plan_versions SET version=2",
+            "DELETE FROM jobs.task_events",
+            "UPDATE analytics.usage_records SET payload=payload",
+        ):
+            self.sql(statement, **runtime, failure="permission denied")
+        self.sql(
+            "UPDATE operations.limit_reservations SET status='released'",
+            **runtime,
+            failure="Недопустимое изменение резерва",
+        )
+        assert self.sql("SELECT status FROM operations.limit_reservations", **runtime) == "committed"
+
     def verify(self) -> None:
         """Проверяет сохранённые данные, последовательности, TLS и границы роли индексатора."""
         assert self.sql("SELECT value FROM system_settings WHERE id=1") == "retained"
@@ -262,6 +297,7 @@ class Cluster:
         for user in ("admin_app", "vector_app", "document_app", "rag_api_app"):
             self.sql("SELECT 1", user, database="runtime_db", failure="rejects connection")
         runtime = {"user": "runtime_app", "database": "runtime_db"}
+        self.verify_reservations()
         assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **runtime) == "1\n2\n3"
         assert self.sql(
             "SELECT bool_and(has_table_privilege(tbl, 'SELECT') AND has_table_privilege(tbl, 'INSERT') "
@@ -339,6 +375,12 @@ def main() -> None:
             asyncio.run(database["grant_vector_access"](cluster))
             asyncio.run(database["grant_rag_api_access"](cluster))
             cluster.verify()
+            cluster.sql(
+                "GRANT TRUNCATE, DELETE, UPDATE (payload) ON operations.limit_reservations TO runtime_app",
+                OWNER,
+                database="runtime_db",
+                mode="socket",
+            )
             cluster.stop()
             cluster.passwords["runtime_app"] = secrets.token_hex(32)
             cluster.passwords["vector_app"] = secrets.token_hex(32)

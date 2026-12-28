@@ -103,7 +103,7 @@ END
 $$;
 REVOKE ALL ON DATABASE runtime_db FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app;
 GRANT CONNECT ON DATABASE runtime_db TO runtime_app;
-REVOKE ALL ON SCHEMA public FROM PUBLIC, admin_app, vector_app, rag_api_app, runtime_app;
+REVOKE ALL ON SCHEMA public FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app;
 CREATE SCHEMA IF NOT EXISTS conversations;
 CREATE SCHEMA IF NOT EXISTS checkpoints;
 CREATE SCHEMA IF NOT EXISTS jobs;
@@ -142,7 +142,13 @@ INSERT INTO security.schema_migrations(version) VALUES (3);
 
 REVOKE ALL ON SCHEMA
     conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
-    FROM PUBLIC, admin_app, vector_app, rag_api_app, runtime_app;
+    FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA
+    conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
+    FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA
+    conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
+    FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app;
 GRANT USAGE ON SCHEMA
     conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
     TO runtime_app;
@@ -151,6 +157,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA
     TO runtime_app;
 REVOKE INSERT, UPDATE, DELETE ON security.schema_migrations FROM runtime_app;
 REVOKE UPDATE, DELETE ON security.sqlite_imports FROM runtime_app;
+REVOKE DELETE ON operations.authority_grants, operations.limit_buckets, operations.limit_reservations FROM runtime_app;
+REVOKE UPDATE ON operations.limit_reservations FROM runtime_app;
+GRANT UPDATE (status) ON operations.limit_reservations TO runtime_app;
 REVOKE UPDATE, DELETE ON conversations.plan_versions, operations.decision_records,
     jobs.task_events, analytics.usage_records FROM runtime_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA

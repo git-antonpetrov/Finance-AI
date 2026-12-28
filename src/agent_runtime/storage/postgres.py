@@ -94,14 +94,16 @@ class Connection:
     def lock_limit_bucket(self, client_id: str, grant_id: str, bucket_id: str) -> Row:
         """Блокирует полномочие и лимит до конца транзакции, в том числе до первого резерва.
 
-        Возвращает зашифрованные условия и лимит вместе со сроком и отметкой отзыва.
+        Возвращает идентификатор агента, зашифрованные условия и лимит, срок и отметку отзыва.
+        Для нескольких лимитов требует порядка по возрастанию (client_id, grant_id, bucket_id).
         Вызывающий код проверяет их и читает резервы после блокировки в той же транзакции.
         """
         if not self.core_available or not self.in_transaction:
             raise OperationalError("Блокировка лимита требует схему версии 3 и открытую транзакцию.")
         row = self.execute(
             """
-            SELECT g.payload AS grant_payload, g.valid_from, g.expires_at, g.revoked_at, b.payload AS bucket_payload
+            SELECT g.agent_id, g.payload AS grant_payload, g.valid_from, g.expires_at, g.revoked_at,
+                   b.payload AS bucket_payload
             FROM authority_grants AS g
             JOIN limit_buckets AS b USING (client_id, grant_id)
             WHERE g.client_id = %s AND g.grant_id = %s AND b.bucket_id = %s

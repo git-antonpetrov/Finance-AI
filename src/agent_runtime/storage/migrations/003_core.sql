@@ -6,7 +6,7 @@ CREATE UNIQUE INDEX thread_owner_pair ON operations.thread_owners (client_id, th
 
 CREATE TABLE conversations.memory_entries (
     client_id TEXT NOT NULL CHECK (btrim(client_id) <> ''),
-    memory_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL CHECK (memory_id ~ '[^[:space:]]'),
     scope TEXT NOT NULL CHECK (scope IN ('shared', 'agent', 'thread')),
     agent_id TEXT,
     thread_id TEXT,
@@ -26,7 +26,7 @@ CREATE INDEX memory_expiry ON conversations.memory_entries (expires_at) WHERE ex
 
 CREATE TABLE conversations.goals (
     client_id TEXT NOT NULL CHECK (btrim(client_id) <> ''),
-    goal_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL CHECK (goal_id ~ '[^[:space:]]'),
     parent_id TEXT,
     payload security.encrypted_payload NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -38,7 +38,7 @@ CREATE INDEX goal_children ON conversations.goals (client_id, parent_id);
 
 CREATE TABLE conversations.plan_versions (
     client_id TEXT NOT NULL,
-    plan_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL CHECK (plan_id ~ '[^[:space:]]'),
     version BIGINT NOT NULL CHECK (version > 0),
     goal_id TEXT NOT NULL,
     payload security.encrypted_payload NOT NULL,
@@ -50,7 +50,7 @@ CREATE INDEX goal_plans ON conversations.plan_versions (client_id, goal_id, plan
 
 CREATE TABLE operations.authority_grants (
     client_id TEXT NOT NULL CHECK (btrim(client_id) <> ''),
-    grant_id TEXT NOT NULL,
+    grant_id TEXT NOT NULL CHECK (grant_id ~ '[^[:space:]]'),
     agent_id TEXT NOT NULL CHECK (btrim(agent_id) <> ''),
     payload security.encrypted_payload NOT NULL,
     valid_from TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -65,7 +65,7 @@ CREATE INDEX active_grants ON operations.authority_grants (client_id, agent_id, 
 CREATE TABLE operations.limit_buckets (
     client_id TEXT NOT NULL,
     grant_id TEXT NOT NULL,
-    bucket_id TEXT NOT NULL,
+    bucket_id TEXT NOT NULL CHECK (bucket_id ~ '[^[:space:]]'),
     payload security.encrypted_payload NOT NULL,
     PRIMARY KEY (client_id, grant_id, bucket_id),
     FOREIGN KEY (client_id, grant_id) REFERENCES operations.authority_grants (client_id, grant_id)
@@ -75,7 +75,7 @@ CREATE TABLE operations.limit_reservations (
     client_id TEXT NOT NULL,
     grant_id TEXT NOT NULL,
     bucket_id TEXT NOT NULL,
-    reservation_id TEXT NOT NULL,
+    reservation_id TEXT NOT NULL CHECK (reservation_id ~ '[^[:space:]]'),
     idempotency_key TEXT NOT NULL CHECK (btrim(idempotency_key) <> ''),
     status TEXT NOT NULL CHECK (status IN ('reserved', 'committed', 'released')),
     payload security.encrypted_payload NOT NULL,
@@ -86,9 +86,31 @@ CREATE TABLE operations.limit_reservations (
         REFERENCES operations.limit_buckets (client_id, grant_id, bucket_id)
 );
 
+-- Разрешает только однократное завершение резерва без замены его условий или ключа.
+CREATE FUNCTION operations.check_reservation_transition() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status <> 'reserved' THEN
+            RAISE EXCEPTION 'Новый резерв требует статуса reserved' USING ERRCODE = '23514';
+        END IF;
+    ELSIF OLD.status <> 'reserved' OR NEW.status NOT IN ('committed', 'released')
+       OR (NEW.client_id, NEW.grant_id, NEW.bucket_id, NEW.reservation_id, NEW.idempotency_key, NEW.payload, NEW.created_at)
+          IS DISTINCT FROM
+          (OLD.client_id, OLD.grant_id, OLD.bucket_id, OLD.reservation_id, OLD.idempotency_key, OLD.payload, OLD.created_at)
+    THEN
+        RAISE EXCEPTION 'Недопустимое изменение резерва' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER reservation_transition BEFORE INSERT OR UPDATE ON operations.limit_reservations
+    FOR EACH ROW EXECUTE FUNCTION operations.check_reservation_transition();
+
 CREATE TABLE operations.decision_records (
     client_id TEXT NOT NULL CHECK (btrim(client_id) <> ''),
-    decision_id TEXT NOT NULL,
+    decision_id TEXT NOT NULL CHECK (decision_id ~ '[^[:space:]]'),
     grant_id TEXT,
     payload security.encrypted_payload NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -98,7 +120,7 @@ CREATE TABLE operations.decision_records (
 
 CREATE TABLE jobs.scheduled_tasks (
     client_id TEXT NOT NULL CHECK (btrim(client_id) <> ''),
-    task_id TEXT NOT NULL,
+    task_id TEXT NOT NULL CHECK (task_id ~ '[^[:space:]]'),
     dedup_key TEXT NOT NULL CHECK (btrim(dedup_key) <> ''),
     priority INTEGER NOT NULL DEFAULT 0,
     due_at TIMESTAMPTZ NOT NULL,
@@ -118,7 +140,7 @@ CREATE INDEX scheduled_expiry ON jobs.scheduled_tasks (lease_until) WHERE status
 
 CREATE TABLE jobs.task_events (
     client_id TEXT NOT NULL,
-    event_id TEXT NOT NULL,
+    event_id TEXT NOT NULL CHECK (event_id ~ '[^[:space:]]'),
     task_id TEXT NOT NULL,
     fence BIGINT NOT NULL CHECK (fence >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -143,7 +165,7 @@ CREATE INDEX outbox_pending ON jobs.outbox (available_at) WHERE delivered_at IS 
 -- В зашифрованном контейнере хранятся единицы потребления, точная стоимость и валюта.
 CREATE TABLE analytics.usage_records (
     client_id TEXT NOT NULL CHECK (btrim(client_id) <> ''),
-    usage_id TEXT NOT NULL,
+    usage_id TEXT NOT NULL CHECK (usage_id ~ '[^[:space:]]'),
     task_id TEXT,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     payload security.encrypted_payload NOT NULL,

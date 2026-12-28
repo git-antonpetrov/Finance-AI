@@ -110,7 +110,12 @@ def test_limit_lock_precedes_first_reservation() -> None:
         with db:
             with pytest.raises(postgres.OperationalError, match="не найден"):
                 db.lock_limit_bucket("bob", "g", "day")
-            assert db.lock_limit_bucket("alice", "g", "day")["bucket_payload"] == bucket
+            locked = db.lock_limit_bucket("alice", "g", "day")
+            assert locked["agent_id"] == "agent"
+            assert locked["bucket_payload"] == bucket
+            with pytest.raises(LockNotAvailable), other:
+                other.execute("SET LOCAL lock_timeout='100ms'")
+                other.execute("UPDATE authority_grants SET revoked_at=now() WHERE client_id='alice' AND grant_id='g'")
             with pytest.raises(LockNotAvailable), other:
                 other.execute("SET LOCAL lock_timeout='100ms'")
                 other.lock_limit_bucket("alice", "g", "day")
@@ -124,6 +129,47 @@ def test_limit_lock_precedes_first_reservation() -> None:
             other.lock_limit_bucket("alice", "g", "day")
             other.execute(reserve, ("r2", _encrypted("limit_reservations", "r2")))
         assert db.execute("SELECT count(*) FROM limit_reservations").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("terminal", ["committed", "released"])
+def test_reservation_is_final_and_bound_to_original_request(terminal: str) -> None:
+    """Отклоняет подмену реквизитов при завершении, повторный переход и повторное использование ключа."""
+    with closing(postgres.open_postgres(require_core=True)) as db:
+        db.execute(
+            """INSERT INTO authority_grants (client_id, grant_id, agent_id, payload, expires_at)
+               VALUES ('alice', 'g', 'bank', %s, now() + interval '1 day')""",
+            (_encrypted("authority_grants", "g"),),
+        )
+        db.execute(
+            "INSERT INTO limit_buckets (client_id, grant_id, bucket_id, payload) VALUES ('alice', 'g', 'day', %s)",
+            (_encrypted("limit_buckets", "g/day"),),
+        )
+        insert = """
+            INSERT INTO limit_reservations
+                (client_id, grant_id, bucket_id, reservation_id, idempotency_key, status, payload)
+            VALUES ('alice', 'g', 'day', %s, 'once', %s, %s)
+        """
+        payload = _encrypted("limit_reservations", "r")
+        for key, status in (("r", terminal), (" ", "reserved"), ("\t", "reserved")):
+            with pytest.raises(postgres.IntegrityError):
+                db.execute(insert, (key, status, payload))
+        with pytest.raises(RuntimeError, match="откат"), db:
+            db.lock_limit_bucket("alice", "g", "day")
+            db.execute(insert, ("r", "reserved", payload))
+            raise RuntimeError("откат")
+        db.execute(insert, ("r", "reserved", payload))
+        for mutation in ("reservation_id='other'", "idempotency_key='new'", "created_at=now() + interval '1 day'"):
+            with pytest.raises(postgres.IntegrityError):
+                db.execute(f"UPDATE limit_reservations SET status=%s, {mutation}", (terminal,))
+        with pytest.raises(postgres.IntegrityError):
+            db.execute("UPDATE limit_reservations SET status=%s, payload=%s", (terminal, _encrypted("other", "r")))
+        db.execute("UPDATE limit_reservations SET status=%s", (terminal,))
+        for status in ("reserved", "released", "committed"):
+            with pytest.raises(postgres.IntegrityError):
+                db.execute("UPDATE limit_reservations SET status=%s", (status,))
+        with pytest.raises(postgres.IntegrityError):
+            db.execute(insert, ("r2", "reserved", _encrypted("limit_reservations", "r2")))
+        assert db.execute("SELECT status FROM limit_reservations").fetchone()[0] == terminal
 
 
 def test_task_lease_and_outbox() -> None:
