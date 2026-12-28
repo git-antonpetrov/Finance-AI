@@ -139,6 +139,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\planning.py">
       <Link>Agents\Supervisor\planning.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\policy.py">
+      <Link>Agents\Supervisor\policy.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\api\__init__.py">
       <Link>API\__init__.py</Link>
     </Compile>
@@ -231,6 +234,9 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\storage\__init__.py">
       <Link>Storage\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\authority.py">
+      <Link>Storage\authority.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\storage\checkpointer.py">
       <Link>Storage\checkpointer.py</Link>
