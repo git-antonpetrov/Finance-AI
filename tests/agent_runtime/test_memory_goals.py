@@ -85,7 +85,7 @@ def test_schema_v3_fail_closed_for_memory_and_goals() -> None:
     """Проверяет fail-closed отказ ``PostgresMemoryStore`` и ``PostgresGoalStore`` без схемы v3."""
     state = postgres.state_locator()
     with closing(postgres.open_postgres(state, require_core=True)) as db:
-        db.execute("DELETE FROM schema_migrations WHERE version = 3")
+        db.execute("DELETE FROM schema_migrations WHERE version >= 3")
 
     with pytest.raises(postgres.OperationalError, match="версия схемы 3"):
         PostgresMemoryStore(state_cipher=_make_cipher())
