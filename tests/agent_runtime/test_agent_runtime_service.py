@@ -246,6 +246,10 @@ def test_queue_session_loss_stops_server(issuer: Ed25519PrivateKey, probe: str) 
 
 
 _ROUTES = {
+    "authority/grants": "authority:grant",
+    "authority/revoke": "authority:revoke",
+    "authority/stop": "authority:stop",
+    "authority/list": "authority:read",
     "entitlements/sync": "entitlements:sync",
     "goals/list": "goals:read",
     "goals/upsert": "goals:write",
@@ -456,3 +460,48 @@ def test_state_stream_cumulative_limit() -> None:
     with pytest.raises(fastapi.HTTPException) as error:
         asyncio.run(read(b"x"))
     assert error.value.status_code == 413
+
+
+def test_signed_authority(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет точную подпись, владельца и повтор JWT для каждой команды полномочий."""
+    grant = {
+        "grant_id": "g", "agent_id": "agent", "action": "payment", "instrument": "card",
+        "source": {"provider": "bank", "connection": "online", "account": "a"},
+        "payee": "confidential", "risk": "low", "currency": "RUB",
+        "valid_from": "2020-01-01T00:00:00Z", "expires_at": "2099-01-01T00:00:00Z",
+        "per_operation": "10", "per_day": "20", "per_month": "30",
+    }
+    stop = {"stop_id": "s", "active": True, "action": "payment"}
+    requests = {
+        "authority/grants": grant, "authority/stop": stop,
+        "authority/revoke": {"grant_id": "g"}, "authority/list": {},
+    }
+    with TestClient(service._create_app()) as client:
+        for route, data in requests.items():
+            path = "/v1/" + route
+            scope = _ROUTES[route]
+            body = json.dumps(data).encode()
+            _post_state(client, issuer, route, {**data, "client_id": "bob"}, 422)
+            wrong = "authority:grant" if scope != "authority:grant" else "authority:stop"
+            assert client.post(path, content=body, headers=_signed(issuer, path, wrong, body)).status_code == 403
+            for invalid, status in ((b'{"x":"confidential","x":1}', 422), (body.ljust(65537), 413)):
+                headers = _signed(issuer, path, scope, invalid)
+                response = client.post(path, content=invalid, headers=headers)
+                assert response.status_code == status and "confidential" not in response.text
+            headers = _signed(issuer, path, scope, body)
+            assert client.post(path, content=body + b" ", headers=headers).status_code == 401
+            headers = _signed(issuer, path, scope, body)
+            assert client.post(path, content=body, headers=headers).status_code == 200
+            assert client.post(path, content=body, headers=headers).status_code == 401
+        assert _post_state(client, issuer, "authority/list", {}, sub="bob") == {"records": []}
+        _post_state(client, issuer, "authority/revoke", {"grant_id": "g"}, 422, sub="bob")
+        _post_state(client, issuer, "authority/grants", {**grant, "per_day": 1.5}, 422)
+        _post_state(client, issuer, "authority/grants", grant)
+        records = _post_state(client, issuer, "authority/list", {})["records"]
+        assert records[0]["grant_id"] == "g" and records[0]["revoked"]
+        assert records[1]["stop_id"] == "s" and not records[1]["revoked"]
+        _post_state(client, issuer, "authority/stop", {**stop, "active": False})
+        with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+            db.execute("DELETE FROM schema_migrations WHERE version >= 3")
+        for route, data in requests.items():
+            _post_state(client, issuer, route, data, 503)

@@ -329,3 +329,46 @@ def finalize_consultation(db: Connection, request: Consultation, *, delivered: b
         (status, request.client_id, request.request_id),
     )
     return True
+
+
+@dataclass(frozen=True)
+class ActionRegistry:
+    """Фиксирует перечень действий для одной версии протокола."""
+
+    version: int = 1
+    actions: frozenset[str] = frozenset({
+        "transfer_self", "transfer_third_party", "payment", "balance_distribution", "investment"
+    })
+
+    def register(self, action: str) -> ActionRegistry:
+        """Возвращает новую версию без изменения действующих правил."""
+        _identifier(action)
+        if action in self.actions:
+            raise EntitlementError("Действие уже зарегистрировано.")
+        return ActionRegistry(self.version + 1, self.actions | {action})
+
+
+ACTIONS = ActionRegistry()
+
+
+def execution_mode(settings: Entitlements, action: str, registry: ActionRegistry = ACTIONS) -> str:
+    """Ограничивает режим тарифом, сохраняя запрет для неизвестных действий."""
+    if action not in registry.actions or settings.tier not in {"Pro", "Max", "Ultra"}:
+        return "disabled"
+    mode = settings.mode(action)
+    if mode not in _MODES or mode == "disabled":
+        return "disabled"
+    return "manual" if settings.tier == "Pro" else mode
+
+
+def permits_activity(settings: Entitlements, activity: str) -> bool:
+    """Проверяет возможности без исполнения. Квоту консультаций проверяет отдельный резерв."""
+    if settings.tier not in _TIERS:
+        return False
+    if activity in {"analytics", "consultation"}:
+        return True
+    if activity == "requested_planning":
+        return settings.tier in {"Pro", "Max", "Ultra"}
+    if activity in {"forecasting", "alerting", "monitoring", "proposals", "approved_plans"}:
+        return settings.tier in {"Max", "Ultra"}
+    return settings.tier == "Ultra" and activity in {"independent_strategy", "replanning"}
