@@ -4,7 +4,7 @@ import json
 import os
 from tests.helpers import pg_support
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
@@ -13,11 +13,13 @@ import pytest
 from src.agent_runtime.agents.supervisor import execution
 from src.agent_runtime.api import server as service
 from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
-from src.agent_runtime.tools.connectors.gateway import ExternalUncertain
+from src.agent_runtime.tools.connectors.gateway import ExternalDenied, ExternalGateway, ExternalUncertain
 from src.agent_runtime.privacy import PrivacyEngine, PrivacyPrincipal, PrivacyScope
 from src.agent_runtime.privacy.models import EntityCategory
-from src.common.wire.connector import ExternalTool, WireResult
+from src.common.wire.connector import DelegationProof, DelegationVerifier, ExternalTool, WireResult, decode_json
+from src.connectors import service as connector_service
 from tests.agent_runtime.test_agent_runtime_service import _DIALOGS, _result, _signed, issuer as issuer
+from tests.connectors.test_connectors import _delegate, _public, _publish
 
 
 def _tool(*, write: bool = True, disclose: bool = False) -> ExternalTool:
@@ -33,6 +35,102 @@ def _tool(*, write: bool = True, disclose: bool = False) -> ExternalTool:
         digest="a" * 64, supports_status=write, supports_cancel=write,
         disclose={"message": "phone"} if disclose else {},
     )
+
+
+def test_read_candidates_require_pinned_owner_and_contract(tmp_path: Path) -> None:
+    """Отбирает только явно разрешённые совместимые чтения без вызова запасного поставщика."""
+    primary = _tool(write=False)
+    backup = primary.model_copy(update={"tool_id": "backup", "provider_id": "second", "connection_id": "other"})
+    alternatives = [
+        primary.model_copy(update={"tool_id": f"bad{i}", **changes})
+        for i, changes in enumerate((
+            {"owners": ["bob"]}, {"enabled": False}, {"version": 2}, {"domain": "invest"},
+            {"input_schema": {}}, {"output_schema": {}}, {"effect": "write", "supports_status": True},
+        ))
+    ]
+    gateway = _Gateway(tmp_path / "calls", primary)
+    principal = PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread")
+    catalog = {item.tool_id: item for item in [backup, *alternatives]}
+    with patch.object(gateway, "available", return_value=catalog):
+        runtime = DynamicRuntime(gateway, Mock(spec=PrivacyEngine), str(tmp_path / "state.db"))
+        assert runtime.read_candidates(principal, primary) == ()
+        assert runtime.read_candidates(principal, primary, (*alternatives, backup, backup)) == (backup,)
+        assert runtime.read_candidates(principal, _tool(), (backup,)) == ()
+        assert runtime.read_candidates(principal, primary, (backup.model_copy(update={"digest": "b" * 64}),)) == ()
+        catalog[primary.tool_id] = primary
+        assert runtime.read_candidates(principal, primary, (backup,)) == (primary, backup)
+        assert not gateway.path.exists()
+
+
+def test_gateway_v2_admission_and_protocol_floor(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Проверяет четыре режима через шлюз и сервис, журнал отправки и запрет отката после перезапуска."""
+    signer, authority = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    path = tmp_path / "catalog.json"
+    state = str(tmp_path / "state.db")
+    settings = dict(key=_public(signer), directory=tmp_path, state=state, writes=True)
+    verifier = DelegationVerifier(issuer_key=_public(authority), is_active=lambda claims: claims.grant_version == 7)
+    gateway = ExternalGateway(**settings, verifier=verifier)
+    principal = PrivacyPrincipal("owner", PrivacyScope.DIALOG, "thread")
+    requests = []
+    app = connector_service.create_app("api", _public(signer), path, tmp_path, verifier=verifier)
+    with TestClient(app) as client, PrivacyEngine.for_runtime() as privacy:
+        def exchange(kind: str, method: str, body: bytes | None = None) -> bytes:
+            """Читает подписанный файл напрямую для независимой проверки защиты шлюза от отката."""
+            if kind != "api":
+                raise FileNotFoundError
+            if body is None:
+                return path.read_bytes()
+            requests.append(decode_json(body))
+            response = client.post(f"/v1/{method}", content=body)
+            assert response.status_code == 200
+            return response.content
+
+        runtime = DynamicRuntime(gateway, privacy, state)
+        result = WireResult(operation_id="ticket", status="succeeded", data={"count": 1})
+        with (
+            patch.object(gateway, "_exchange", side_effect=exchange),
+            patch.object(connector_service, "call_driver", return_value=result),
+        ):
+            _publish(path, signer, "api")
+            tool = runtime.available("owner")["custom.lookup"]
+            params = dict(client_id="owner", operation_id="ticket", arguments={})
+            assert gateway.call(tool, **params) == result
+            assert requests.pop()["confirmed"] is False
+            _publish(path, signer, "api", protocol=2, revision=2)
+            tool = runtime.available("owner")["custom.lookup"]
+            assert gateway.call(tool, **params) == result
+            data = _publish(path, signer, "api", protocol=2, revision=3, effect="write")
+            tool = runtime.available("owner")["custom.lookup"]
+            assert runtime.select_delegated_write(principal, tool) == tool
+            assert runtime.select_delegated_write(principal, tool.model_copy(update={"digest": "b" * 64})) is None
+            proof = DelegationProof.model_validate(_delegate(data, authority)["authorization"]["proof"])
+            args = data["arguments"]
+            draft = runtime.run(tool, principal=principal, arguments=args, allowed_tokens=())
+            assert draft["status"] == "awaiting_confirmation" and len(requests) == 1
+            assert proof.signature not in str(draft)
+            write = dict(params, arguments=args)
+            with pytest.raises(ExternalDenied):
+                gateway.call(tool, **write, proof=proof, confirmed=True)
+            with pytest.raises(ExternalDenied):
+                gateway.call(tool, **write)
+            assert gateway.call(tool, **write, proof=proof) == result
+            with pytest.raises(ExternalUncertain):
+                gateway.call(tool, **write, proof=proof)
+            assert gateway.call(tool, **params, method="get_status") == result
+            assert gateway.call(tool, **params, method="cancel", confirmed=True) == result
+        assert [item["authorization"]["mode"] for item in requests] == [
+            "read", "delegated", "status", "user_confirmed",
+        ]
+        assert all(item["protocol"] == 2 and "confirmed" not in item for item in requests)
+        assert proof.signature not in caplog.text and proof.signature.encode() not in pg_support.dump_bytes(state)
+        restarted = ExternalGateway(**settings)
+        with patch.object(restarted, "_exchange", side_effect=exchange):
+            _publish(path, signer, "api", revision=4)
+            assert not restarted.available("owner")
+            _publish(path, signer, "api", protocol=2, revision=3, effect="read")
+            assert not restarted.available("owner")
+            _publish(path, signer, "api", protocol=2, revision=4)
+            assert restarted.available("owner")
 
 
 class _Gateway:

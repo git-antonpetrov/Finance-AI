@@ -15,7 +15,9 @@ from typing import Any
 
 import httpx
 
-from src.common.wire.connector import MAX_WIRE_BYTES, WireRequest, WireResult, canonical_json, decode_json
+from src.common.wire.connector import (
+    MAX_WIRE_BYTES, DriverRequestV2, WireRequest, WireResult, canonical_json, decode_json,
+)
 
 
 def browser_origins(setting: str) -> dict[str, str]:
@@ -30,12 +32,21 @@ def browser_origins(setting: str) -> dict[str, str]:
 
 
 def driver_envelope(
-    kind: str, method: str, request: WireRequest, origins: dict[str, str],
+    kind: str, method: str, request: WireRequest | DriverRequestV2, origins: dict[str, str],
 ) -> tuple[str, dict[str, Any]]:
     """Формирует команду без подстановки аргументов в пути, имена методов и источники."""
+    if type(request) not in (WireRequest, DriverRequestV2):
+        raise ValueError("Драйвер принимает только очищенную команду.")
     data = request.model_dump()
+    version = "v2" if isinstance(request, DriverRequestV2) else "v1"
     if kind == "api":
-        return f"/v1/{method}", data
+        if isinstance(request, DriverRequestV2) and request.provider_id in {"rag", "tavily"}:
+            # Встроенный драйвер повторно сверяет конверт чтения с каталогом на общем маршруте.
+            if request.mode != "read" or method != "execute":
+                raise ValueError("Драйвер знаний допускает только чтение.")
+            data["authorization"] = {"mode": data.pop("mode")}
+            return "/v1/execute", data
+        return f"/{version}/{method}", data
     if kind == "mcp":
         # Промежуточный драйвер отличает сверку и отмену от исполнения по _meta.method.
         # Внешнему MCP передаётся только подготовленный вызов разрешённого инструмента.
@@ -45,7 +56,7 @@ def driver_envelope(
             "params": {"name": request.tool_id, "arguments": args, "_meta": {"method": method, "request": data}},
         }
     if kind == "browser" and request.provider_id in origins:
-        return "/v1/scenario", {
+        return f"/{version}/scenario", {
             "origin": origins[request.provider_id], "scenario": request.tool_id, "method": method, "request": data,
         }
     raise ValueError("Для такого провайдера нет разрешённого сценария.")
@@ -69,7 +80,7 @@ def parse_response(raw: bytes, kind: str, operation_id: str) -> WireResult:
 
 
 async def call_driver(
-    directory: Path, kind: str, method: str, request: WireRequest, origins: dict[str, str],
+    directory: Path, kind: str, method: str, request: WireRequest | DriverRequestV2, origins: dict[str, str],
 ) -> WireResult:
     """Обращается к закрытому сокету без перенаправлений, автоматического повтора и распаковки."""
     if kind == "api" and request.provider_id in {"rag", "tavily"}:
