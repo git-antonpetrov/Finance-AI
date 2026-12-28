@@ -33,14 +33,13 @@ class Task(BaseModel):
     @model_validator(mode="after")
     def validate_inputs(self) -> Self:
         """Запрещает смешивать полномочия разных исполнителей в одной задаче."""
-        optional = self.model_fields_set & {"tool_id", "arguments", "query"}
         if self.agent in ("bank", "invest", "digital"):
-            if optional != {"tool_id", "arguments"} or not self.tool_id or self.arguments is None:
+            if not self.tool_id or self.arguments is None or self.query is not None:
                 raise ValueError("Для чтения нужен инструмент и его аргументы.")
         elif self.agent == "knowledge":
-            if optional != {"query"} or not self.query:
+            if not self.query or self.tool_id is not None or self.arguments is not None:
                 raise ValueError("Для поиска нужен вопрос.")
-        elif optional:
+        elif self.tool_id is not None or self.arguments is not None or self.query is not None:
             raise ValueError("Локальный расчёт не принимает внешние аргументы.")
         if self.agent == "strategies" and len(self.depends_on) < 2:
             raise ValueError("Для сравнения нужны два источника.")

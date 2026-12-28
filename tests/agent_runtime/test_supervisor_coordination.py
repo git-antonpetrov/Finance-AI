@@ -4,13 +4,14 @@ from contextlib import ExitStack
 import json
 from threading import Barrier
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 import pytest
 
 from src.agent_runtime.agents.supervisor import execution
+from src.agent_runtime.agents.supervisor.coordination import Coordinator
 from src.agent_runtime.agents.supervisor.planning import MAX_WAVES, Plan, TaskResult
 from src.agent_runtime.api import server as service
 from src.common.wire.connector import ExternalTool, WireResult
@@ -232,6 +233,37 @@ def test_iteration_and_model_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     assert gateway.reads == ["bank"]
     monkeypatch.setattr(execution, "MAX_MODEL_CALLS", 1)
     assert _execute([_task("knowledge")], _Gateway())["status"] == "plan_limit"
+
+
+def test_nullable_task_fields() -> None:
+    """Принимает пустые необязательные поля после сериализации всех шести типов задач."""
+    plan = Plan(version=1, tasks=_mixed())
+    assert Plan.model_validate_json(plan.model_dump_json()) == plan
+
+
+@pytest.mark.parametrize("task", [
+    _task("bank", query="узнай срок"), _task("bank", arguments=None), _task("bank", tool_id=None),
+    _task("knowledge", arguments={}), _task("knowledge", query=None), _task("analytics", tool_id="test.bank"),
+])
+def test_task_rejects_wrong_agent_fields(task: dict) -> None:
+    """Запрещает чужие параметры и отсутствие обязательных параметров."""
+    with pytest.raises(ValueError):
+        Plan(version=1, tasks=[task])
+
+
+def test_missing_knowledge_gateway_stops_before_analytics() -> None:
+    """Не запускает даже первую волну, если последующий поиск заведомо недоступен."""
+    analytics = Mock()
+    analytics.run.return_value = {"status": "analytics_error"}
+    knowledge = Mock()
+    coordinator = Coordinator(
+        Plan(version=1, tasks=[_task("analytics"), _task("knowledge", "analytics")]),
+        message=_MESSAGE, principal=execution.Supervisor._dialog_principal("alice", "dialog"),
+        catalog={}, dynamic=None, analytics=analytics, knowledge=knowledge,
+    )
+    assert coordinator.run()["status"] == "plan_abstained"
+    analytics.run.assert_not_called()
+    knowledge.assert_not_called()
 
 
 def test_strict_versions() -> None:

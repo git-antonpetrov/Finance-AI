@@ -102,8 +102,11 @@ class Coordinator:
         if requires_check(self.message) and not any(task.agent == "knowledge" for task in self.tasks):
             return "plan_abstained"
         for task in self.tasks:
-            if task.agent == "knowledge" and not valid_question(task.query or "", self.message):
-                return "plan_error"
+            if task.agent == "knowledge":
+                if not valid_question(task.query or "", self.message):
+                    return "plan_error"
+                if self.dynamic is None:
+                    return "plan_abstained"
             if task.agent == "analytics" and self.analytics is None:
                 return "plan_abstained"
             if task.agent not in self.readers:
@@ -186,7 +189,7 @@ class Coordinator:
         ]
 
     def _join(self, state: _State) -> Command[Literal["dispatch", "__end__"]]:
-        """Повторяет конфликтующие чтения один раз и отбрасывает зависимые выводы при пересмотре."""
+        """Повторяет спорные чтения один раз или останавливает план, если уже приняты зависимые результаты."""
         accepted = {item.id: item for item in state["history"]}
         items = [accepted[task.id] for task in self.tasks if task.id in accepted]
         waves = state["iterations"] + 1
