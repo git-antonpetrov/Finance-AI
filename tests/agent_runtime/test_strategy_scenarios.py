@@ -1325,20 +1325,41 @@ def test_knowledge_strict_iso_date_undated_report_and_requested_reference_date()
     assert historical_fresh["sufficient"] is True
     assert "knowledge.stale" not in historical_fresh["gaps"]
 
-    # 3. ISO date with trailing junk rejected in both _report and evaluate_knowledge_scenario
-    junk_fact = {
-        "origin": "rag",
-        "source_url": "https://rag.test/junk",
-        "revision_date": "2026-12-28junk",
-        "quote": "Комиссия 5 процентов.",
-    }
-    junk_report = agent._report({"query": "Комиссия", "mode": "RAG_ONLY", "rag": [junk_fact], "web": []})
-    assert junk_report["sufficient"] is False
-    assert "knowledge.malformed" in junk_report["gaps"]
+    # 3. Malformed ISO dates (trailing junk, bad separator, bare date with Z) rejected in both paths
+    for malformed_rev in ("2026-12-28junk", "2026-12-28X12:00", "2026-12-28Z"):
+        bad_fact = {
+            "origin": "rag",
+            "source_url": "https://rag.test/malformed",
+            "revision_date": malformed_rev,
+            "quote": "Комиссия 5 процентов.",
+        }
+        bad_report = agent._report({"query": "Комиссия", "mode": "RAG_ONLY", "rag": [bad_fact], "web": []})
+        assert bad_report["sufficient"] is False
+        assert "knowledge.malformed" in bad_report["gaps"]
 
-    junk_scenario = evaluate_knowledge_scenario("verify_claim", [junk_fact], as_of=_AS_OF.date())
-    assert junk_scenario["status"] == "abstained"
-    assert junk_scenario["reason"] == "malformed_evidence"
+        bad_scenario = evaluate_knowledge_scenario("verify_claim", [bad_fact], as_of=_AS_OF.date())
+        assert bad_scenario["status"] == "abstained"
+        assert bad_scenario["reason"] == "malformed_evidence"
+
+    # 4. Valid strict ISO date and ISO datetime with Z accepted in both _report and evaluate_knowledge_scenario
+    for valid_rev in ("2026-12-28", "2026-12-28T12:00:00Z"):
+        good_fact = {
+            "origin": "rag",
+            "source_url": "https://rag.test/valid",
+            "document_id": "doc-valid",
+            "version": "v1",
+            "locator": "ст. 1",
+            "revision_date": valid_rev,
+            "quote": "Комиссия 5 процентов.",
+        }
+        good_report = strict_agent._report(
+            {"query": "Комиссия на 2026-12-28", "mode": "RAG_ONLY", "rag": [good_fact], "web": []}
+        )
+        assert good_report["sufficient"] is True
+        assert "knowledge.malformed" not in good_report["gaps"]
+
+        good_scenario = evaluate_knowledge_scenario("verify_claim", [good_fact], as_of=date(2026, 12, 28))
+        assert good_scenario["status"] == "verified"
 
 
 def test_forecast_enforces_client_id_owner_on_snapshots_and_cashflow_rows() -> None:
@@ -1460,15 +1481,22 @@ def test_future_dated_snapshots_rejected_across_all_four_financial_domains() -> 
 
 
 def test_banking_cashflow_excludes_failed_cancelled_rejected_and_pending_transactions() -> None:
-    """Проверяет учёт только завершённых банковских операций в cashflow_overview (Extra-3)."""
+    """Проверяет строгий белый список статусов completed/settled в cashflow_overview (Extra-3)."""
     res = evaluate_banking_scenario(
         "cashflow_overview",
         {
             "snapshot_at": _AS_OF.isoformat(),
             "accounts": [{"account_id": "a1", "currency": "RUB", "balance": "1000.00", "status": "active"}],
             "transactions": [
-                {"currency": "RUB", "amount": "200.00", "direction": "in", "status": "completed"},
-                {"currency": "RUB", "amount": "50.00", "direction": "out", "status": "settled"},
+                {"currency": "RUB", "amount": "200.00", "direction": "in", "status": " completed "},
+                {"currency": "RUB", "amount": "50.00", "direction": "out", "status": "Settled"},
+                {"currency": "RUB", "amount": "950.00", "direction": "in"},
+                {"currency": "RUB", "amount": "940.00", "direction": "in", "status": None},
+                {"currency": "RUB", "amount": "930.00", "direction": "out", "status": ""},
+                {"currency": "RUB", "amount": "920.00", "direction": "out", "status": "   "},
+                {"currency": "RUB", "amount": "915.00", "direction": "in", "status": 200},
+                {"currency": "RUB", "amount": "910.00", "direction": "in", "status": "posted"},
+                {"currency": "RUB", "amount": "905.00", "direction": "out", "status": "succeeded"},
                 {"currency": "RUB", "amount": "900.00", "direction": "in", "status": "failed"},
                 {"currency": "RUB", "amount": "800.00", "direction": "out", "status": "cancelled"},
                 {"currency": "RUB", "amount": "700.00", "direction": "out", "status": "rejected"},

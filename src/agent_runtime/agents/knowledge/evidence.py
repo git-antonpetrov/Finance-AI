@@ -16,6 +16,10 @@ from .models import Assessment, ResearchModel
 from .rag.excerpts import redact_rag_text_safe
 
 _NUMBER = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
 _SCORE_QUANT = Decimal("0.0001")
 _DEFAULT_MAX_AGE_DAYS = 365
 
@@ -36,24 +40,25 @@ def _fraction_to_decimal(value: Fraction, *, quant: Decimal = _SCORE_QUANT) -> D
 
 
 def _parse_revision_date(raw: object) -> date | None:
-    """Разбирает дату редакции из полной ISO-строки или объекта ``date``/``datetime``."""
+    """Разбирает дату редакции из строгой ISO-строки или объекта ``date``/``datetime``."""
     if isinstance(raw, datetime):
         return raw.astimezone(UTC).date() if raw.tzinfo else raw.date()
     if isinstance(raw, date):
         return raw
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
-        if len(text) == 10:
+        if _ISO_DATE_RE.fullmatch(text):
             try:
                 return date.fromisoformat(text)
             except ValueError:
                 return None
-        iso_dt = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
-        try:
-            parsed = datetime.fromisoformat(iso_dt)
-        except ValueError:
-            return None
-        return parsed.astimezone(UTC).date() if parsed.tzinfo else parsed.date()
+        if _ISO_DATETIME_RE.fullmatch(text):
+            iso_dt = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+            try:
+                parsed = datetime.fromisoformat(iso_dt)
+            except ValueError:
+                return None
+            return parsed.astimezone(UTC).date() if parsed.tzinfo else parsed.date()
     return None
 
 

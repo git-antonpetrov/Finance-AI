@@ -17,17 +17,17 @@ _QUANT = Decimal("0.01")
 _SUPPORTED_BANKING_INTENTS = frozenset(
     {"balance_summary", "cashflow_overview", "liquidity_check", "account_restrictions"}
 )
-_COMPLETED_TX_STATUSES = frozenset({"completed", "succeeded", "posted", "settled"})
+_COMPLETED_TX_STATUSES = frozenset({"completed", "settled"})
 
 
 def _is_eligible_transaction(tx: Mapping[str, Any]) -> bool:
-    """Отбирает только завершённые банковские операции, исключая неуспешные и ожидающие."""
+    """Отбирает только завершённые банковские операции со статусом ``completed`` или ``settled``."""
     raw_status = tx.get("status")
-    if raw_status is None:
-        return True
-    status = str(raw_status).strip().lower()
+    if not isinstance(raw_status, str):
+        return False
+    status = raw_status.strip().lower()
     if not status:
-        return True
+        return False
     return status in _COMPLETED_TX_STATUSES
 
 
