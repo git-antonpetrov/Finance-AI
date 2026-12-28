@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
 import re
 import time
+from typing import Any
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
@@ -13,13 +14,16 @@ from langgraph.graph import END, START, StateGraph
 from ...tools.connectors.gateway import ExternalGateway, ExternalUncertain
 from ...privacy.models import SAFE_PLACEHOLDERS, TOKEN_REGEX
 from ...shared.models import ModelCallError
-from .evidence import assess, conflicts
+from .evidence import assess, check_freshness, conflicts, detect_source_conflicts, score_provenance
 from .instructions import PLAN
 from .models import Mode, Plan, ResearchModel, ResearchState
 from .rag.excerpts import RagHit, RagSearchError, redact_rag_text_safe
+from .rag.reporting import PendingKnowledgeGapStore
 from .routing import choose_mode, requires_check
 
-__all__ = ["KnowledgeAgent", "Mode", "choose_mode", "requires_check"]
+__all__ = ["KnowledgeAgent", "Mode", "choose_mode", "evaluate_knowledge_scenario", "requires_check"]
+
+_SUPPORTED_KNOWLEDGE_INTENTS = frozenset({"verify_claim", "check_freshness", "detect_conflicts"})
 
 _MAX_CALLS = 6
 _DAY = re.compile(r"\b(?:на|от) (\d{4}-\d{2}-\d{2})\b", re.I)
@@ -31,13 +35,14 @@ class KnowledgeAgent:
 
     def __init__(
         self, gateway: ExternalGateway, owner: str, suggest_topic: Callable[[str], None] | None = None,
-        *, model: ResearchModel | None = None,
+        *, model: ResearchModel | None = None, gap_store: PendingKnowledgeGapStore | None = None,
     ) -> None:
         """Привязывает исследование к владельцу и подписанному каталогу."""
         self.model = model
         self.gateway = gateway
         self.owner = owner
         self.suggest_topic = suggest_topic
+        self.gap_store = gap_store
         self.deadline = time.monotonic() + 40
         self.tools = [tool for tool in gateway.available(owner).values() if tool.domain == "knowledge"]
         self.calls = 0
@@ -142,8 +147,16 @@ class KnowledgeAgent:
             if data["status"] != "ok":
                 gaps.append(f"{family}.{data['status']}")
             facts = self._facts(data, family)
-            if not facts and data["status"] == "empty" and family == "rag" and self.suggest_topic:
-                self.suggest_topic(query)
+            if not facts and data["status"] == "empty" and family == "rag":
+                if self.suggest_topic:
+                    self.suggest_topic(query)
+                if self.gap_store is not None:
+                    self.gap_store.record_gap(
+                        query,
+                        domain="knowledge",
+                        reason_code="rag.empty",
+                        owner_scope=self.owner,
+                    )
             if facts:
                 if family == "web":
                     action = "web_extract"
@@ -232,12 +245,22 @@ class KnowledgeAgent:
         """Сверяет группы, отмечает пробелы и даёт модели оценить достаточную выдачу."""
         query = state["query"]
         rag, web = state.get("rag", []), state.get("web", [])
-        contradictions = conflicts(rag + web)
+        all_facts = rag + web
+        contradictions = conflicts(all_facts)
         gaps = list(state.get("gaps", []))
         sufficient = (bool(rag) or state["mode"] == "WEB_ONLY") and (bool(web) or state["mode"] == "RAG_ONLY")
+        now_utc = datetime.now(UTC)
+        provenance = score_provenance(
+            all_facts,
+            contradictions=contradictions,
+            gaps=gaps,
+            as_of=now_utc.date(),
+        )
         report = {
-            "mode": state["mode"], "facts": rag + web, "checked_at": datetime.now(UTC).isoformat(),
+            "mode": state["mode"], "facts": all_facts, "checked_at": now_utc.isoformat(),
             "gaps": gaps, "contradictions": contradictions,
+            "freshness": provenance["freshness"],
+            "provenance": provenance,
             "sufficient": sufficient and not gaps and not contradictions,
         }
         if self.model is not None and report["sufficient"] and time.monotonic() < self.deadline:
@@ -246,9 +269,133 @@ class KnowledgeAgent:
             except (ValueError, ModelCallError):
                 report["gaps"].append("knowledge.unverified")
                 report["sufficient"] = False
+            report["provenance"] = score_provenance(
+                all_facts,
+                contradictions=report["contradictions"],
+                gaps=report["gaps"],
+                as_of=now_utc.date(),
+            )
+            report["freshness"] = report["provenance"]["freshness"]
         if time.monotonic() >= self.deadline:
             report["gaps"].append("knowledge.timeout")
             report["sufficient"] = False
             report.pop("summary", None)
             report.pop("citations", None)
         return report
+
+
+def evaluate_knowledge_scenario(
+    intent: str,
+    facts: Sequence[Mapping[str, Any]] | None,
+    *,
+    query: str = "",
+    tool_available: bool = True,
+    as_of: date | None = None,
+    max_age_days: int = 365,
+    require_fresh: bool = True,
+    gap_store: PendingKnowledgeGapStore | None = None,
+    owner_scope: str = "shared",
+) -> dict[str, Any]:
+    """Оценивает сценарий домена знаний по фиксированному набору выдержек без сетевых вызовов.
+
+    Аргументы:
+        intent: Доменное намерение (``verify_claim``, ``check_freshness``, ``detect_conflicts``).
+        facts: Последовательность выдержек или ``None`` при отсутствии источника.
+        query: Необязательный текст запроса для фиксации обезличенного пробела.
+        tool_available: Признак доступности провайдера знаний.
+        as_of: Опорная дата проверки актуальности.
+        max_age_days: Порог свежести редакций в днях.
+        require_fresh: Требовать ли свежесть источников для подтверждённого ответа.
+        gap_store: Необязательное зашифрованное хранилище ненормативных пробелов.
+        owner_scope: Область шифрования для записи пробела.
+
+    Возвращает:
+        Детерминированный словарь с итогом проверки, свежестью, конфликтами и оценкой происхождения.
+    """
+    if intent not in _SUPPORTED_KNOWLEDGE_INTENTS:
+        return {
+            "domain": "knowledge",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "unsupported_intent",
+            "message": f"Намерение {intent!r} не поддерживается доменом знаний.",
+        }
+    if not tool_available:
+        return {
+            "domain": "knowledge",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "tool_unavailable",
+            "message": "Провайдер базы знаний недоступен.",
+        }
+    fact_list = [dict(item) for item in (facts or ())]
+    if not fact_list:
+        gap_record = (
+            gap_store.record_gap(
+                query,
+                domain="knowledge",
+                reason_code="rag.empty",
+                owner_scope=owner_scope,
+            )
+            if gap_store is not None and query
+            else None
+        )
+        return {
+            "domain": "knowledge",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "missing_evidence",
+            "message": "Подтверждённые выдержки отсутствуют.",
+            "freshness": check_freshness(fact_list, as_of=as_of, max_age_days=max_age_days),
+            "provenance": score_provenance(fact_list, gaps=["rag.empty"], as_of=as_of, max_age_days=max_age_days),
+            "gap_recorded": gap_record,
+        }
+
+    conflict_pairs = conflicts(fact_list)
+    conflict_details = detect_source_conflicts(fact_list)
+    freshness = check_freshness(fact_list, as_of=as_of, max_age_days=max_age_days)
+    gaps: list[str] = []
+    if freshness["stale_count"] > 0:
+        gaps.append("knowledge.stale")
+    provenance = score_provenance(
+        fact_list,
+        contradictions=conflict_pairs,
+        gaps=gaps,
+        as_of=as_of,
+        max_age_days=max_age_days,
+    )
+    if conflict_pairs:
+        return {
+            "domain": "knowledge",
+            "intent": intent,
+            "status": "conflict",
+            "reason": "conflicting_sources",
+            "message": "Обнаружены противоречия между источниками; вывод не подтверждён.",
+            "contradictions": conflict_pairs,
+            "conflict_details": conflict_details,
+            "freshness": freshness,
+            "provenance": provenance,
+        }
+    if require_fresh and freshness["stale_count"] > 0:
+        return {
+            "domain": "knowledge",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "stale_data",
+            "message": "Источники устарели относительно порога актуальности.",
+            "contradictions": [],
+            "conflict_details": [],
+            "freshness": freshness,
+            "provenance": provenance,
+        }
+    return {
+        "domain": "knowledge",
+        "intent": intent,
+        "status": "verified",
+        "reason": None,
+        "message": "Свидетельства проверены без противоречий.",
+        "contradictions": [],
+        "conflict_details": [],
+        "freshness": freshness,
+        "provenance": provenance,
+    }

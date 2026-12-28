@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from calendar import monthrange
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
+from decimal import Decimal
 import re
 from typing import Any, TypedDict
 import weakref
@@ -33,6 +34,13 @@ from .engine import (
     compute_period_report,
     compute_summary,
     resolve_period_bounds,
+)
+from .forecast import (
+    CashFlowObservation,
+    ForecastRequest,
+    ForecastResult,
+    build_cashflow_forecast,
+    forecast_from_snapshots,
 )
 from .instructions import ANALYTICS_INTENT_INSTRUCTION
 from .models import (
@@ -233,6 +241,59 @@ class AnalyticsRuntime:
                     }
                 )
         return result["outcome"]
+
+    def forecast(
+        self,
+        *,
+        client_id: str,
+        currency: str = "RUB",
+        horizon_periods: int = 3,
+        liquidity_floor: Decimal = Decimal("0.00"),
+        observations: Sequence[CashFlowObservation] | None = None,
+        current_balance: Decimal | None = None,
+        expected_observations: int | None = None,
+        planned_obligations: Mapping[int, Decimal] | None = None,
+        as_of: datetime | None = None,
+        max_freshness_hours: int = 24,
+        min_observations: int = 2,
+    ) -> dict[str, Any]:
+        """Строит детерминированный прогноз потоков и остатков без изменения состояния хранилища."""
+        clean_client = validate_identifier(client_id, field_name="client_id")
+        now_utc = as_of.astimezone(UTC) if as_of is not None and as_of.tzinfo else (
+            as_of.replace(tzinfo=UTC) if as_of is not None else self._clock().astimezone(UTC)
+        )
+        if observations is not None:
+            balance = current_balance if current_balance is not None else Decimal("0.00")
+            result = build_cashflow_forecast(
+                ForecastRequest(
+                    client_id=clean_client,
+                    currency=currency,
+                    current_balance=balance,
+                    observations=observations,
+                    horizon_periods=horizon_periods,
+                    expected_observations=expected_observations,
+                    liquidity_floor=liquidity_floor,
+                    planned_obligations=planned_obligations or {},
+                    as_of=now_utc,
+                    max_freshness_hours=max_freshness_hours,
+                    min_observations=min_observations,
+                )
+            )
+        else:
+            snapshots = self._stored_history(clean_client, "bank", connection_id=None)
+            result = forecast_from_snapshots(
+                snapshots,
+                client_id=clean_client,
+                currency=currency,
+                horizon_periods=horizon_periods,
+                liquidity_floor=liquidity_floor,
+                planned_obligations=planned_obligations,
+                as_of=now_utc,
+                max_freshness_hours=max_freshness_hours,
+                expected_observations=expected_observations,
+                min_observations=min_observations,
+            )
+        return _format_forecast_outcome(result)
 
     def _build_report(self, state: _State) -> _State:
         """Уточняет период, получает доступные снимки и рассчитывает показатели."""
@@ -790,3 +851,137 @@ def _format_report(report: dict[str, Any]) -> str:
             lines.append(source["reason"])
     lines.append(report["coverage_note"])
     return " ".join(lines)
+
+
+_SUPPORTED_ANALYTICS_INTENTS = frozenset({"summary", "forecast"})
+
+
+def _format_forecast_outcome(forecast_result: ForecastResult) -> dict[str, Any]:
+    """Формирует структурированный ответ прогноза аналитики."""
+    data = forecast_result.to_dict()
+    if forecast_result.status == "forecast_abstained":
+        return {
+            "status": "analytics_abstained",
+            "message": forecast_result.abstention_reason or "Прогноз не может быть построен.",
+            "forecast_data": data,
+        }
+    shortfall_note = (
+        f" Обнаружен риск кассового разрыва в периоде {forecast_result.first_shortfall_period} "
+        f"(максимальный дефицит {data['max_shortfall_amount']} {forecast_result.currency})."
+        if forecast_result.shortfall_detected
+        else " Кассовых разрывов на горизонте не выявлено."
+    )
+    message = (
+        f"Прогноз ({forecast_result.currency}) на {len(forecast_result.points)} пер.: "
+        f"базовый чистый поток {data['baseline_net_flow']}, уверенность {data['confidence_score']}, "
+        f"полнота {data['completeness_status']}, актуальность {data['freshness_status']}."
+        f"{shortfall_note}"
+    )
+    return {
+        "status": "analytics_forecast",
+        "message": message,
+        "forecast_data": data,
+    }
+
+
+def evaluate_analytics_scenario(
+    intent: str,
+    *,
+    client_id: str,
+    tool_available: bool = True,
+    forecast_request: ForecastRequest | None = None,
+    datasets: Mapping[AnalyticsDomain, DomainDataset] | None = None,
+    require_fresh: bool = False,
+) -> dict[str, Any]:
+    """Выполняет детерминированный аналитический сценарий по фиксированным данным без побочных эффектов.
+
+    Аргументы:
+        intent: Доменное намерение (``summary`` или ``forecast``).
+        client_id: Идентификатор владельца.
+        tool_available: Признак доступности аналитического источника.
+        forecast_request: Входные данные прогноза для намерения ``forecast``.
+        datasets: Загруженные срезы доменов для намерения ``summary``.
+        require_fresh: Требовать ли свежие данные для подтверждённого ответа.
+
+    Возвращает:
+        Словарь со статусом ``verified`` или ``abstained`` и расчётными данными.
+    """
+    if intent not in _SUPPORTED_ANALYTICS_INTENTS:
+        return {
+            "domain": "analytics",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "unsupported_intent",
+            "message": f"Намерение {intent!r} не поддерживается доменом аналитики.",
+        }
+    if not tool_available:
+        return {
+            "domain": "analytics",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "tool_unavailable",
+            "message": "Источник аналитических данных недоступен.",
+        }
+    if intent == "forecast":
+        if forecast_request is None:
+            return {
+                "domain": "analytics",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "missing_data",
+                "message": "Не передан набор наблюдений для расчёта прогноза.",
+            }
+        result = build_cashflow_forecast(forecast_request)
+        if result.status == "forecast_abstained":
+            return {
+                "domain": "analytics",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "insufficient_data",
+                "message": result.abstention_reason or "Недостаточно данных для прогноза.",
+                "data": result.to_dict(),
+            }
+        if require_fresh and result.freshness_status != "fresh":
+            return {
+                "domain": "analytics",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "stale_data",
+                "message": "Данные прогноза устарели относительно порога свежести.",
+                "data": result.to_dict(),
+            }
+        return {
+            "domain": "analytics",
+            "intent": intent,
+            "status": "verified",
+            "reason": None,
+            "message": _format_forecast_outcome(result)["message"],
+            "data": result.to_dict(),
+        }
+
+    if not datasets:
+        return {
+            "domain": "analytics",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "missing_data",
+            "message": "Срезы доменов для аналитической сводки отсутствуют.",
+        }
+    requested = [domain for domain in ALL_ANALYTICS_DOMAINS if domain in datasets]
+    if require_fresh and any(datasets[d].status != "fresh" for d in requested):
+        return {
+            "domain": "analytics",
+            "intent": intent,
+            "status": "abstained",
+            "reason": "stale_data",
+            "message": "Часть источников аналитической сводки устарела или неполна.",
+        }
+    report = compute_summary(datasets=dict(datasets), requested_domains=requested, data_mode="snapshots_only")
+    return {
+        "domain": "analytics",
+        "intent": intent,
+        "status": "verified",
+        "reason": None,
+        "message": _format_report(report),
+        "data": report,
+    }
