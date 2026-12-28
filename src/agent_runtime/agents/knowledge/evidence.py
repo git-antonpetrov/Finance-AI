@@ -18,7 +18,7 @@ from .rag.excerpts import redact_rag_text_safe
 _NUMBER = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?$"
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$"
 )
 _SCORE_QUANT = Decimal("0.0001")
 _DEFAULT_MAX_AGE_DAYS = 365
@@ -42,7 +42,12 @@ def _fraction_to_decimal(value: Fraction, *, quant: Decimal = _SCORE_QUANT) -> D
 def _parse_revision_date(raw: object) -> date | None:
     """Разбирает дату редакции из строгой ISO-строки или объекта ``date``/``datetime``."""
     if isinstance(raw, datetime):
-        return raw.astimezone(UTC).date() if raw.tzinfo else raw.date()
+        if raw.tzinfo:
+            try:
+                return raw.astimezone(UTC).date()
+            except (ValueError, OverflowError):
+                return None
+        return raw.date()
     if isinstance(raw, date):
         return raw
     if isinstance(raw, str) and raw.strip():
@@ -56,9 +61,9 @@ def _parse_revision_date(raw: object) -> date | None:
             iso_dt = f"{text[:-1]}+00:00" if text.endswith("Z") else text
             try:
                 parsed = datetime.fromisoformat(iso_dt)
-            except ValueError:
+                return parsed.astimezone(UTC).date() if parsed.tzinfo else parsed.date()
+            except (ValueError, OverflowError):
                 return None
-            return parsed.astimezone(UTC).date() if parsed.tzinfo else parsed.date()
     return None
 
 

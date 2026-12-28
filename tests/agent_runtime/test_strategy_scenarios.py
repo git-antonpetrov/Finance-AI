@@ -1325,8 +1325,14 @@ def test_knowledge_strict_iso_date_undated_report_and_requested_reference_date()
     assert historical_fresh["sufficient"] is True
     assert "knowledge.stale" not in historical_fresh["gaps"]
 
-    # 3. Malformed ISO dates (trailing junk, bad separator, bare date with Z) rejected in both paths
-    for malformed_rev in ("2026-12-28junk", "2026-12-28X12:00", "2026-12-28Z"):
+    # 3. Malformed ISO dates (trailing junk, bad separator, bare date with Z, invalid TZ offset, UTC overflow) rejected in both paths
+    for malformed_rev in (
+        "2026-12-28junk",
+        "2026-12-28X12:00",
+        "2026-12-28Z",
+        "2026-12-28T12:00:00+00:99",
+        "0001-01-01T00:00:00+01:00",
+    ):
         bad_fact = {
             "origin": "rag",
             "source_url": "https://rag.test/malformed",
