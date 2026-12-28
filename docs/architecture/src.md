@@ -4,10 +4,12 @@
 
 | Каталог | Ответственность |
 | --- | --- |
-| `src/agent_runtime/agents/supervisor` | [Supervisor и CLI](runtime.md#локальный-запуск-supervisor), выбор маршрута (`answer`, `clarify`, `rag`, `external`, `analytics`), согласование, идемпотентность и возобновление операций |
+| `src/agent_runtime/agents/supervisor` | [Supervisor](runtime.md#маршрутизация) и общий исполнитель API и CLI. Выбор маршрута, проверка плана, запуск готовых задач, сверка результатов и возобновление операций |
+| `src/agent_runtime/agents/banking`, `src/agent_runtime/agents/investments` | Чтение банковских и инвестиционных данных через инструменты подписанного каталога владельца |
+| `src/agent_runtime/agents/strategies` | Сопоставление результатов предшествующих задач внутри плана без доступа к исполнению поручений |
 | `src/agent_runtime/agents/knowledge` | [Агент знаний](runtime.md#база-знаний), выбор и проверка источников, поиск по корпусу и в интернете через подписанные каталоги и отчётность через `RagReportingClient` |
 | `src/agent_runtime/agents/analytics` | Аналитика (`AnalyticsRuntime`, `AnalyticsStore`): прямое чтение сохранённых снимков из `runtime_db` |
-| `src/agent_runtime/agents/digital_ruble` | Контур DSL смарт-контрактов цифрового рубля: автор, каталог шаблонов, компилятор, модели и песочница исполнения (`smart_contracts/`) |
+| `src/agent_runtime/agents/digital_ruble` | Чтение данных цифрового рубля через коннекторы. Подготовка, компиляция и проверка смарт-контрактов в локальной песочнице (`smart_contracts/`) |
 | `src/agent_runtime/api`, `jobs` | [Внутренний API](runtime-api.md), аутентификация, проверка доступности, очередь и изоляция заданий |
 | `src/agent_runtime/tools` | [Динамические инструменты рантайма](tools.md): реэкспорт `ExternalGateway` и `DynamicRuntime` из `tools/connectors` (`gateway.py`, `runtime.py`) для обнаружения подписанных каталогов, проверки схем и прав, подтверждений и журнала внешних операций |
 | `src/agent_runtime/privacy` | Обезличивание, восстановление разрешённых данных, проверка идентификаторов и [исходящих запросов](../security/privacy.md) |

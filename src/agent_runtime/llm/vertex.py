@@ -10,6 +10,7 @@ from typing import Any, get_args
 
 import httpx
 
+from ..agents.supervisor.planning import plan_schema
 from ..privacy.engine import get_active_privacy_context, validate_active_llm_egress
 from ..privacy.egress import EgressValidator
 from ..shared.models import ModelCallError, Route
@@ -29,6 +30,7 @@ def _default_route_schema(*, external: bool = False) -> dict[str, Any]:
         "properties": {
             "route": {"type": "string", "enum": list(get_args(Route))},
             "text": {"type": "string"},
+            "plan": plan_schema(),
             "knowledge_mode": {"type": "string", "enum": ["RAG_ONLY", "WEB_ONLY", "RAG_AND_WEB"]},
             "knowledge_query": {"type": "string"},
         },

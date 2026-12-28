@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import json
 from pathlib import Path
 from tests.helpers import pg_support
 import time
@@ -10,6 +11,7 @@ from typing import Any, Iterator
 import pytest
 
 from src.agent_runtime.jobs.queue import JobError, Jobs
+from src.agent_runtime.jobs.worker import _outcome
 
 
 def _execute(**params: Any) -> dict[str, Any]:
@@ -187,3 +189,12 @@ def test_jobs_error_boundary(tmp_path: Path) -> None:
         task = jobs.submit("client", "slow", first, message="wait")
         assert _wait(jobs, task["task_id"], "interrupted")["error"] == "execution_timeout"
         assert jobs.healthy()
+
+
+@pytest.mark.parametrize("status", ["plan_completed", "plan_abstained", "clarify", "plan_error", "plan_limit"])
+def test_worker_maps_plan_outcomes(status: str) -> None:
+    """Сохраняет отказ от вывода и уточнение как успешные ответы, а сбои как ошибки."""
+    raw = json.dumps({"route": "plan", "status": status}).encode()
+    failed = status in {"plan_error", "plan_limit"}
+    assert _outcome(raw) == ("failed" if failed else "succeeded", status if failed else None, raw)
+    assert _outcome(b"reconciliation_required") == ("interrupted", "reconciliation_required", None)
