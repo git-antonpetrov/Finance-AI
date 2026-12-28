@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import Context, ContextVar
 import copy
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 import json
 from string import hexdigits
 import threading
@@ -62,7 +63,9 @@ from ..knowledge.routing import (
     requires_check,
     valid_question,
 )
+from .coordination import Coordinator, stopped
 from .instructions import EXTERNAL_INSTRUCTION, SUPERVISOR_INSTRUCTION
+from .planning import Plan
 
 if TYPE_CHECKING:
     from src.common.wire.connector import ExternalTool
@@ -76,6 +79,10 @@ RECURSION_LIMIT = 24
 
 Status = (
     Literal[
+        "plan_completed",
+        "plan_abstained",
+        "plan_error",
+        "plan_limit",
         "answer",
         "clarify",
         "branch_unavailable",
@@ -121,6 +128,14 @@ class SupervisorModel(Protocol):
         """
 
 
+class _InvalidDecision(Exception):
+    """Запрещает локальное выполнение при нарушении формата ответа модели."""
+
+
+class _InvalidPlan(Exception):
+    """Отделяет ошибку плана от отказа модели с локальным аналитическим резервом."""
+
+
 class _Decision(BaseModel):
     """Проверяет недоверенный выбор модели и текст для диалоговых маршрутов."""
 
@@ -128,6 +143,7 @@ class _Decision(BaseModel):
 
     route: Route | Literal["external"]
     text: str | None = Field(default=None, min_length=1, max_length=MAX_REPLY_LENGTH)
+    plan: Plan | None = None
     knowledge_mode: Mode | None = None
     knowledge_query: str | None = Field(default=None, min_length=1, max_length=400)
     tool_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -137,6 +153,11 @@ class _Decision(BaseModel):
     @model_validator(mode="after")
     def _validate_dialog_text(self) -> "_Decision":
         """Требует непустой текст для ответа или уточнения."""
+        if self.route == "plan":
+            if self.plan is None or self.model_fields_set != {"route", "plan"}:
+                raise ValueError("Ожидается только план чтения.")
+        elif "plan" in self.model_fields_set:
+            raise ValueError("План не относится к этому маршруту.")
         if self.route in ("answer", "clarify") and self.text is None:
             raise ValueError("Для диалогового маршрута нужен текст.")
         if self.route == "external":
@@ -168,6 +189,7 @@ class SupervisorResult:
     analytics_data: dict[str, Any] | None = None
     external_data: dict[str, Any] | None = None
     knowledge_data: dict[str, Any] | None = None
+    plan_data: dict[str, Any] | None = None
 
 
 class _GraphInput(TypedDict):
@@ -466,7 +488,26 @@ class Supervisor:
                     if summary and not any(tool.domain == "analytics" for tool in catalog.values()):
                         result = self._run_analytics(safe_message, client_id=client_id, thread_id=thread_id)
                         return replace(result, knowledge_data=session.evidence) if session else result
-                    decision = self._get_decision(safe_message, catalog)
+                    try:
+                        decision = self._get_decision(safe_message, catalog)
+                    except _InvalidDecision:
+                        return SupervisorResult(
+                            thread_id=thread_id, status="model_error", route=None, message=_MODEL_ERROR_MESSAGE,
+                        )
+                    except _InvalidPlan:
+                        return SupervisorResult(thread_id=thread_id, **stopped("plan_error"))
+                    if decision is not None and decision.plan is not None:
+                        payload = stopped("plan_abstained")
+                        if client_id is not None:
+                            payload = Coordinator(
+                                decision.plan, message=safe_message, principal=dialog_principal, catalog=catalog,
+                                dynamic=self._dynamic, analytics=self._analytics,
+                                knowledge=partial(self._knowledge, suggest=False),
+                            ).run()
+                        self._sync_branch_checkpoint(
+                            thread_id=thread_id, client_id=client_id, result_payload=payload, as_node="reply",
+                        )
+                        return _result_from_payload(payload, thread_id=thread_id)
                     route = decision.route if decision is not None else None
                     evidence = None
                     if decision and route in ("external", "bank", "digital", "invest", "analytics") and (
@@ -561,7 +602,7 @@ class Supervisor:
         result_payload: dict[str, Any],
         as_node: str,
     ) -> None:
-        """Синхронизирует состояние checkpointer с итогом выполнения аналитической ветки."""
+        """Сохраняет итог аналитики или плана, не перезаписывая ожидающее подтверждение."""
         if not isinstance(thread_id, str) or not thread_id:
             return
         config = {"configurable": {"thread_id": thread_id}}
@@ -753,7 +794,7 @@ class Supervisor:
         decision = _TRANSIENT_DECISION.get()
         if decision is None:
             return reset
-        decision_dict = decision.model_dump(mode="json", exclude={"knowledge_query"})
+        decision_dict = decision.model_dump(mode="json", exclude={"knowledge_query", "plan"})
         if isinstance(decision_dict.get("text"), str):
             active_ctx = get_active_privacy_context()
             if active_ctx is not None:
@@ -787,12 +828,18 @@ class Supervisor:
             else:
                 raw_decision = self._model.generate(SUPERVISOR_INSTRUCTION, message)
             if not isinstance(raw_decision, str) or len(raw_decision) > MAX_DECISION_LENGTH:
-                return None
-            if catalog:
-                return _Decision.model_validate(decode_json(raw_decision.encode("utf-8")))
-            return _Decision.model_validate_json(raw_decision)
-        except (ModelCallError, ValueError):
+                raise _InvalidDecision
+            data = decode_json(raw_decision.encode("utf-8"))
+            try:
+                return _Decision.model_validate(data)
+            except ValueError as error:
+                if data.get("route") == "plan" or "plan" in data:
+                    raise _InvalidPlan from error
+                raise
+        except ModelCallError:
             return None
+        except ValueError as error:
+            raise _InvalidDecision from error
 
     def _next_node(
         self,
@@ -828,12 +875,13 @@ class Supervisor:
         outcome = self._analytics.run(state["message"], client_id=client_id, thread_id=state["thread_id"])
         return {"result_payload": _analytics_payload(outcome)}
 
-    def _knowledge(self, owner: str | None, query: str, mode: Mode) -> dict | None:
-        """Связывает чтение с текущим владельцем без передачи контекста исполнительного графа."""
+    def _knowledge(self, owner: str | None, query: str, mode: Mode, *, suggest: bool = True) -> dict | None:
+        """Связывает поиск с владельцем и отключает подачу заявок на пополнение базы в плане чтения."""
         if self._dynamic is None or not owner:
             return None
         model = self._model if callable(getattr(self._model, "generate_structured", None)) else None
-        return KnowledgeAgent(self._dynamic.gateway, owner, self._suggest_topic, model=model).run(query, mode)
+        callback = self._suggest_topic if suggest else None
+        return KnowledgeAgent(self._dynamic.gateway, owner, callback, model=model).run(query, mode)
 
     def _search_rag(self, state: _GraphState) -> _GraphOutput:
         """Запрашивает агента знаний и сохраняет проверенные выдержки."""
@@ -955,6 +1003,7 @@ def _result_from_payload(payload: dict[str, Any], *, thread_id: str | None) -> S
         analytics_data=copy.deepcopy(payload.get("analytics_data")),
         external_data=copy.deepcopy(payload.get("external_data")),
         knowledge_data=copy.deepcopy(payload.get("knowledge_data")),
+        plan_data=copy.deepcopy(payload.get("plan_data")),
     )
 
 

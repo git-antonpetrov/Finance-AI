@@ -214,6 +214,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_smart_contract_sandbox.py">
       <Link>Agent Runtime\test_smart_contract_sandbox.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_supervisor_coordination.py">
+      <Link>Agent Runtime\test_supervisor_coordination.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\benchmarks\benchmark_privacy.py">
       <Link>Benchmarks\benchmark_privacy.py</Link>
     </Compile>

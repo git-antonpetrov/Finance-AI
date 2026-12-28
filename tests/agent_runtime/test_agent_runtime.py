@@ -200,6 +200,7 @@ def test_vertex_uses_only_configured_gemini_and_defaults_to_adc(stub_sdk: Simple
         "invest",
         "digital",
         "analytics",
+        "plan",
     ]
     assert call["num_retries"] == 0 and call["no-log"] is True
     assert call["cache"] == {"no-cache": True, "no-store": True}
@@ -503,3 +504,12 @@ def test_supervisor_reply_masks_pan_and_root_checkpoint_hides_pan_in_message(tmp
             assert b"4276********9012" not in writes
     finally:
         cp.close()
+
+
+@pytest.mark.parametrize("status", ["plan_completed", "plan_abstained", "clarify", "plan_error", "plan_limit"])
+def test_cli_maps_plan_outcomes(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    """Проверяет код завершения CLI для каждого результата координации."""
+    monkeypatch.setattr(sys, "argv", ["agent-runtime", "--client-id", "client"])
+    monkeypatch.setattr(cli, "_read_message", lambda: "Сравни")
+    monkeypatch.setattr(execution, "execute", lambda **kwargs: {"status": status, "route": "plan"})
+    assert cli.main() == int(status in {"plan_error", "plan_limit"})

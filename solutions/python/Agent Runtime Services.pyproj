@@ -46,6 +46,12 @@
     <Compile Include="..\..\src\agent_runtime\agents\analytics\store.py">
       <Link>Agents\Analytics\store.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\banking\__init__.py">
+      <Link>Agents\Banking\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\banking\graph.py">
+      <Link>Agents\Banking\graph.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\__init__.py">
       <Link>Agents\Digital Ruble\__init__.py</Link>
     </Compile>
@@ -61,6 +67,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\dates.py">
       <Link>Agents\Digital Ruble\dates.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\graph.py">
+      <Link>Agents\Digital Ruble\graph.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\models.py">
       <Link>Agents\Digital Ruble\models.py</Link>
     </Compile>
@@ -72,6 +81,12 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\smart_contracts\sandbox.py">
       <Link>Agents\Digital Ruble\Smart Contracts\sandbox.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\investments\__init__.py">
+      <Link>Agents\Investments\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\investments\graph.py">
+      <Link>Agents\Investments\graph.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\knowledge\__init__.py">
       <Link>Agents\Knowledge\__init__.py</Link>
@@ -100,8 +115,17 @@
     <Compile Include="..\..\src\agent_runtime\agents\knowledge\routing.py">
       <Link>Agents\Knowledge\routing.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\strategies\__init__.py">
+      <Link>Agents\Strategies\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\strategies\graph.py">
+      <Link>Agents\Strategies\graph.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\__init__.py">
       <Link>Agents\Supervisor\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\coordination.py">
+      <Link>Agents\Supervisor\coordination.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\execution.py">
       <Link>Agents\Supervisor\execution.py</Link>
@@ -111,6 +135,9 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\instructions.py">
       <Link>Agents\Supervisor\instructions.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\planning.py">
+      <Link>Agents\Supervisor\planning.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\api\__init__.py">
       <Link>API\__init__.py</Link>
@@ -233,10 +260,13 @@
   <ItemGroup>
     <Folder Include="Agents\" />
     <Folder Include="Agents\Analytics\" />
+    <Folder Include="Agents\Banking\" />
     <Folder Include="Agents\Digital Ruble\" />
     <Folder Include="Agents\Digital Ruble\Smart Contracts\" />
+    <Folder Include="Agents\Investments\" />
     <Folder Include="Agents\Knowledge\" />
     <Folder Include="Agents\Knowledge\RAG\" />
+    <Folder Include="Agents\Strategies\" />
     <Folder Include="Agents\Supervisor\" />
     <Folder Include="API\" />
     <Folder Include="Enclave\" />

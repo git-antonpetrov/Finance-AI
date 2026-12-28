@@ -8,6 +8,7 @@ from dataclasses import asdict
 import logging
 import os
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from ...llm.vertex import VertexModel, VertexModelConfig
@@ -22,7 +23,9 @@ from ..analytics.graph import AnalyticsRuntime
 from ..analytics.models import AnalyticsModel
 from ..analytics.store import AnalyticsStore
 from ..knowledge.rag.reporting import RagReportingClient
+from .coordination import PlanLimit
 from .graph import Supervisor
+from .planning import MAX_MODEL_CALLS
 
 _CLIENT_ID_ENV = "AGENT_RUNTIME_CLIENT_ID"
 _DEFAULT_OWNER_CLIENT_ID = "default-client"
@@ -40,8 +43,36 @@ _RUNTIME_LOGGERS: tuple[str, ...] = (
     "fastapi",
 )
 ERROR_STATUSES = frozenset({
+    "plan_error", "plan_limit",
     "model_error", "rag_error", "bank_error", "invest_error", "digital_error", "analytics_error",
 })
+
+
+class _BoundedModel:
+    """Делит бюджет одного запуска между маршрутизатором, аналитикой и агентом знаний."""
+
+    def __init__(self, model: VertexModel) -> None:
+        """Ограничивает число попыток, включая неудачные вызовы."""
+        self._model = model
+        self._remaining = MAX_MODEL_CALLS
+        self._lock = Lock()
+
+    def _reserve(self) -> None:
+        """Атомарно резервирует один вызов до обращения к модели."""
+        with self._lock:
+            if self._remaining <= 0:
+                raise PlanLimit
+            self._remaining -= 1
+
+    def generate(self, instruction: str, message: str) -> str:
+        """Получает первое решение в рамках общего бюджета."""
+        self._reserve()
+        return self._model.generate(instruction, message)
+
+    def generate_structured(self, instruction: str, message: str, *, response_schema: dict[str, Any]) -> str:
+        """Учитывает обращения вложенных графов и запрос с каталогом."""
+        self._reserve()
+        return self._model.generate_structured(instruction, message, response_schema=response_schema)
 
 
 def resolve_owner_client_id(
@@ -180,6 +211,8 @@ def execute(
                 draft_hash=draft_hash,
             )
         payload = asdict(result)
+        if payload.get("plan_data") is None:
+            payload.pop("plan_data", None)
         if payload.get("knowledge_data") is None:
             payload.pop("knowledge_data", None)
         for branch in ("invest", "digital", "analytics", "external"):
@@ -209,10 +242,11 @@ def _open_supervisor(
     reporting = None if decision else resolve_rag_search(RagReportingClient.from_env)
     checkpointer, thread_owner_store = _open_state_stores(stores, state_cipher=state_cipher)
     analytics_store = None if decision else _open_analytics_store(stores, state_cipher=state_cipher)
+    bounded = _BoundedModel(model) if isinstance(model, AnalyticsModel) else model
     analytics_runtime = (
         AnalyticsRuntime(
             analytics_store,
-            model if isinstance(model, AnalyticsModel) else None,
+            bounded if isinstance(bounded, AnalyticsModel) else None,
             privacy_engine=privacy_engine,
         )
         if analytics_store is not None and analytics_store.has_any_snapshot()
@@ -220,7 +254,7 @@ def _open_supervisor(
     )
 
     return Supervisor(
-        model,
+        bounded,
         dynamic_runtime=dynamic,
         suggest_topic=reporting.suggest_topic if reporting else None,
         analytics_runtime=analytics_runtime,
