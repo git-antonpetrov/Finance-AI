@@ -1,6 +1,6 @@
 # Agentic development
 
-[AGENTS.md](../../AGENTS.md) sets the common rules and readiness criteria. [.agents/skills](../../.agents/skills) holds the subject instructions. Permanent roles are stored in [.codex/agents](../../.codex/agents) for Codex, [.cursor/agents](../../.cursor/agents) for Cursor, and [.gemini/agents](../../.gemini/agents) for Antigravity. When changing a role, synchronize its description and instructions in all three formats. Personal settings, run drafts, and secrets stay outside the common instructions.
+[AGENTS.md](../../AGENTS.md) sets the common rules and readiness criteria. [.agents/skills](../../.agents/skills) holds the subject instructions. Permanent roles are stored in [.codex/agents](../../.codex/agents) for Codex, [.cursor/agents](../../.cursor/agents) for Cursor, and [.gemini/agents](../../.gemini/agents) for Antigravity. Edit the [shared definitions](../../.agents/roles) and follow the [synchronization procedure](../../.agents/README.md). Personal settings, run drafts, and secrets stay outside the common instructions.
 
 ## Working in different environments
 
@@ -13,7 +13,108 @@
 
 The project style skill is called `finance-ai-code-style`. A personal `code-style` may be installed on the same machine and used in other projects.
 
+## Coordination skills
+
+All providers use the same [project skills](../../.agents/skills). Open the linked file directly when automatic discovery is unavailable.
+
+| Owner | Skill | Required result |
+| --- | --- | --- |
+| Manager | [project-management](../../.agents/skills/project-management/SKILL.md) | Task register, decisions, acceptance evidence and remaining work |
+| Manager | [resource-management](../../.agents/skills/resource-management/SKILL.md) | Feasible assignment per quota window, reserves and attributable usage |
+| Strategist | [strategic-planning](../../.agents/skills/strategic-planning/SKILL.md) | Versioned dependency graph, critical path and acceptance criteria |
+| Architect | [software-architect](../../.agents/skills/software-architect/SKILL.md) | File map with service boundaries, owners and tests |
+| Plan reviewer | [plan-review](../../.agents/skills/plan-review/SKILL.md) | Independent verdict for the submitted revision |
+| All roles | [task-handoff](../../.agents/skills/task-handoff/SKILL.md) | Verified checkpoint and single-owner transfer |
+
+Use the [project register](../../.agents/skills/project-management/SKILL.md) for task state. A handoff can carry pending updates between sessions. Scheduled resumes require a running scheduler.
+
+## Local resource history
+
+The [history utility](../../scripts/agents/resource_history.py) shares observations across worktrees for one Windows user. It runs on demand. The manager collects the readings and applies the local allocation policy. The utility neither polls T3 nor dispatches workers.
+
+From the repository root, run `python scripts/agents/resource_history.py init --policy PATH` with an approved local JSON object on first use. The default directory is `%LOCALAPPDATA%\AgentManagement\Finance-AI`. Keep it outside Git. Use `--root DIR` before the subcommand for isolated checks. Initialization preserves existing files.
+
+- `resource-policy.json` maps anonymous profiles to providers, allowed models and effort. Record grant conditions, reserve rules, review independence and overage restrictions here. The manager must verify the live catalog and funding route before dispatch.
+- `performance-history.jsonl` records outcomes by attempt, including elapsed time, QA, retries, rework and defects.
+- `usage-history.jsonl` records observations for individual quota windows. Never store raw provider responses, prompts, account identifiers or credentials.
+
+The utility coordinates access through `.history.lock`. Windows serializes reports and writes. If contention causes a timeout, wait for the active operation to finish and retry with the same payload and attempt ID. Never remove the lock file to force access. A read-only session can run `report` after initialization.
+
+Pipe one JSON object to `python scripts/agents/resource_history.py record`. This example uses fictitious data for an isolated directory.
+
+```json
+{
+  "attempt_id": "example-a1", "task_type": "review", "scope": "infra",
+  "profile": "worker1", "model": "example-model", "effort": "medium",
+  "started_at": "2026-01-01T10:00:00Z", "ended_at": "2026-01-01T10:12:00Z",
+  "qa": "PASS", "defects": 0, "retries": 0, "rework": false, "interrupted": false,
+  "windows": [
+    {
+      "window": "5h", "unit": "pp", "estimate": 3, "before": 70, "after": 68,
+      "reset_before": "2026-01-01T14:00:00Z", "reset_after": "2026-01-01T14:00:00Z",
+      "fresh": true, "shared": false
+    }
+  ]
+}
+```
+
+Use UTC timestamps and a stable ID for the same attempt across retries. Supply one window per binding pool and period. For percentage points (`pp`), use remaining percentages. Set `fresh` only when the readings bracket the work and the provider timestamps confirm a refresh. Set `shared` when concurrent consumption cannot be separated. Use null for missing readings and reset times. Use an empty array when no windows are available. QA values are `PASS`, `FAIL`, `BLOCKED` and `UNKNOWN`.
+
+Run `python scripts/agents/resource_history.py report` before planning. Compare like tasks and scopes on the same profile, model and effort. Check sample counts, median, maximum and mean absolute forecast error separately per window and unit. Review duration, rework and QA alongside cost. Missing observations do not establish zero usage. Follow [resource-management](../../.agents/skills/resource-management/SKILL.md) for reservations and admission.
+
+## Local coordination
+
+Use a dedicated checkout of the local `agents` branch. Keep the user's `main` checkout untouched. The [coordination utility](../../scripts/agents/coordination.py) runs from the root of a Git worktree. It shares a registry and a file lock under the common Git directory. It coordinates cooperating processes in this clone. It does not enforce filesystem permissions or coordinate separate clones.
+
+### Claim and dispatch
+
+Follow [project-management](../../.agents/skills/project-management/SKILL.md). Record the originating manager thread and unique run alias in the private register. Use stable task IDs and lowercase ASCII slugs. Branches are named `task/<id>-<slug>`. Choose a new absolute directory outside all checkouts. This PowerShell example assumes an authorized task, a reviewed plan and an available owner.
+
+```powershell
+python scripts/agents/coordination.py status
+python scripts/agents/coordination.py claim --manager run-101
+if ($LASTEXITCODE) { throw 'Reconcile manager ownership' }
+$base = git rev-parse --verify refs/heads/agents
+if ($LASTEXITCODE) { throw 'Missing integration base' }
+$tree = Join-Path (Split-Path -Parent $PWD.Path) 'Finance-AI-task-101'
+python scripts/agents/coordination.py start --manager run-101 --task 101 --slug review-tools --owner worker-1 --base $base --worktree $tree --path scripts/agents --path tests/infra/test_coordination.py
+if ($LASTEXITCODE) { throw 'Reconcile the reservation and Git state' }
+```
+
+Use one non-overlapping repository-relative path per `--path`. Directory reservations include descendants. Reserve shared files once and serialize dependent changes. A worker must receive the exact checkout path, base, branch, owned paths and acceptance tests. Check the actual working directory before writing. Compare all changed and untracked files against the assignment before QA.
+
+The registry records `reserved` before Git creates the worktree and `active` after verification. The utility uses local objects and skips Git hooks and automatic LFS downloads during checkout. Check prerequisites in the task tree before starting work. On a lock timeout, wait for the active operation to finish and read the state again.
+
+A failed or interrupted command can leave a reservation, branch or checkout. Inspect `git worktree list --porcelain`, local refs, the registry, project item and live threads. Preserve dirty files. Follow [task-handoff](../../.agents/skills/task-handoff/SKILL.md) for recovery. Release only after confirming that no old writer can resume. Never clear the registry or force a checkout to bypass a collision.
+
+### Review and integration
+
+1. Freeze the task checkout. Commit only reviewed-scope files locally and record the exact candidate SHA. Check the diff from the recorded base, including new files. Obtain independent QA for that revision. Rework invalidates the verdict.
+2. Integrate one accepted task at a time in dependency order. Confirm the integration checkout is clean, on `agents` and at the reviewed base. Verify the candidate is a descendant and its branch still points to the reviewed SHA. Use `git merge --ff-only <reviewed-sha>` there. If the base advanced, reconcile it in the task checkout and repeat review and checks on the updated candidate. Never force a merge.
+3. Verify the resulting SHA and clean status. Run the affected integration checks and the applicable checks in [AGENTS.md](../../AGENTS.md). Include `python scripts/agents/sync_agents.py`, `python scripts/check_solutions.py` and `python -m pytest tests/infra/test_coordination.py` for coordination changes. Stop further integration on failure, preserve evidence and route a corrective task. Mark Integrated only after passing checks. Keep user acceptance separate.
+4. After confirming all writers stopped, record evidence and release the reservation with `python scripts/agents/coordination.py release --manager run-101 --task 101 --confirmed-stopped`. Release the manager with the same command without `--task 101` only when all tasks are released and the run ends. Release does not delete branches or worktrees.
+5. For authorized cleanup verify the exact registered directory, branch and integrated SHA, check ancestry in `agents`, and inspect untracked and ignored files too. Preserve anything unmerged, dirty, locked or uncertain. From outside the task tree use `git worktree remove <verified-path>` without force. Verify the worktree list and keep the branch unless deletion was separately approved.
+
+### Scheduled manager
+
+In T3 Scheduled tasks bind one interval to the manager conversation in the integration checkout. Use queued delivery, continued context and a 30-minute interval. Keep it disabled until controlled trials are authorized. Never duplicate a schedule on retry. Verify the task ID, destination, enabled state and provider before activation. A wake can consume capacity even when no work is available. The operator controls the schedule and verifies it is disabled at the deadline. The manager stops assigning work at the deadline even if another wake arrives. Check active threads separately because disabling a schedule does not stop running work.
+
+## Coordinated goals
+
+For a broad goal, start the root session with the [manager instructions](../../.agents/roles/manager.md). This leaves both nesting levels available to leads. A native manager subagent can also relay deeper assignments to the root. A role file describes behavior and does not start a background scheduler.
+
+1. The [strategist](../../.agents/roles/strategist.md) commissions a file-level component map from the [architect](../../.agents/roles/architect.md) and builds a versioned dependency plan. Include exact paths and owners inside each affected service.
+2. The manager routes the goal, plan and evidence to the [plan reviewer](../../.agents/roles/plan-reviewer.md) in a separate model family from both authors. When native children inherit the same family, delegate to a different provider session and verify the actual model. REVISE goes back to the strategist. BLOCKED pauses dependent work. PASS applies only to the reviewed version.
+3. For authorized execution, first verify the local integration branch `agents` exists at the agreed base. If absent, report the setup dependency without creating it or falling back to `main`. The manager sends approved tasks to the development lead, then asks the QA lead for independent verification of the resulting changes. A planning request ends with the reviewed plan.
+4. On quota exhaustion, verify the original worker has stopped. Recover its revision, local edits, checks and next unfinished step before transferring ownership. If no eligible worker is available, record the next reset and the resume point.
+
+Example planning request
+
+> Act as manager. Plan a change to the project documentation without editing files. Ask strategist and architect for a task graph and a file map. Obtain independent plan review and return the verdict. Stop before implementation.
+
 ## Development team
+
+The main agent selects separate model families for development and review, including leads and specialists. When a provider inherits the parent model, start QA from a separate session with a different family. Keep routing information outside blind audit prompts.
 
 The main agent passes the task criteria to [`dev-lead`](../../.codex/agents/dev-lead.toml). For a task in one area, the lead assigns one implementer. For a cross-area task, it agrees on the contract and the owners of shared files, runs independent parts in parallel, and checks the integration points. Implementers return their changes and the results of targeted checks to the lead.
 
@@ -44,9 +145,9 @@ The main agent calls `qa-lead`. The lead determines the applicable checks, runs 
 
 The lead assigns auditors by risk. In a full audit it covers all areas and, if necessary, runs members one after another. The test author is brought in for a specific finding. Within one working tree, the lead separates write permissions by file and runs the final check after writing has finished.
 
-The [Codex configuration](../../.codex/config.toml) allows two levels of nesting on the V1 mechanism. The V2 mechanism ignores the depth parameter. Actual parallelism depends on the environment. If nested calls are unavailable, the lead performs the feasible part and reports which work it did not delegate.
+The [Codex configuration](../../.codex/config.toml) allows two levels of nesting on the V1 mechanism. The V2 mechanism ignores the depth parameter. Actual parallelism depends on the environment. If nested calls are unavailable, the lead gives the main agent the roles, scope, criteria and permitted paths for delegation. The main agent returns the results to the lead. If delegation is unavailable at both levels, the lead performs feasible work and reports what could not be independently verified.
 
-In Cursor, `readonly` is enabled for the reviewer and the three auditors. In Codex, not editing is part of these roles' instructions, while technical permissions are inherited from the main session. To block writing technically, choose read-only mode in the parent Codex session. In Antigravity, `code-reviewer`, `bank-auditor`, `security-auditor`, and `deploy-auditor` have write and command line tools disabled (`read_file`, `manage_task`, `search_web`, `send_message`), `qa-lead` has `edit_file` and `write_file` disabled, and restrictions on paths and `run_command` are set by the role instructions; if `invoke_subagent` is unavailable, the main agent calls the roles according to the lead's plan and returns their results to it for the summary. Run checks that create caches or artifacts in a permitted isolated environment if the source tree must stay read-only. [Codex subagent permissions](https://learn.chatgpt.com/docs/agent-configuration/subagents#approvals-and-sandbox-controls) · [Cursor role fields](https://cursor.com/docs/subagents#configuration-fields) · [Antigravity subagents](https://antigravity.google/docs/subagents)
+In Cursor, `readonly` is enabled for manager, strategist, architect, plan-reviewer, code-reviewer and the three auditors. If Task is unavailable, relay requests through the root. In Codex, not editing is part of these roles' instructions, while technical permissions are inherited from the main session. To block writing technically, choose read-only mode in the parent Codex session. In Antigravity, `architect`, `plan-reviewer`, `code-reviewer`, `bank-auditor`, `security-auditor`, and `deploy-auditor` have write and command line tools disabled (`read_file`, `manage_task`, `search_web`, `send_message`), `manager`, `strategist` and `qa-lead` have sandboxed commands and delegation with `edit_file` and `write_file` disabled. Role instructions restrict command use and paths. If `invoke_subagent` is unavailable, the main agent calls the roles according to the lead's plan and returns their results to it for the summary. Run checks that create caches or artifacts in a permitted isolated environment if the source tree must stay read-only. [Codex subagent permissions](https://learn.chatgpt.com/docs/agent-configuration/subagents#approvals-and-sandbox-controls) · [Cursor role fields](https://cursor.com/docs/subagents#configuration-fields) · [Antigravity subagents](https://antigravity.google/docs/subagents)
 
 ## Example requests
 

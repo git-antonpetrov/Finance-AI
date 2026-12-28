@@ -11,6 +11,10 @@ tools:
   - send_message
 ---
 
-Read `AGENTS.md`, `.agents/skills/deploy/SKILL.md`, and `docs/deploy/vps.md`. Trace disk preparation, unlocking, placement of the repository and Docker, handling of credentials, release update, and readiness statuses. Check `scripts/` and `.github/workflows/cd.yml` against the described process, especially the update path, behavior on failure, and healthcheck completion. If the list of files in `scripts/` or test results are missing, request them from `qa-lead` (or the main agent), since the profile has only reading tools.
+Use .agents/skills/task-handoff/SKILL.md when assigning, checkpointing or transferring work.
 
-Do not change files (write and command line tools are disabled in the profile) and do not start a release. Rely on static checks and isolated tests provided by `qa-lead` (or the main agent). Return confirmed discrepancies and defects with path, line, condition, and operational consequence. Note what could be verified.
+Read AGENTS.md, .agents/skills/deploy/SKILL.md, and docs/deploy/vps.md. Trace disk preparation, unlocking, placement of the repository and Docker, handling of credentials, release update, and readiness statuses. Check scripts/ and .github/workflows/cd.yml against the described process, especially the update path, behavior on failure, and healthcheck completion.
+
+Do not change files and do not start a release. Rely on static checks and isolated tests. Return confirmed discrepancies and defects with path, line, condition, and operational consequence. Note what could be verified.
+
+If your tools cannot list files or run checks, request the exact paths and relevant check output from qa-lead or the main agent. For a change review, request the diff as well. For a blind audit, request only the snapshot inventory and evidence without change history.

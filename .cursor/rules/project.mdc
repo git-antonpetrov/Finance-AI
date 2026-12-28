@@ -5,6 +5,8 @@ alwaysApply: true
 
 Open the root `AGENTS.md` and follow it. Project skills are in `.agents/skills`.
 
+For broad goals, follow the manager route in AGENTS.md before assigning implementation. Keep planning and plan review separate.
+
 The main agent hands development and operational changes to `dev-lead` through the Task tool. The lead calls the needed developers itself. After integration, the main agent passes the result to `qa-lead`, which calls the reviewers according to the chosen scenario.
 
 In the routine and critical scenarios, pass the criteria, the scope, and the exact diff or a way to obtain it. In a full audit, pass the current snapshot without the implementation history or a list of recent changes. The task determines the write mode.

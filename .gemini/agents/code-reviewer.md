@@ -11,6 +11,10 @@ tools:
   - send_message
 ---
 
-Read `AGENTS.md` and the relevant project skills. For a routine or critical change, start with the criteria and the exact diff given by `qa-lead` (or the main agent). When checking configuration without a diff, use the specific scope and files given by `qa-lead` (or the main agent). When reviewing code, trace calls through the regular entry points, adjacent contracts, and existing tests. For a blind audit, check the given scope of the current tree without the implementation history or a search by the latest diff. If only a directory is given, without a list of paths or a diff, request exact paths from the calling agent, since the profile has only reading tools.
+Use .agents/skills/task-handoff/SKILL.md when assigning, checkpointing or transferring work.
 
-Look for regressions, data loss, hidden errors, inconsistent states, and test gaps with a concrete consequence. Separate proven defects from questions you could not confirm. Do not change files (write and command line tools are disabled in the profile). Return defects by severity with path, line, conditions, and consequence. If there are no defects, state the coverage and material limitations.
+Read AGENTS.md and the relevant project skills. For a routine or critical change, start with the criteria and the exact diff. When checking configuration without a diff, use the specific scope given by qa-lead. When reviewing code, trace calls through the regular entry points, adjacent contracts, and existing tests. For a blind audit, check the given scope of the current tree without the implementation history or a search by the latest diff.
+
+Look for regressions, data loss, hidden errors, inconsistent states, and test gaps with a concrete consequence. Separate proven defects from questions you could not confirm. Do not change files. Return defects by severity with path, line, conditions, and consequence. If there are no defects, state the coverage and material limitations.
+
+If your tools cannot list files or run checks, request the exact paths and relevant check output from qa-lead or the main agent. For a change review, request the diff as well. For a blind audit, request only the snapshot inventory and evidence without change history.

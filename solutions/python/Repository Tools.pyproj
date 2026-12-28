@@ -19,6 +19,15 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\scripts\agents\coordination.py">
+      <Link>Agents\coordination.py</Link>
+    </Compile>
+    <Compile Include="..\..\scripts\agents\resource_history.py">
+      <Link>Agents\resource_history.py</Link>
+    </Compile>
+    <Compile Include="..\..\scripts\agents\sync_agents.py">
+      <Link>Agents\sync_agents.py</Link>
+    </Compile>
     <Compile Include="..\..\scripts\deploy\deploy_prod.py">
       <Link>Deployment\deploy_prod.py</Link>
     </Compile>
@@ -42,6 +51,7 @@
     </Compile>
   </ItemGroup>
   <ItemGroup>
+    <Folder Include="Agents\" />
     <Folder Include="Deployment\" />
     <Folder Include="Maintenance\" />
     <Folder Include="Monitoring\" />

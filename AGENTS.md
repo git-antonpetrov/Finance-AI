@@ -42,6 +42,12 @@ Before working in the corresponding area, open the listed file. If the environme
 
 | When | Skill |
 | --- | --- |
+| Coordinating a multi-team goal, restoring the task register or integrating reviewed work | [project-management](.agents/skills/project-management/SKILL.md) |
+| Selecting an execution profile, reserving quota, recording consumption or recovering after a limit | [resource-management](.agents/skills/resource-management/SKILL.md) |
+| Decomposing a broad goal or revising a dependency plan | [strategic-planning](.agents/skills/strategic-planning/SKILL.md) |
+| Designing component and file placement, service interfaces or module extraction | [software-architect](.agents/skills/software-architect/SKILL.md) |
+| Independently reviewing a plan before execution or after revision | [plan-review](.agents/skills/plan-review/SKILL.md) |
+| Assigning, checkpointing, transferring or resuming work across owners or sessions | [task-handoff](.agents/skills/task-handoff/SKILL.md) |
 | Creating or editing agent materials, delegated tasks, handoffs and reports between agents, descriptions, or titles | [english-agent-materials](.agents/skills/english-agent-materials/SKILL.md) |
 | Editing or reviewing code | [finance-ai-code-style](.agents/skills/finance-ai-code-style/SKILL.md) |
 | Editing tests or the behavior they verify | [testing](.agents/skills/testing/SKILL.md) |
@@ -60,11 +66,17 @@ Before working in the corresponding area, open the listed file. If the environme
 
 ## Team management
 
+- For broad goals requiring coordinated planning, the main agent acts as [manager](.agents/roles/manager.md) at the root. It assigns planning to strategist, who consults architect. The manager sends the plan directly to plan-reviewer on a different model family from both authors. Only an independent PASS on the current plan permits handoff to dev-lead within the authorized scope. Planning alone never authorizes implementation. For a defined routine task use the direct lead route below.
+- Follow the manager's recovery procedure when a worker runs out of quota. Preserve the latest worktree and checkpoint, verify the old writer stopped and resume the incomplete step on an eligible profile. Keep one active owner.
+
+- Edit role descriptions, access classes and instructions in [.agents/roles](.agents/roles). Run `python scripts/agents/sync_agents.py --write` and verify with `python scripts/agents/sync_agents.py`. Keep skills in [.agents/skills](.agents/skills).
+- Route QA to a different model family from the corresponding developers, including leads and specialist pairs. Check actual models, even across separate accounts and providers. Keep author identities out of blind audit prompts. If independent routing is unavailable, report it and leave critical changes pending independent verification.
+
 - The main agent agrees on the task and hands development and operational changes to `dev-lead` or an equivalent lead, if the role is available. The lead assigns write boundaries to implementers, owns the integration points, and returns the integrated result. Configuring the agent teams themselves is the main agent's job. If the role is unavailable, the main agent performs the implementation within the task.
 - `dev-lead` assigns the Python agent runtime and its tools to `backend-developer`. `enclave-developer` is responsible for the Gramine shell, the manifest, packaging, launch configuration, and the enclave trust boundary. The lead fixes an owner for every shared file and agrees on the launch contract.
 - After a change, call the `qa-lead` available in the environment. If the role accepts context, pass it the scenario, criteria, and scope. For a routine or critical code review, give the exact diff or a way to obtain it. For a full audit, pass the current snapshot without a retelling of the implementation or a list of recent changes.
 - `qa-lead` directs the reviewers and confirms the result of verification commands. Reviewers return evidence, the main agent passes the necessary fixes to the development lead, and QA checks the final state. If QA assigns a test author, the author receives a specific gap and write boundaries agreed with the file owners.
-- Leads call the needed roles within the available parallelism limits. If the environment does not support nested delegation, the lead performs the feasible checks itself and reports the limit on independence.
+- Leads call the needed roles within the available parallelism limits. If nested calls are unavailable, the lead gives the main agent the roles, scope, criteria and permitted paths for delegation. The main agent returns the results to the lead. If delegation is unavailable at both levels, the lead performs feasible work and reports what could not be independently verified.
 - An implementer does not start another QA cycle inside its own subtask. The overall check begins after writing to the area under review has finished. If the environment provides no roles, run the available checks and state explicitly which independent passes did not take place.
 
 ## Verifying the result

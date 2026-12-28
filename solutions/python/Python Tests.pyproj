@@ -379,11 +379,17 @@
     <Compile Include="..\..\tests\helpers\worker_stub.py">
       <Link>Helpers\worker_stub.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\infra\test_agent_profiles.py">
+      <Link>Infrastructure\test_agent_profiles.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\infra\test_agent_runtime_deploy_infra.py">
       <Link>Infrastructure\test_agent_runtime_deploy_infra.py</Link>
     </Compile>
     <Compile Include="..\..\tests\infra\test_caddy_config.py">
       <Link>Infrastructure\test_caddy_config.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\infra\test_coordination.py">
+      <Link>Infrastructure\test_coordination.py</Link>
     </Compile>
     <Compile Include="..\..\tests\infra\test_deployment_orchestrator.py">
       <Link>Infrastructure\test_deployment_orchestrator.py</Link>
@@ -411,6 +417,9 @@
     </Compile>
     <Compile Include="..\..\tests\infra\test_requirements_alignment.py">
       <Link>Infrastructure\test_requirements_alignment.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\infra\test_resource_history.py">
+      <Link>Infrastructure\test_resource_history.py</Link>
     </Compile>
     <Compile Include="..\..\tests\infra\test_solutions.py">
       <Link>Infrastructure\test_solutions.py</Link>

@@ -10,6 +10,7 @@
     <File Path=".codex/config.toml" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Codex/Agents/">
+    <File Path=".codex/agents/architect.toml" />
     <File Path=".codex/agents/backend-developer.toml" />
     <File Path=".codex/agents/bank-auditor.toml" />
     <File Path=".codex/agents/code-reviewer.toml" />
@@ -17,15 +18,19 @@
     <File Path=".codex/agents/desktop-developer.toml" />
     <File Path=".codex/agents/dev-lead.toml" />
     <File Path=".codex/agents/enclave-developer.toml" />
+    <File Path=".codex/agents/manager.toml" />
+    <File Path=".codex/agents/plan-reviewer.toml" />
     <File Path=".codex/agents/platform-developer.toml" />
     <File Path=".codex/agents/qa-lead.toml" />
     <File Path=".codex/agents/security-auditor.toml" />
+    <File Path=".codex/agents/strategist.toml" />
     <File Path=".codex/agents/test-author.toml" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Cursor/">
     <File Path=".cursor/README.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Cursor/Agents/">
+    <File Path=".cursor/agents/architect.md" />
     <File Path=".cursor/agents/backend-developer.md" />
     <File Path=".cursor/agents/bank-auditor.md" />
     <File Path=".cursor/agents/code-reviewer.md" />
@@ -33,9 +38,12 @@
     <File Path=".cursor/agents/desktop-developer.md" />
     <File Path=".cursor/agents/dev-lead.md" />
     <File Path=".cursor/agents/enclave-developer.md" />
+    <File Path=".cursor/agents/manager.md" />
+    <File Path=".cursor/agents/plan-reviewer.md" />
     <File Path=".cursor/agents/platform-developer.md" />
     <File Path=".cursor/agents/qa-lead.md" />
     <File Path=".cursor/agents/security-auditor.md" />
+    <File Path=".cursor/agents/strategist.md" />
     <File Path=".cursor/agents/test-author.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Cursor/Rules/">
@@ -45,6 +53,7 @@
     <File Path=".gemini/README.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Gemini/Agents/">
+    <File Path=".gemini/agents/architect.md" />
     <File Path=".gemini/agents/backend-developer.md" />
     <File Path=".gemini/agents/bank-auditor.md" />
     <File Path=".gemini/agents/code-reviewer.md" />
@@ -52,10 +61,30 @@
     <File Path=".gemini/agents/desktop-developer.md" />
     <File Path=".gemini/agents/dev-lead.md" />
     <File Path=".gemini/agents/enclave-developer.md" />
+    <File Path=".gemini/agents/manager.md" />
+    <File Path=".gemini/agents/plan-reviewer.md" />
     <File Path=".gemini/agents/platform-developer.md" />
     <File Path=".gemini/agents/qa-lead.md" />
     <File Path=".gemini/agents/security-auditor.md" />
+    <File Path=".gemini/agents/strategist.md" />
     <File Path=".gemini/agents/test-author.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Roles/">
+    <File Path=".agents/roles/architect.md" />
+    <File Path=".agents/roles/backend-developer.md" />
+    <File Path=".agents/roles/bank-auditor.md" />
+    <File Path=".agents/roles/code-reviewer.md" />
+    <File Path=".agents/roles/deploy-auditor.md" />
+    <File Path=".agents/roles/desktop-developer.md" />
+    <File Path=".agents/roles/dev-lead.md" />
+    <File Path=".agents/roles/enclave-developer.md" />
+    <File Path=".agents/roles/manager.md" />
+    <File Path=".agents/roles/plan-reviewer.md" />
+    <File Path=".agents/roles/platform-developer.md" />
+    <File Path=".agents/roles/qa-lead.md" />
+    <File Path=".agents/roles/security-auditor.md" />
+    <File Path=".agents/roles/strategist.md" />
+    <File Path=".agents/roles/test-author.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/" />
   <Folder Name="/Automation/AI Agents/Skills/Dependencies/">
@@ -88,6 +117,15 @@
   <Folder Name="/Automation/AI Agents/Skills/PKI and TLS/">
     <File Path=".agents/skills/pki-and-tls/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Plan Review/">
+    <File Path=".agents/skills/plan-review/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Project Management/">
+    <File Path=".agents/skills/project-management/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Resource Management/">
+    <File Path=".agents/skills/resource-management/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Secrets/">
     <File Path=".agents/skills/secrets/SKILL.md" />
   </Folder>
@@ -96,6 +134,15 @@
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Service Boundaries/">
     <File Path=".agents/skills/service-boundaries/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Software Architect/">
+    <File Path=".agents/skills/software-architect/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Strategic Planning/">
+    <File Path=".agents/skills/strategic-planning/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Task Handoff/">
+    <File Path=".agents/skills/task-handoff/SKILL.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Testing/">
     <File Path=".agents/skills/testing/SKILL.md" />
