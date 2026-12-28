@@ -1,8 +1,9 @@
-"""Задаёт протокол v1 для подписанных каталогов и вызовов внешних финансовых инструментов."""
+"""Задаёт протоколы v1 и v2 для подписанных каталогов и вызовов внешних финансовых инструментов."""
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -28,6 +29,12 @@ _RESERVED = frozenset({
     "owner", "client_id", "owner_client_id", "connection_id", "provider_id", "tool_id", "confirmed", "operation_id",
     "idempotency_key", "permissions", "authorization", "password", "pin", "otp", "cookie", "access_token",
 })
+
+
+_V2_RESERVED = _RESERVED | {
+    "mode", "proof", "delegation_proof", "delegated", "delegated_write", "user_confirmed", "grant_version",
+    "intent_digest", "signature", "sub",
+}
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -77,7 +84,9 @@ def _bounds(schema: dict, minimum: str, maximum: str, limits: tuple[int, int]) -
 _UNSET = object()
 
 
-def _check(schema: dict, value: Any = _UNSET, *, depth: int = 0, input_fields: bool = False) -> None:
+def _check(
+    schema: dict, value: Any = _UNSET, *, depth: int = 0, reserved: frozenset[str] = frozenset(),
+) -> None:
     """Проверяет ограниченное подмножество JSON Schema без ссылок, кода и внешних регулярных выражений."""
     if depth > 6 or type(schema) is not dict:
         raise ValueError("Неверная структура схемы.")
@@ -97,10 +106,10 @@ def _check(schema: dict, value: Any = _UNSET, *, depth: int = 0, input_fields: b
         ):
             raise ValueError("Состав полей отличается от схемы.")
         for name, child in props.items():
-            if not _FIELD.fullmatch(name) or (input_fields and name.lower() in _RESERVED):
+            if not _FIELD.fullmatch(name) or name.lower() in reserved:
                 raise ValueError("Недопустимое имя поля инструмента.")
             _check(child, value.get(name, _UNSET) if value is not _UNSET else _UNSET,
-                   depth=depth + 1, input_fields=input_fields)
+                   depth=depth + 1, reserved=reserved)
     elif kind == "array":
         allowed.update(("items", "minItems", "maxItems"))
         low, high = _bounds(schema, "minItems", "maxItems", (0, 1000))
@@ -108,10 +117,10 @@ def _check(schema: dict, value: Any = _UNSET, *, depth: int = 0, input_fields: b
         if value is not _UNSET and (type(value) is not list or not low <= len(value) <= high):
             raise ValueError("Ожидался массив допустимого размера.")
         if value is _UNSET or not value:
-            _check(child, depth=depth + 1, input_fields=input_fields)
+            _check(child, depth=depth + 1, reserved=reserved)
         else:
             for item in value:
-                _check(child, item, depth=depth + 1, input_fields=input_fields)
+                _check(child, item, depth=depth + 1, reserved=reserved)
     elif kind == "string":
         allowed.update(("minLength", "maxLength", "enum"))
         low, high = _bounds(schema, "minLength", "maxLength", (0, 16_384))
@@ -207,7 +216,7 @@ class DeclaredTool(_StrictModel):
         for schema in (self.input_schema, self.output_schema):
             if schema.get("type") != "object":
                 raise ValueError("Вход и результат должны быть объектами.")
-        _check(self.input_schema, input_fields=True)
+        _check(self.input_schema, reserved=_V2_RESERVED if isinstance(self, DeclaredToolV2) else _RESERVED)
         _check(self.output_schema)
         if self.domain == "knowledge":
             if self.effect != "read" or self.supports_status or self.knowledge_action is None:
@@ -233,14 +242,29 @@ class ExternalTool(DeclaredTool):
     digest: Digest
 
 
-class Catalog(_StrictModel):
+class DeclaredToolV2(DeclaredTool):
+    """Допускает делегирование только для записи с обязательной сверкой."""
+
+    delegated_write: bool = False
+
+    @model_validator(mode="after")
+    def _check_delegation(self) -> Self:
+        """Проверяет тип действия и поддержку сверки."""
+        if self.delegated_write and (self.effect != "write" or not self.supports_status):
+            raise ValueError("Делегирование требует записи со сверкой.")
+        return self
+
+
+class ExternalToolV2(ExternalTool, DeclaredToolV2):
+    """Сохраняет версию контракта при выборе инструмента из снимка v2."""
+
+
+class _Catalog(_StrictModel):
     """Объединяет инструменты одного типа коннектора в атомарный снимок."""
 
-    protocol: Literal[1]
     kind: ConnectorKind
     revision: Revision
     expires_at: Revision
-    tools: list[DeclaredTool] = Field(max_length=256)
 
     @model_validator(mode="after")
     def _unique_ids(self) -> Self:
@@ -250,12 +274,41 @@ class Catalog(_StrictModel):
         return self
 
 
+class Catalog(_Catalog):
+    """Сохраняет исходную закрытую схему v1."""
+
+    protocol: Literal[1]
+    tools: list[DeclaredTool] = Field(max_length=256)
+
+
+class CatalogV2(_Catalog):
+    """Задаёт отдельную схему подписанного каталога v2."""
+
+    protocol: Literal[2]
+    tools: list[DeclaredToolV2] = Field(max_length=256)
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCatalog:
     """Содержит проверенный снимок и SHA-256 подписанного тела."""
 
-    catalog: Catalog
+    catalog: Catalog | CatalogV2
     digest: str
+    catalog_key: bytes = b""
+
+    def external_tool(self, tool: DeclaredTool) -> ExternalTool:
+        """Сохраняет версию и отпечаток исходного подписанного тела."""
+        model = ExternalToolV2 if self.catalog.protocol == 2 else ExternalTool
+        return model(**tool.model_dump(), kind=self.catalog.kind, digest=self.digest)
+
+    def check_successor(self, previous: VerifiedCatalog) -> None:
+        """Отклоняет откат протокола, ревизии и подмену уже принятого снимка."""
+        if (
+            self.catalog.kind != previous.catalog.kind or self.catalog.protocol < previous.catalog.protocol
+            or self.catalog.revision < previous.catalog.revision
+            or (self.catalog.revision == previous.catalog.revision and self.digest != previous.digest)
+        ):
+            raise ValueError("Откат или подмена каталога.")
 
 
 def _signed_snapshot(raw: bytes, kind: str, key: str) -> VerifiedCatalog:
@@ -264,7 +317,7 @@ def _signed_snapshot(raw: bytes, kind: str, key: str) -> VerifiedCatalog:
     if envelope.keys() != {"catalog", "signature"} or type(envelope["signature"]) is not str:
         raise ValueError("Неверный конверт каталога.")
     body = envelope["catalog"]
-    if type(body) is not dict or type(body.get("protocol")) is not int:
+    if type(body) is not dict:
         raise ValueError("Неизвестный протокол каталога.")
     canonical = canonical_json(body)
     try:
@@ -272,15 +325,21 @@ def _signed_snapshot(raw: bytes, kind: str, key: str) -> VerifiedCatalog:
         public.verify(base64.b64decode(envelope["signature"], validate=True), canonical)
     except (InvalidSignature, ValueError):
         raise ValueError("Подпись каталога не подтверждена.") from None
-    catalog = Catalog.model_validate(body)
+    version = body.get("protocol")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Неизвестный протокол каталога.")
+    catalog = (Catalog if version == 1 else CatalogV2).model_validate(body)
     if catalog.kind != kind:
         raise ValueError("Канал каталога не соответствует запросу.")
-    return VerifiedCatalog(catalog, hashlib.sha256(canonical).hexdigest())
+    return VerifiedCatalog(catalog, hashlib.sha256(canonical).hexdigest(), public.public_bytes_raw())
 
 
-def published_revision(raw: bytes, kind: str, key: str) -> int:
+def published_revision(raw: bytes, kind: str, key: str, *, successor: VerifiedCatalog | None = None) -> int:
     """Учитывает ревизию ранее опубликованного каталога даже после истечения срока действия."""
-    return _signed_snapshot(raw, kind, key).catalog.revision
+    previous = _signed_snapshot(raw, kind, key)
+    if successor is not None and successor.catalog.protocol < previous.catalog.protocol:
+        raise ValueError("Недопустимое понижение версии протокола.")
+    return previous.catalog.revision
 
 
 def verify_catalog(raw: bytes, kind: str, key: str) -> VerifiedCatalog:
@@ -291,7 +350,7 @@ def verify_catalog(raw: bytes, kind: str, key: str) -> VerifiedCatalog:
     return snapshot
 
 
-class WireRequest(_StrictModel):
+class _Call(_StrictModel):
     """Передаёт идентификатор операции и утверждённый контекст без полномочий регистрации."""
 
     tool_id: Identifier
@@ -301,7 +360,126 @@ class WireRequest(_StrictModel):
     digest: Digest
     operation_id: Identifier
     arguments: dict[str, Any]
+
+
+class WireRequest(_Call):
+    """Сохраняет исходный формат подтверждения v1."""
+
     confirmed: bool
+
+
+class DelegationClaims(_StrictModel):
+    """Ограничивает решение издателя одним намерением и одной версией полномочия."""
+
+    sub: Identifier
+    provider_id: Provider
+    connection_id: Identifier
+    tool_id: Identifier
+    instrument: Identifier
+    action: Identifier
+    grant_id: Identifier
+    grant_version: Revision
+    expires_at: Revision
+    intent_digest: Digest
+
+
+class DelegationProof(_StrictModel):
+    """Хранит доказательство отдельно от полей, доступных исполнителю."""
+
+    claims: DelegationClaims = Field(repr=False)
+    signature: str = Field(min_length=88, max_length=88, repr=False)
+
+
+class ReadAuthorization(_StrictModel):
+    """Разрешает только чтение."""
+
+    mode: Literal["read"] = "read"
+
+
+class ConfirmedAuthorization(_StrictModel):
+    """Обозначает явное подтверждение пользователя."""
+
+    mode: Literal["user_confirmed"] = "user_confirmed"
+
+
+class StatusAuthorization(_StrictModel):
+    """Разрешает только сверку."""
+
+    mode: Literal["status"] = "status"
+
+
+class DelegatedAuthorization(_StrictModel):
+    """Требует отдельное доказательство полномочий издателя."""
+
+    mode: Literal["delegated"] = "delegated"
+    proof: DelegationProof = Field(repr=False)
+
+
+class DriverRequestV2(_Call):
+    """Передаёт исполнителю только контекст вызова и проверенный режим."""
+
+    protocol: Literal[2]
+    mode: Literal["read", "user_confirmed", "delegated", "status"]
+
+
+class WireRequestV2(_Call):
+    """Разделяет режимы доступа без неявного подтверждения записи."""
+
+    protocol: Literal[2]
+    authorization: ReadAuthorization | ConfirmedAuthorization | DelegatedAuthorization | StatusAuthorization = Field(
+        discriminator="mode",
+    )
+
+    def driver_request(self) -> DriverRequestV2:
+        """Удаляет доказательство до передачи запроса адаптеру драйвера."""
+        return DriverRequestV2(**self.model_dump(exclude={"authorization"}), mode=self.authorization.mode)
+
+
+def parse_request(data: dict[str, Any]) -> WireRequest | WireRequestV2:
+    """Принимает v1 без версии либо явный v2 без смешения полей."""
+    if "protocol" not in data:
+        return WireRequest.model_validate(data)
+    if type(data["protocol"]) is not int or data["protocol"] != 2:
+        raise ValueError("Неизвестная версия запроса.")
+    return WireRequestV2.model_validate(data)
+
+
+def intent_digest(request: DriverRequestV2) -> str:
+    """Привязывает решение к точному вызову, включая режим, операцию, аргументы и снимок."""
+    return hashlib.sha256(canonical_json(request.model_dump())).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationVerifier:
+    """Проверяет подпись издателя и актуальность точной версии гранта через доверенный источник."""
+
+    issuer_key: str
+    is_active: Callable[[DelegationClaims], bool]
+
+    def verify(self, request: DriverRequestV2, proof: DelegationProof) -> None:
+        """Требует совпадения области полномочий и положительной проверки отзыва перед вызовом."""
+        claims = proof.claims
+        try:
+            public = Ed25519PublicKey.from_public_bytes(base64.b64decode(self.issuer_key, validate=True))
+            public.verify(base64.b64decode(proof.signature, validate=True), canonical_json(claims.model_dump()))
+        except (InvalidSignature, ValueError, TypeError):
+            raise ValueError("Подпись делегирования не подтверждена.") from None
+        if (
+            request.mode != "delegated" or claims.sub != request.client_id or claims.tool_id != request.tool_id
+            or claims.provider_id != request.provider_id or claims.connection_id != request.connection_id
+            or claims.instrument != request.arguments.get("instrument")
+            or claims.action != request.arguments.get("action")
+            or claims.action.lower() == "cancel" or claims.intent_digest != intent_digest(request)
+            or claims.expires_at <= time.time()
+        ):
+            raise ValueError("Делегирование не соответствует операции.")
+        try:
+            active = self.is_active(claims)
+        except Exception:
+            # Диагностика внешней проверки может содержать секреты.
+            raise ValueError("Проверка отзыва недоступна.") from None
+        if active is not True or claims.expires_at <= time.time():
+            raise ValueError("Полномочие недействительно.")
 
 
 class WireResult(_StrictModel):
@@ -312,7 +490,10 @@ class WireResult(_StrictModel):
     data: dict[str, Any]
 
 
-def verify_request(verified: VerifiedCatalog, request: WireRequest, method: str) -> ExternalTool:
+def verify_request(
+    verified: VerifiedCatalog, request: WireRequest | WireRequestV2, method: str,
+    *, verifier: DelegationVerifier | None = None,
+) -> ExternalTool:
     """Сверяет запрос с действующим снимком непосредственно перед вызовом драйвера."""
     tool = next((item for item in verified.catalog.tools if item.tool_id == request.tool_id), None)
     if (
@@ -321,20 +502,40 @@ def verify_request(verified: VerifiedCatalog, request: WireRequest, method: str)
         or tool.provider_id != request.provider_id
     ):
         raise ValueError("Контекст запроса не разрешён.")
+    if isinstance(request, WireRequestV2) != (verified.catalog.protocol == 2):
+        raise ValueError("Версии запроса и каталога различаются.")
     if method == "execute":
-        if (tool.effect == "write") != request.confirmed:
+        if isinstance(request, WireRequestV2):
+            allowed = ("user_confirmed", "delegated") if tool.effect == "write" else ("read",)
+            if request.authorization.mode not in allowed:
+                raise ValueError("Недопустимый режим исполнения.")
+        elif (tool.effect == "write") != request.confirmed:
             raise ValueError("Операция не соответствует подтверждению.")
         validate_payload(tool.input_schema, request.arguments)
         if tool.knowledge_action == "rag_read" and request.arguments.keys() - {"offset"} not in (
             {"source_url"}, {"document_id", "version"},
         ):
             raise ValueError("Нужна ссылка или пара идентификатора и редакции.")
+        if isinstance(request, WireRequestV2) and isinstance(request.authorization, DelegatedAuthorization):
+            if not isinstance(tool, DeclaredToolV2) or not tool.delegated_write or verifier is None:
+                raise ValueError("Делегирование недоступно.")
+            if not verified.catalog_key or verified.catalog_key == base64.b64decode(verifier.issuer_key, validate=True):
+                raise ValueError("Нужен независимый ключ издателя.")
+            verifier.verify(request.driver_request(), request.authorization.proof)
+            if verified.catalog.expires_at <= time.time():
+                raise ValueError("Срок действия каталога истёк.")
     elif method == "get_status":
+        if isinstance(request, WireRequestV2) and not isinstance(request.authorization, StatusAuthorization):
+            raise ValueError("Для сверки нужен режим status.")
         if request.arguments or not tool.supports_status:
             raise ValueError("Сверка недоступна.")
     elif method == "cancel":
-        if request.arguments or not tool.supports_cancel or not request.confirmed:
+        confirmed = (
+            isinstance(request.authorization, ConfirmedAuthorization)
+            if isinstance(request, WireRequestV2) else request.confirmed
+        )
+        if request.arguments or not tool.supports_cancel or not confirmed:
             raise ValueError("Отмена недоступна.")
     else:
         raise ValueError("Метод протокола не разрешён.")
-    return ExternalTool(**tool.model_dump(), kind=verified.catalog.kind, digest=verified.digest)
+    return verified.external_tool(tool)

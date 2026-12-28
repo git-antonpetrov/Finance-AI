@@ -34,6 +34,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\analytics\engine.py">
       <Link>Agents\Analytics\engine.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\analytics\forecast.py">
+      <Link>Agents\Analytics\forecast.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\analytics\graph.py">
       <Link>Agents\Analytics\graph.py</Link>
     </Compile>
@@ -121,6 +124,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\strategies\graph.py">
       <Link>Agents\Strategies\graph.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\strategies\optimizer.py">
+      <Link>Agents\Strategies\optimizer.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\__init__.py">
       <Link>Agents\Supervisor\__init__.py</Link>
     </Compile>
@@ -138,6 +144,9 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\planning.py">
       <Link>Agents\Supervisor\planning.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\policy.py">
+      <Link>Agents\Supervisor\policy.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\api\__init__.py">
       <Link>API\__init__.py</Link>
@@ -232,6 +241,9 @@
     <Compile Include="..\..\src\agent_runtime\storage\__init__.py">
       <Link>Storage\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\authority.py">
+      <Link>Storage\authority.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\storage\checkpointer.py">
       <Link>Storage\checkpointer.py</Link>
     </Compile>
@@ -264,6 +276,9 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\tools\connectors\runtime.py">
       <Link>Tools\Connectors\runtime.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\tools\connectors\selection.py">
+      <Link>Tools\Connectors\selection.py</Link>
     </Compile>
   </ItemGroup>
   <ItemGroup>

@@ -193,6 +193,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_agent_runtime_service.py">
       <Link>Agent Runtime\test_agent_runtime_service.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_authority.py">
+      <Link>Agent Runtime\test_authority.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_digital_contract_authoring.py">
       <Link>Agent Runtime\test_digital_contract_authoring.py</Link>
     </Compile>
@@ -219,6 +222,9 @@
     </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_smart_contract_sandbox.py">
       <Link>Agent Runtime\test_smart_contract_sandbox.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_strategy_scenarios.py">
+      <Link>Agent Runtime\test_strategy_scenarios.py</Link>
     </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_supervisor_coordination.py">
       <Link>Agent Runtime\test_supervisor_coordination.py</Link>

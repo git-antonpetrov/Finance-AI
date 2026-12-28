@@ -18,9 +18,17 @@ import httpx
 from src.common.wire.connector import (
     KINDS,
     MAX_WIRE_BYTES,
+    ConfirmedAuthorization,
+    DelegatedAuthorization,
+    DelegationProof,
+    DelegationVerifier,
     ExternalTool,
+    ExternalToolV2,
+    ReadAuthorization,
+    StatusAuthorization,
     VerifiedCatalog,
     WireRequest,
+    WireRequestV2,
     WireResult,
     canonical_json,
     decode_json,
@@ -46,23 +54,56 @@ class ExternalUncertain(RuntimeError):
 def _snapshot_tools(snapshot: VerifiedCatalog, owner: str, writes: bool) -> list[ExternalTool]:
     """Предоставляет только подписанные права владельца с учётом локального запрета записи."""
     return [
-        ExternalTool(**tool.model_dump(), kind=snapshot.catalog.kind, digest=snapshot.digest)
+        snapshot.external_tool(tool)
         for tool in snapshot.catalog.tools
         if tool.enabled and owner in tool.owners and (tool.effect == "read" or writes)
     ]
 
 
+def _request(
+    tool: ExternalTool, client_id: str, arguments: dict[str, Any], operation_id: str,
+    method: str, confirmed: bool, proof: DelegationProof | None,
+) -> WireRequest | WireRequestV2:
+    """Выбирает ровно один способ допуска, оставляя формат подписанного каталога неизменным."""
+    context = dict(
+        tool_id=tool.tool_id, client_id=client_id, provider_id=tool.provider_id,
+        connection_id=tool.connection_id, digest=tool.digest, operation_id=operation_id, arguments=arguments,
+    )
+    if not isinstance(tool, ExternalToolV2):
+        if proof is not None:
+            raise ValueError("Делегирование недоступно в протоколе v1.")
+        return WireRequest(**context, confirmed=confirmed)
+    if type(confirmed) is not bool or (confirmed and proof is not None):
+        raise ValueError("Некорректный способ допуска.")
+    if proof is not None:
+        authorization = DelegatedAuthorization(proof=proof)
+    elif confirmed:
+        authorization = ConfirmedAuthorization()
+    elif method == "get_status":
+        authorization = StatusAuthorization()
+    else:
+        authorization = ReadAuthorization()
+    return WireRequestV2(**context, protocol=2, authorization=authorization)
+
+
 class ExternalGateway:
     """Изолирует обращения к локальным коннекторам от интерфейса модели и адресов из каталога."""
 
-    def __init__(self, *, key: str, directory: Path, state: str, writes: bool = False) -> None:
+    def __init__(
+        self, *, key: str, directory: Path, state: str, writes: bool = False,
+        verifier: DelegationVerifier | None = None,
+    ) -> None:
         """Проверяет доверенный ключ и создаёт в текущем хранилище защиту версий и отправок."""
-        Ed25519PublicKey.from_public_bytes(base64.b64decode(key, validate=True))
+        catalog_key = base64.b64decode(key, validate=True)
+        Ed25519PublicKey.from_public_bytes(catalog_key)
+        if verifier is not None and base64.b64decode(verifier.issuer_key, validate=True) == catalog_key:
+            raise ValueError("Для делегирования и каталога необходимы разные ключи.")
         if not directory.is_absolute() or not state or state == ":memory:":
             raise ValueError("Для подключения нужны абсолютный путь UDS и постоянное состояние.")
         self._key = key
         self._directory = directory
         self._writes = writes
+        self._verifier = verifier
         self._state = state
         self._loopback = uses_loopback()
 
@@ -121,6 +162,13 @@ class ExternalGateway:
         snapshot = verify_catalog(self._exchange(kind, "list_tools"), kind, self._key)
         revision = snapshot.catalog.revision
         with closing(postgres.open_postgres(self._state)) as db:
+            db.begin_write("connectors")
+            # Отдельная отметка переживает обновление основной строки старым потребителем.
+            marker = f"v2:{kind}"
+            if snapshot.catalog.protocol == 1 and db.execute(
+                "SELECT 1 FROM connector_versions WHERE kind=%s", (marker,),
+            ).fetchone():
+                raise ValueError("Откат протокола каталога.")
             accepted = db.execute(
                 "INSERT INTO connector_versions(kind,revision,digest) VALUES(%s,%s,%s) "
                 "ON CONFLICT(kind) DO UPDATE SET revision=excluded.revision,digest=excluded.digest "
@@ -130,6 +178,12 @@ class ExternalGateway:
             )
             if accepted.rowcount != 1:
                 raise ValueError("Откат или подмена каталога.")
+            if snapshot.catalog.protocol == 2:
+                db.execute(
+                    "INSERT INTO connector_versions(kind,revision,digest) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
+                    (marker, revision, snapshot.digest),
+                )
+            db.commit()
         return snapshot
 
     def _discover(self, client_id: str) -> dict[str, tuple[ExternalTool, VerifiedCatalog]]:
@@ -154,7 +208,7 @@ class ExternalGateway:
         """Возвращает видимый владельцу каталог без кеширования между решениями."""
         return {name: pair[0] for name, pair in self._discover(client_id).items()}
 
-    def _admit(self, kind: str, method: str, request: WireRequest, write: bool) -> None:
+    def _admit(self, kind: str, method: str, request: WireRequest | WireRequestV2, write: bool) -> None:
         """Фиксирует одно разрешение отправки или отмены до выхода за границу процесса.
 
         Повтор после сбоя между резервированием и вызовом допускает только сверку.
@@ -199,6 +253,7 @@ class ExternalGateway:
         operation_id: str,
         method: str = "execute",
         confirmed: bool = False,
+        proof: DelegationProof | None = None,
     ) -> WireResult:
         """Проверяет актуальность решения, допускает единственный вызов и проверяет ответ.
 
@@ -210,12 +265,8 @@ class ExternalGateway:
             current = self._discover(client_id).get(tool.tool_id)
             if current is None or current[0] != tool:
                 raise ValueError("Каталог изменён.")
-            request = WireRequest(
-                tool_id=tool.tool_id, client_id=client_id, provider_id=tool.provider_id,
-                connection_id=tool.connection_id, digest=tool.digest, operation_id=operation_id,
-                arguments=arguments, confirmed=confirmed,
-            )
-            verify_request(current[1], request, method)
+            request = _request(tool, client_id, arguments, operation_id, method, confirmed, proof)
+            verify_request(current[1], request, method, verifier=self._verifier)
             body = canonical_json(request.model_dump())
             if len(body) > MAX_WIRE_BYTES:
                 raise ValueError("Слишком большой запрос.")
