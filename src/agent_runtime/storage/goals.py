@@ -1253,7 +1253,14 @@ class PostgresGoalStore:
                         envelope_error = "Некорректный идентификатор инкарнации в конверте цели."
                     if envelope_error is None:
                         payload = GoalPayload.model_validate(envelope["payload"])
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError):
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+            ValidationError,
+            GoalValidationError,
+        ):
             envelope_error = "Повреждённое содержимое зашифрованной цели."
         if envelope_error is not None:
             raise PrivacyStorageError(envelope_error)
@@ -1310,7 +1317,14 @@ class PostgresGoalStore:
                 payload = PlanVersionPayload.model_validate(envelope["payload"])
                 created_at = _normalize_utc(row["created_at"], field_name="created_at")
                 assert created_at is not None
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError):
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+            ValidationError,
+            GoalValidationError,
+        ):
             envelope_error = "Повреждённое содержимое зашифрованной версии плана."
         if envelope_error is not None:
             raise PrivacyStorageError(envelope_error)

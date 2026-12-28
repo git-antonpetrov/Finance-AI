@@ -1578,7 +1578,7 @@ def test_langgraph_ttl_refresh_no_resurrection_on_delayed_batch_and_lock_content
                             FROM pg_locks
                             WHERE locktype = 'advisory'
                               AND NOT granted
-                              AND pid <> pg_backend_pid()
+                              AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
                             """
                         ).fetchone()
                         waiters = int(row["cnt"]) if row is not None else 0
@@ -1912,3 +1912,131 @@ def test_decrypted_envelope_errors_strip_exception_chains_and_confidential_data(
         with pytest.raises(PrivacyStorageError) as plan_schema_exc:
             goals.get_plan_version("alice", "p-corrupt-env", 1)
         _assert_sanitized_chain(plan_schema_exc.value)
+
+
+@pytest.mark.parametrize(
+    "malicious_json",
+    [
+        pytest.param(b'{"v":' + b"9" * 4301 + b"}", id="int_max_str_digits_value_error"),
+        pytest.param((b"[" * 1200) + b"0" + (b"]" * 1200), id="deep_nested_recursion_error"),
+    ],
+)
+def test_decrypted_envelope_json_dos_errors_wrapped_without_chain(malicious_json: bytes) -> None:
+    """Проверяет перехват ValueError (4301-значное целое) и RecursionError (1200 уровней вложенности) в JSON (B7)."""
+    cipher = _make_cipher()
+
+    def _assert_clean_privacy_error(exc: BaseException) -> None:
+        assert isinstance(exc, PrivacyStorageError)
+        assert exc.__cause__ is None
+        assert exc.__context__ is None
+
+    with (
+        PostgresMemoryStore(state_cipher=cipher) as mem,
+        PostgresGoalStore(state_cipher=cipher) as goals,
+    ):
+        # 1a. Память (payload): подмена зашифрованного payload с корректным AAD.
+        rec_payload = mem.put_memory(
+            "alice",
+            scope=MemoryScope.SHARED,
+            kind=MemoryKind.GENERAL,
+            content={"data": {"k": "v"}},
+            provenance=_prov(),
+            memory_id="mem-dos-payload",
+        )
+        mem_payload_row_key = sha256(
+            json.dumps(
+                [MemoryScope.SHARED.value, None, None, rec_payload.memory_id],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        enc_mem_payload = cipher.encrypt_bytes(
+            malicious_json,
+            table="conversations.memory_entries.payload",
+            row_key=mem_payload_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE memory_entries SET payload = %s WHERE client_id = 'alice' AND memory_id = %s",
+                (enc_mem_payload, rec_payload.memory_id),
+            )
+        with pytest.raises(PrivacyStorageError) as mem_payload_exc:
+            mem.get_memory("alice", rec_payload.memory_id)
+        _assert_clean_privacy_error(mem_payload_exc.value)
+
+        # 1b. Память (provenance): подмена зашифрованного provenance с корректным AAD.
+        rec_prov = mem.put_memory(
+            "alice",
+            scope=MemoryScope.SHARED,
+            kind=MemoryKind.GENERAL,
+            content={"data": {"k": "v"}},
+            provenance=_prov(),
+            memory_id="mem-dos-prov",
+        )
+        mem_prov_row_key = sha256(
+            json.dumps(
+                [MemoryScope.SHARED.value, None, None, rec_prov.memory_id],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        enc_mem_prov = cipher.encrypt_bytes(
+            malicious_json,
+            table="conversations.memory_entries.provenance",
+            row_key=mem_prov_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE memory_entries SET provenance = %s WHERE client_id = 'alice' AND memory_id = %s",
+                (enc_mem_prov, rec_prov.memory_id),
+            )
+        with pytest.raises(PrivacyStorageError) as mem_prov_exc:
+            mem.get_memory("alice", rec_prov.memory_id)
+        _assert_clean_privacy_error(mem_prov_exc.value)
+
+        # 2. Цель: подмена зашифрованного payload цели с корректным AAD.
+        goals.create_goal("alice", "g-dos-env", GoalPayload(title="Цель для DoS JSON"))
+        goal_row_key = sha256(
+            json.dumps(["g-dos-env"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        enc_goal = cipher.encrypt_bytes(
+            malicious_json,
+            table="conversations.goals.payload",
+            row_key=goal_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE goals SET payload = %s WHERE client_id = 'alice' AND goal_id = 'g-dos-env'",
+                (enc_goal,),
+            )
+        with pytest.raises(PrivacyStorageError) as goal_exc:
+            goals.get_goal("alice", "g-dos-env")
+        _assert_clean_privacy_error(goal_exc.value)
+
+        # 3. План: подмена зашифрованного payload версии плана с корректным AAD.
+        goals.create_goal("alice", "g-dos-plan", GoalPayload(title="Цель для DoS плана"))
+        goals.create_plan_version("alice", "p-dos-env", "g-dos-plan", PlanVersionPayload(summary="v1"))
+        plan_row_key = sha256(
+            json.dumps(["p-dos-env", 1, "g-dos-plan"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        enc_plan = cipher.encrypt_bytes(
+            malicious_json,
+            table="conversations.plan_versions.payload",
+            row_key=plan_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                """
+                UPDATE plan_versions
+                SET payload = %s
+                WHERE client_id = 'alice' AND plan_id = 'p-dos-env' AND version = 1
+                """,
+                (enc_plan,),
+            )
+        with pytest.raises(PrivacyStorageError) as plan_exc:
+            goals.get_plan_version("alice", "p-dos-env", 1)
+        _assert_clean_privacy_error(plan_exc.value)

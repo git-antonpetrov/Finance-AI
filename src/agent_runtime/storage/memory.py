@@ -795,7 +795,7 @@ class PostgresMemoryStore:
         try:
             prov_envelope = json.loads(raw_prov.decode("utf-8"))
             payload_envelope = json.loads(raw_payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             json_error = "Повреждённый JSON внутри зашифрованной записи памяти."
         if json_error is not None:
             raise PrivacyStorageError(json_error)
