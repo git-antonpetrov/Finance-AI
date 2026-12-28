@@ -23,7 +23,7 @@ from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyError, PrivacyKeyError, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
 from .auth import Principal, RequestVerifier
-from ..storage import goals, memory, postgres
+from ..storage import authority, goals, memory, postgres
 from ..storage.entitlements import EntitlementError, Entitlements, save_trusted_entitlements
 from ..shared.models import validate_identifier
 from ..agents.supervisor.graph import MAX_MESSAGE_LENGTH
@@ -84,6 +84,57 @@ class EntitlementSync(StateRequest):
         with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
             save_trusted_entitlements(db, postgres.resolve_state_cipher(path), owner, settings)
         return {"snapshot_id": self.snapshot_id, "version": self.version}
+
+
+class AuthorityRequest(StateRequest):
+    """Открывает хранилище только для проверенного субъекта."""
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Требует схему полномочий до чтения и записи."""
+        with closing(postgres.open_postgres(path, require_core=True)) as db:
+            return self.apply(authority.AuthorityStore(db, postgres.resolve_state_cipher(path), owner))
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Передаёт запрос в хранилище владельца."""
+        raise NotImplementedError
+
+
+class IssueGrant(AuthorityRequest, authority.Grant):
+    """Принимает заверенные условия одного полномочия."""
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Возвращает постоянный идентификатор полномочия."""
+        return {"grant_id": store.issue(self.model_dump())}
+
+
+class RevokeGrant(AuthorityRequest):
+    """Ограничивает отзыв одним полномочием."""
+
+    grant_id: authority.Identifier
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Фиксирует отзыв без раскрытия условий."""
+        store.revoke(self.grant_id)
+        return {"revoked": True}
+
+
+class EmergencyStop(AuthorityRequest, authority.Stop):
+    """Принимает отдельную подписанную команду остановки или её снятия."""
+
+    active: bool
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Изменяет только указанный запрет."""
+        store.stop(self.model_dump(exclude={"active"}), active=self.active)
+        return {"stop_id": self.stop_id, "active": self.active}
+
+
+class AuthorityList(AuthorityRequest):
+    """Принимает пустой объект без идентификатора клиента."""
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Возвращает полномочия и остановки владельца."""
+        return {"records": store.records()}
 
 
 class GoalList(StateRequest):
@@ -271,9 +322,11 @@ def _state_endpoint(scope: str, model: type[StateRequest]) -> Callable[[Request]
         except (goals.GoalConflictError, EntitlementError):
             raise HTTPException(409, "conflict") from None
         except (ValueError, RecursionError, ArithmeticError, goals.GoalCycleError):
-            raise HTTPException(422, "invalid_request") from None
+            pass
         except (goals.GoalStorageError, memory.MemoryStorageError):
             raise HTTPException(503, "unavailable") from None
+        # Не сохраняет содержимое ошибки валидации в цепочке исключений HTTP.
+        raise HTTPException(422, "invalid_request")
 
     return handle
 
@@ -469,6 +522,10 @@ def _create_app(worker: GramineWorker | None = None) -> FastAPI:
         user, _ = await _authorize(request, "tasks:cancel")
         return await asyncio.to_thread(request.app.state.jobs.cancel, user.client_id, str(task_id))
 
+    app.post("/v1/authority/grants")(_state_endpoint("authority:grant", IssueGrant))
+    app.post("/v1/authority/revoke")(_state_endpoint("authority:revoke", RevokeGrant))
+    app.post("/v1/authority/stop")(_state_endpoint("authority:stop", EmergencyStop))
+    app.post("/v1/authority/list")(_state_endpoint("authority:read", AuthorityList))
     app.post("/v1/entitlements/sync")(_state_endpoint("entitlements:sync", EntitlementSync))
     app.post("/v1/goals/list")(_state_endpoint("goals:read", GoalList))
     app.post("/v1/goals/upsert")(_state_endpoint("goals:write", GoalUpsert))
