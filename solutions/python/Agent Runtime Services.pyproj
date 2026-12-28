@@ -271,6 +271,9 @@
     <Compile Include="..\..\src\agent_runtime\tools\connectors\runtime.py">
       <Link>Tools\Connectors\runtime.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\tools\connectors\selection.py">
+      <Link>Tools\Connectors\selection.py</Link>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Agents\" />
