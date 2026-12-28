@@ -239,7 +239,8 @@ class Cluster:
         owner = {"user": OWNER, "database": "runtime_db", "mode": "socket"}
         self.sql(
             "DROP TABLE analytics.consultation_reservations, analytics.consultation_counters, "
-            "operations.entitlement_versions; DELETE FROM security.schema_migrations WHERE version=4; "
+            "operations.entitlement_versions; DROP FUNCTION analytics.check_consultation_transition(); "
+            "DROP FUNCTION analytics.check_consultation_counter(); DELETE FROM security.schema_migrations WHERE version=4; "
             "CREATE TABLE analytics.consultation_reservations (id int)",
             **owner,
         )
@@ -251,6 +252,37 @@ class Cluster:
         assert self.sql("SELECT to_regclass('operations.entitlement_versions') IS NULL", **owner) == "t"
         assert self.sql("SELECT to_regclass('analytics.consultation_counters') IS NULL", **owner) == "t"
         self.sql("ALTER TABLE analytics.consultation_reservations RENAME TO legacy_consultations", **owner)
+
+    def verify_consultations(self) -> None:
+        """Проверяет переходы квоты под ролью приложения без сохранения тестовых резервов."""
+        runtime = {"user": "runtime_app", "database": "runtime_db"}
+        setup = (
+            "BEGIN; INSERT INTO jobs.scheduled_tasks (client_id, task_id, dedup_key, due_at, payload) "
+            "VALUES ('owner','t','q',now(),decode('50454e433100' || repeat('00', 28), 'hex')); "
+            "INSERT INTO analytics.consultation_counters (client_id, quota_day, reserved, consumed) "
+            "VALUES ('owner',CURRENT_DATE,1,1); "
+        )
+        insert = (
+            "INSERT INTO analytics.consultation_reservations "
+            "(client_id, request_id, fingerprint, task_id, quota_day, fence, status) "
+            "VALUES ('owner','q',decode(repeat('00',32),'hex'),'t',CURRENT_DATE,2,"
+        )
+        self.sql(setup + insert + "'consumed')", **runtime, failure="Invalid initial consultation status")
+        self.sql(
+            setup + "UPDATE analytics.consultation_counters SET consumed=0",
+            **runtime,
+            failure="Invalid consultation counter",
+        )
+        reserved = setup + insert + "'reserved'); "
+        update = "UPDATE analytics.consultation_reservations SET "
+        terminal = reserved + update + "fence=3; " + update + "status='consumed'; "
+        self.sql(terminal + "ROLLBACK", **runtime)
+        for statement in (
+            reserved + update + "fence=1",
+            terminal + update + "fence=4",
+            terminal + update + "status='released'",
+        ):
+            self.sql(statement, **runtime, failure="Invalid consultation transition")
 
     def verify_reservations(self) -> None:
         """Проверяет права роли рантайма и неизменность завершённого резерва после перезапуска."""
@@ -316,6 +348,7 @@ class Cluster:
             self.sql("SELECT 1", user, database="runtime_db", failure="rejects connection")
         runtime = {"user": "runtime_app", "database": "runtime_db"}
         self.verify_reservations()
+        self.verify_consultations()
         self.sql(
             "BEGIN; INSERT INTO analytics.consultation_counters (client_id, quota_day) VALUES ('owner', CURRENT_DATE); "
             "SELECT * FROM analytics.consultation_counters FOR UPDATE; "

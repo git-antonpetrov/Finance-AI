@@ -65,11 +65,11 @@ def _validate(db: Connection, settings: Entitlements) -> None:
     _identifier(settings.snapshot_id)
     if type(settings.version) is not int or not 0 < settings.version < 2**63:
         raise EntitlementError("Недопустимая версия настроек.")
-    if settings.tier not in _TIERS or not isinstance(settings.modes, Mapping):
+    if not isinstance(settings.tier, str) or settings.tier not in _TIERS or not isinstance(settings.modes, Mapping):
         raise EntitlementError("Недопустимый тариф или набор режимов.")
     for action, mode in settings.modes.items():
         _identifier(action)
-        if mode not in _MODES:
+        if not isinstance(mode, str) or mode not in _MODES:
             raise EntitlementError("Недопустимый режим действия.")
     expiry = settings.expires_at
     if not isinstance(expiry, datetime) or expiry.utcoffset() is None:
@@ -118,7 +118,10 @@ def save_trusted_entitlements(db: Connection, cipher: StateCipher, client_id: st
         Сериализует обновления владельца до конца внешней транзакции READ COMMITTED.
     """
     _check(db, client_id)
-    db.execute("SELECT pg_advisory_xact_lock(hashtextextended('entitlements:' || %s, 0))", (client_id,))
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':entitlements:' || %s, 0))",
+        (client_id,),
+    )
     _validate(db, settings)
     latest = _latest(db, cipher, client_id)
     if latest == settings:
@@ -196,6 +199,16 @@ def _lock_quota(db: Connection, request: Consultation) -> tuple[Row, Row | None,
     if task is None or task["fence"] != request.fence:
         raise EntitlementError("Задача отсутствует или поколение устарело.")
     identity = (owner, request.request_id)
+    # Сериализует один запрос даже при конкуренции разных задач по разные стороны полуночи.
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':consultation:' || %s, 0))",
+        (json.dumps(identity),),
+    )
+    if db.execute(
+        "SELECT 1 FROM consultation_reservations WHERE client_id=%s AND task_id=%s AND request_id<>%s",
+        (owner, request.task_id, request.request_id),
+    ).fetchone():
+        raise EntitlementError("Задача уже связана с другим запросом.")
     # День неизменяем, поэтому для выбора счётчика достаточно чтения без блокировки.
     day = db.execute(
         """SELECT COALESCE((SELECT quota_day FROM consultation_reservations WHERE client_id=%s AND request_id=%s),
@@ -245,8 +258,6 @@ def reserve_free_consultation(db: Connection, cipher: StateCipher, request: Cons
     if previous and previous["status"] != "reserved":
         return Reservation(previous["status"], day, reset, False)
     _require_lease(db, task)
-    if current_entitlements(db, cipher, request.client_id).tier != "Free":
-        raise EntitlementError("Резерв предназначен только для тарифа Free.")
     if previous:
         if previous["fence"] > request.fence:
             raise EntitlementError("Поколение резерва устарело.")
@@ -256,14 +267,23 @@ def reserve_free_consultation(db: Connection, cipher: StateCipher, request: Cons
             "UPDATE consultation_reservations SET fence=%s WHERE client_id=%s AND request_id=%s",
             (request.fence, request.client_id, request.request_id),
         )
+        try:
+            free = current_entitlements(db, cipher, request.client_id).tier == "Free"
+        except EntitlementError:
+            free = False
+        return Reservation("reserved", day, reset, free)
     else:
+        if current_entitlements(db, cipher, request.client_id).tier != "Free":
+            raise EntitlementError("Резерв предназначен только для тарифа Free.")
         if counter["reserved"] + counter["consumed"] >= FREE_DAILY_LIMIT:
             raise QuotaExceeded(reset)
-        db.execute(
+        inserted = db.execute(
             """INSERT INTO consultation_reservations (client_id, request_id, fingerprint, task_id, quota_day, fence)
-               VALUES (%s, %s, %s, %s, %s, %s)""",
+               VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
             (request.client_id, request.request_id, request.fingerprint, request.task_id, day, request.fence),
         )
+        if not inserted.rowcount:
+            raise EntitlementError("Запрос или задача уже связаны с другим резервом.")
         db.execute(
             "UPDATE consultation_counters SET reserved=reserved+1 WHERE client_id=%s AND quota_day=%s",
             (request.client_id, day),
@@ -272,7 +292,7 @@ def reserve_free_consultation(db: Connection, cipher: StateCipher, request: Cons
 
 
 def finalize_consultation(db: Connection, request: Consultation, *, delivered: bool) -> bool:
-    """Списывает ответ или освобождает резерв при подтверждённой неудаче до завершения задачи.
+    """Списывает ответ или освобождает резерв при подтверждённой неудаче, включая отмену задачи.
 
     Возвращает:
         True при переходе, False при повторе того же результата без права повторной выдачи.
@@ -284,14 +304,21 @@ def finalize_consultation(db: Connection, request: Consultation, *, delivered: b
     if type(delivered) is not bool:
         raise EntitlementError("Требуется подтверждённый результат.")
     counter, previous, task = _lock_quota(db, request)
-    if not previous or previous["fence"] != request.fence:
+    failed = not delivered and task["status"] in ("failed", "cancelled")
+    if not previous or previous["fence"] > request.fence or (previous["fence"] != request.fence and not failed):
         raise EntitlementError("Нет резерва текущего поколения.")
     status = "consumed" if delivered else "released"
     if previous["status"] == status:
         return False
     if previous["status"] != "reserved":
         raise EntitlementError("Резерв уже завершён с другим результатом.")
-    _require_lease(db, task)
+    if not failed:
+        _require_lease(db, task)
+    elif previous["fence"] < request.fence:
+        db.execute(
+            "UPDATE consultation_reservations SET fence=%s WHERE client_id=%s AND request_id=%s",
+            (request.fence, request.client_id, request.request_id),
+        )
     db.execute(
         """UPDATE consultation_counters SET reserved=reserved-1, consumed=consumed+%s
            WHERE client_id=%s AND quota_day=%s""",

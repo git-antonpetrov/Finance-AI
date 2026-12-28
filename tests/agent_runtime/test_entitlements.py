@@ -65,6 +65,10 @@ def test_old_schema(version: int) -> None:
         assert db.core_available == (version == 3)
         with pytest.raises(postgres.OperationalError):
             current_entitlements(db, CIPHER, "alice")
+        with pytest.raises(postgres.OperationalError):
+            reserve_free_consultation(db, CIPHER, REQUEST)
+        with pytest.raises(postgres.OperationalError):
+            finalize_consultation(db, REQUEST, delivered=False)
 
 
 def test_snapshots() -> None:
@@ -81,6 +85,8 @@ def test_snapshots() -> None:
         for changes in (
             dict(version=1),
             dict(tier="Ultra"),
+            dict(tier=[]),
+            dict(modes={"payment": {}}),
             dict(snapshot_id="other"),
             dict(version=3),
             dict(snapshot_id="new", version=3, modes={"payment": "invalid"}),
@@ -192,3 +198,89 @@ def test_rollover() -> None:
         assert finalize_consultation(db, REQUEST, delivered=False)
         assert not finalize_consultation(db, REQUEST, delivered=False)
         assert [r[0] for r in db.execute("SELECT reserved FROM consultation_counters ORDER BY quota_day")] == [0, 1]
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_reclaim_for_reconciliation_only(expired: bool) -> None:
+    """Сохраняет исходные сутки, но смена тарифа и истечение срока исключают повторную генерацию."""
+    with closing(postgres.open_postgres()) as db, db:
+        _seed(db)
+        other = replace(REQUEST, request_id="other", task_id="other")
+        _seed(db, other)
+        original = reserve_free_consultation(db, CIPHER, REQUEST)
+        updated = replace(SETTINGS, snapshot_id="v3", version=3, tier="Pro")
+        if expired:
+            expiry = db.execute("SELECT clock_timestamp() + interval '300 milliseconds'").fetchone()[0]
+            updated = replace(updated, expires_at=expiry, tier="Free")
+        save_trusted_entitlements(db, CIPHER, "alice", updated)
+        if expired:
+            db.execute("SELECT pg_sleep(0.35)")
+            with pytest.raises(EntitlementError):
+                current_entitlements(db, CIPHER, "alice")
+        with pytest.raises(EntitlementError):
+            reserve_free_consultation(db, CIPHER, other)
+        db.execute("UPDATE scheduled_tasks SET fence=2 WHERE task_id='task'")
+        newer = replace(REQUEST, fence=2)
+        assert reserve_free_consultation(db, CIPHER, newer) == replace(original, acquired=False)
+        with pytest.raises(EntitlementError):
+            finalize_consultation(db, REQUEST, delivered=False)
+        assert finalize_consultation(db, newer, delivered=True)
+        assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 1)
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_release_after_confirmed_failure(status: str) -> None:
+    """Проверяет конфликт при полной квоте и выдачу шестого места после подтверждённой неудачи."""
+    with closing(postgres.open_postgres()) as db, db:
+        requests = [replace(REQUEST, request_id=str(i), task_id=str(i)) for i in range(6)]
+        for request in requests:
+            _seed(db, request)
+        for request in requests[:5]:
+            assert reserve_free_consultation(db, CIPHER, request).acquired
+        for conflict in (replace(requests[0], request_id="new"), replace(requests[5], request_id="0")):
+            with pytest.raises(EntitlementError) as error:
+                reserve_free_consultation(db, CIPHER, conflict)
+            assert not isinstance(error.value, QuotaExceeded)
+        with pytest.raises(QuotaExceeded):
+            reserve_free_consultation(db, CIPHER, requests[5])
+        db.execute(
+            "UPDATE scheduled_tasks SET status='queued', lease_owner=NULL, lease_until=NULL, fence=2 WHERE task_id='0'"
+        )
+        current = replace(requests[0], fence=2)
+        with pytest.raises(EntitlementError):
+            finalize_consultation(db, current, delivered=False)
+        db.execute("UPDATE scheduled_tasks SET status=%s WHERE task_id='0'", (status,))
+        with pytest.raises(EntitlementError):
+            finalize_consultation(db, requests[0], delivered=False)
+        assert finalize_consultation(db, current, delivered=False)
+        assert not finalize_consultation(db, current, delivered=False)
+        assert reserve_free_consultation(db, CIPHER, requests[5]).acquired
+
+
+def test_concurrent_sync_and_request_binding() -> None:
+    """Сериализует одинаковые снимки и конкурирующие задачи без аварийного завершения транзакции."""
+    barrier = Barrier(2)
+
+    def sync(_: int) -> bool:
+        """Сохраняет одно и то же обновление в отдельном соединении."""
+        with closing(postgres.open_postgres()) as db, db:
+            barrier.wait(timeout=15)
+            return save_trusted_entitlements(db, CIPHER, "alice", SETTINGS)
+
+    def reserve(task: str) -> bool:
+        """Проверяет доступность транзакции после конфликта."""
+        with closing(postgres.open_postgres()) as db, db:
+            barrier.wait(timeout=15)
+            try:
+                return reserve_free_consultation(db, CIPHER, replace(REQUEST, task_id=task)).acquired
+            except EntitlementError as exc:
+                assert not isinstance(exc, QuotaExceeded)
+                assert db.execute("SELECT 1").fetchone()[0] == 1
+                return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(sync, range(2))) == [False, True]
+        with closing(postgres.open_postgres()) as db, db:
+            _seed(db)
+            _seed(db, replace(REQUEST, task_id="other", request_id="other"))
+        assert sorted(pool.map(reserve, ["task", "other"])) == [False, True]
