@@ -17,7 +17,14 @@ from src.agent_runtime.tools.connectors.gateway import ExternalUncertain
 from src.agent_runtime.privacy import PrivacyEngine, PrivacyPrincipal, PrivacyScope
 from src.agent_runtime.privacy.models import EntityCategory
 from src.common.wire.connector import ExternalTool, WireResult
-from tests.agent_runtime.test_agent_runtime_service import _DIALOGS, _result, _signed, issuer as issuer
+from tests.agent_runtime.test_agent_runtime import _seed_entitlement_and_job
+from tests.agent_runtime.test_agent_runtime_service import (
+    _DIALOGS,
+    _result,
+    _signed,
+    _sync_entitlements,
+    issuer as issuer,
+)
 
 
 def _tool(*, write: bool = True, disclose: bool = False) -> ExternalTool:
@@ -79,9 +86,10 @@ class _Model:
 def _execute(**kwargs: object) -> dict:
     """Заменяет платную модель и удалённый провайдер внутри дочернего процесса."""
     path = Path(os.environ["TEST_RUNTIME_STATE"]).with_suffix(".calls")
+    tool = _tool().model_copy(update={"tool_id": "test.payment"})
     with (
         patch.object(execution, "VertexModel", return_value=_Model()),
-        patch.object(execution.ExternalGateway, "from_env", return_value=_Gateway(path, _tool())),
+        patch.object(execution.ExternalGateway, "from_env", return_value=_Gateway(path, tool)),
     ):
         pg_support.use_worker_state()
         return execution.execute(**kwargs)
@@ -92,13 +100,14 @@ def test_multidomain_summary_uses_external_analytics(tmp_path: Path) -> None:
     """Сводка нескольких доменов доступна через внешний каталог при отключённых симуляциях."""
     tool = _tool(write=False).model_copy(update={"domain": "analytics", "description": "Общая сводка"})
     gateway = _Gateway(tmp_path / "calls", tool)
+    job_context = _seed_entitlement_and_job(Path(os.environ["TEST_RUNTIME_STATE"]), "alice", tier="Pro", version=1)
     with (
         patch.object(execution, "VertexModel", return_value=_Model()),
         patch.object(execution.ExternalGateway, "from_env", return_value=gateway),
     ):
         result = execution.execute(
             client_id="alice", thread_id="summary", message="Покажи сводку по банку и инвестициям",
-            approved=None, operation_id=None, draft_hash=None,
+            approved=None, operation_id=None, draft_hash=None, job_context=job_context,
         )
     assert result["route"] == "external" and result["status"] == "external_result"
     assert result["external_data"]["tool_id"] == tool.tool_id
@@ -110,6 +119,7 @@ def test_signed_decision_across_restart(issuer: Ed25519PrivateKey, monkeypatch: 
     monkeypatch.setattr(service, "execute", _execute)
     calls = Path(os.environ["TEST_RUNTIME_STATE"]).with_suffix(".calls")
     with TestClient(service._create_app()) as client:
+        _sync_entitlements(client, issuer, tier="Pro", modes={"payment": "manual"})
         thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
         path = f"{_DIALOGS}/{thread}/messages"
         body = json.dumps({"message": "test"}).encode()
