@@ -1,12 +1,13 @@
 """Хранит диалоги и ограниченную очередь запросов одного экземпляра внутреннего API."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hmac
 import json
 import os
 from pathlib import Path
+import select
 import stat
 import threading
 from threading import Condition, Event, Thread
@@ -19,10 +20,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from src.common.wire.rag import SUBGRAPHS
 
-from . import worker
+from . import proactive, worker
+from .scheduler import Scheduler
 from ..privacy import sanitize_log_text
 from ..storage import postgres
 from ..storage.entitlements import ClaimedJobContext, Consultation, finalize_consultation
+
+_INTERACTIVE_BURST = 8
 
 
 def _is_advisory_delivery(job_status: str, payload: dict[str, Any] | None) -> bool:
@@ -125,6 +129,8 @@ class Jobs:
         self._stop = Event()
         self._failed = Event()
         self._threads = [Thread(target=self._worker, name=f"jobs-{i}") for i in range(workers)] if enabled else []
+        self._interactive = 0
+        self._listener: Thread | None = None
         self._started = False
         self._state_cipher: Any = None
 
@@ -149,6 +155,9 @@ class Jobs:
                     self._setup()
                 if self._db.core_available:
                     self._state_cipher = postgres.resolve_state_cipher(self._path)
+                if self._threads and self._db.entitlements_available:
+                    self._listener = Thread(target=self._listen, name="jobs-notifications")
+                    self._listener.start()
                 self._started = True
                 for thread in self._threads:
                     thread.start()
@@ -222,6 +231,8 @@ class Jobs:
         with self._condition:
             self._stop.set()
             self._condition.notify_all()
+        if self._listener is not None:
+            self._listener.join()
         for thread in self._threads:
             if thread.ident is not None:
                 thread.join()
@@ -606,6 +617,45 @@ class Jobs:
             self._routes[route].record(status, duration)
         return True
 
+    def _listen(self) -> None:
+        """Будит очередь по уведомлению, оставляя опрос при обрыве подписки."""
+        try:
+            with closing(postgres.open_postgres(self._path, require_entitlements=True)) as listener:
+                listener.execute("LISTEN runtime_jobs")
+                raw = listener._raw
+                while not self._stop.is_set():
+                    if select.select([raw], [], [], 0.2)[0]:
+                        raw.poll()
+                        raw.notifies.clear()
+                        with self._condition:
+                            self._condition.notify()
+        except (OSError, postgres.PostgresError):
+            return
+
+    def _background(self) -> bool:
+        """Захватывает один фоновый шаг и сохраняет контрольную точку в той же транзакции."""
+        if not self._db.entitlements_available:
+            return False
+        store = Scheduler(self._db, self._state_cipher)
+        row = self._db.execute(
+            """WITH due AS (
+                   SELECT client_id,task_id FROM scheduled_tasks WHERE starts_with(dedup_key,'bg:')
+                   AND ((status='queued' AND due_at<=now()) OR (status='running' AND lease_until<=now()))
+                   ORDER BY priority DESC,due_at,client_id,task_id LIMIT 1 FOR UPDATE SKIP LOCKED
+               )
+               UPDATE scheduled_tasks t SET status='running',fence=fence+1,lease_owner=%s,
+                      lease_until=now() + interval '5 seconds'
+               FROM due WHERE (t.client_id,t.task_id)=(due.client_id,due.task_id) RETURNING t.*""",
+            (str(uuid4()),),
+        ).fetchone()
+        if not row:
+            return False
+        self._db.execute("SET LOCAL lock_timeout='100ms'")
+        self._db.execute("SET LOCAL statement_timeout='250ms'")
+        proactive.checkpoint(store, row)
+        self._interactive = 0
+        return True
+
     def _worker(self) -> None:
         """Отделяет захват задания от выполнения, не удерживая БД при ожидании модели."""
         try:
@@ -616,6 +666,8 @@ class Jobs:
                     if self._stop.is_set() or not self._process_ready():
                         return
                     with self._db:
+                        if self._interactive >= _INTERACTIVE_BURST and self._background():
+                            continue
                         row = self._db.execute(
                             """WITH queued AS (
                                    SELECT * FROM job_tasks WHERE status='queued'
@@ -644,10 +696,13 @@ class Jobs:
                             else:
                                 if self._db.core_available:
                                     job_context = self._claim_scheduled_task(row, params["client_id"])
+                        elif self._interactive < _INTERACTIVE_BURST and self._background():
+                            continue
                     if not row:
-                        self._condition.wait()
+                        self._condition.wait(timeout=0.25)
                         continue
                     if params is None:
+                        self._interactive += 1
                         self._total.record("failed", 0.0)
                         continue
                 start = time.monotonic()
@@ -667,6 +722,7 @@ class Jobs:
                 aad = b"out" + row["owner"] + row["request_id"] + _json([row["thread_id"], row["task_id"]])
                 result = self._seal(raw, aad) if raw is not None else None
                 with self._condition:
+                    self._interactive += 1
                     self._commit_outcome(row, job_context, status, safe_error, result, parsed_payload, duration, route)
                     if self._stop.is_set() or not self._process_ready():
                         return

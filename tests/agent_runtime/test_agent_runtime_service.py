@@ -282,6 +282,9 @@ def test_queue_session_loss_stops_server(issuer: Ed25519PrivateKey, probe: str) 
 
 
 _ROUTES = {
+    "events/ingest": "events:ingest",
+    "schedules/list": "schedules:read",
+    "schedules/cancel": "schedules:cancel",
     "authority/grants": "authority:grant",
     "authority/revoke": "authority:revoke",
     "authority/stop": "authority:stop",
@@ -445,6 +448,9 @@ def test_signed_state_missing_schema(issuer: Ed25519PrivateKey) -> None:
     """Закрывает доступ к операциям при отсутствии нужной версии схемы."""
     with TestClient(service._create_app()) as client, closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
         db.execute("DELETE FROM schema_migrations WHERE version = 4")
+        _post_state(client, issuer, "schedules/list", {}, 503)
+        _post_state(client, issuer, "schedules/cancel", {"task_id": str(uuid4())}, 503)
+        _post_state(client, issuer, "events/ingest", _SIGNAL, 503)
         data = {"snapshot_id": "s", "version": 1, "expires_at": "2099-01-01T00:00:00Z", "tier": "Free", "modes": {}}
         _post_state(client, issuer, "entitlements/sync", data, 503)
         db.execute("DELETE FROM schema_migrations WHERE version = 3")
@@ -672,3 +678,33 @@ def test_loopback_transport_passes_claimed_job_context_and_consumes_quota(
                 "SELECT reserved, consumed FROM consultation_counters WHERE client_id='alice'"
             ).fetchone()
             assert tuple(row) == (0, 1)
+
+
+_SIGNAL = dict(provider="bank", event_id="ev1", connection_id="account", topic="balance", value=2)
+
+
+def test_signed_event_and_schedules(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет подпись подключения, повтор, строгий JSON, чтение и отзыв только своих задач."""
+    with patch.object(service.Jobs, "_background", return_value=False), TestClient(service._create_app()) as client:
+        route = "events/ingest"
+        receipt = _post_state(client, issuer, route, _SIGNAL)
+        assert receipt["accepted"] and _post_state(client, issuer, route, _SIGNAL) == receipt
+        for change in ({"value": True}, {"value": 3}, {"connection_id": ""}, {"agent_id": "confidential"}):
+            _post_state(client, issuer, route, _SIGNAL | change, 422)
+        path = "/v1/events/ingest"
+        headers = _signed(issuer, path, "events:ingest", json.dumps(_SIGNAL).encode())
+        altered = json.dumps(_SIGNAL | {"connection_id": "other"}).encode()
+        assert client.post(path, content=altered, headers=headers).status_code == 401
+        key = {"task_id": receipt["task_id"]}
+        assert _post_state(client, issuer, "schedules/list", {})["schedules"][0]["task_id"] == key["task_id"]
+        assert not _post_state(client, issuer, "schedules/list", {}, sub="bob")["schedules"]
+        assert not _post_state(client, issuer, "schedules/cancel", key, sub="bob")["cancelled"]
+        assert _post_state(client, issuer, "schedules/cancel", key)["cancelled"]
+        assert not _post_state(client, issuer, "schedules/list", {})["schedules"]
+        for name in ("events/ingest", "schedules/list", "schedules/cancel"):
+            path = "/v1/" + name
+            for body, status in ((b'{"value":1,"value":2}', 422), (b" " * 65537, 413)):
+                headers = _signed(issuer, path, _ROUTES[name], body)
+                assert client.post(path, headers=headers, content=body).status_code == status
+                if status == 422:
+                    assert client.post(path, headers=headers, content=body).status_code == 401

@@ -6,7 +6,7 @@ import json
 import multiprocessing
 from multiprocessing.connection import Connection
 import os
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 from typing import Any
 
@@ -66,6 +66,8 @@ def _outcome(raw: bytes) -> Outcome:
     if raw in (b"result_too_large", b"reconciliation_required"):
         return "interrupted", raw.decode(), None
     status = json.loads(raw)["status"]
+    if not isinstance(status, str) or not status:
+        raise ValueError
     return ("failed", status, raw) if status in ERROR_STATUSES else ("succeeded", None, raw)
 
 
@@ -104,13 +106,28 @@ class GramineWorker:
 
     def __init__(self, execute: Execute) -> None:
         context = multiprocessing.get_context("spawn")
+        self._exchange_lock = Lock()
         self._broken = False
         self._pipe, child_pipe = context.Pipe()
         self._child = context.Process(target=_serve, args=(child_pipe, execute), daemon=True)
         try:
             with child_pipe:
                 self._child.start()
-            if not self._pipe.poll(60) or self._pipe.recv_bytes(5) != b"ready":
+            ready = Event()
+
+            def handshake() -> None:
+                """Учитывает время чтения всего кадра при запуске PAL."""
+                try:
+                    if self._pipe.recv_bytes(5) == b"ready":
+                        ready.set()
+                except (OSError, EOFError, ValueError):
+                    return
+
+            reader = Thread(target=handshake, daemon=True)
+            reader.start()
+            reader.join(timeout=60)
+            if not ready.is_set():
+                self._broken = True
                 raise RuntimeError("Обработчик Gramine не готов.")
         except BaseException:
             self.close()
@@ -129,6 +146,14 @@ class GramineWorker:
         job_context: dict[str, Any] | None = None,
     ) -> Outcome:
         """Останавливает обработчик при таймауте, нарушении канала или закрытии очереди."""
+        with self._exchange_lock:
+            if not self.alive():
+                return "interrupted", "reconciliation_required", None
+            return self._exchange(params, timeout, stop, job_context)
+
+    def _exchange(self, params: dict[str, Any], timeout: float, stop: Event,
+                  job_context: dict[str, Any] | None) -> Outcome:
+        """Удерживает исключительное право на канал до ответа или уничтожения процесса."""
         deadline = time.monotonic() + timeout
         finished = Event()
         response: list[bytes] = []
@@ -149,7 +174,10 @@ class GramineWorker:
             while not stop.is_set() and time.monotonic() < deadline:
                 if finished.wait(min(0.1, max(0.0, deadline - time.monotonic()))):
                     if response:
-                        return _outcome(response[0])
+                        try:
+                            return _outcome(response[0])
+                        except (ValueError, TypeError, KeyError, RecursionError):
+                            break
                     break
         self._broken = True
         if self._child.is_alive():
@@ -160,6 +188,11 @@ class GramineWorker:
 
     def close(self) -> None:
         """Завершает ожидающий процесс и закрывает дескрипторы после остановки очереди."""
+        with self._exchange_lock:
+            self._close_pipe()
+
+    def _close_pipe(self) -> None:
+        """Закрывает канал после окончания обмена."""
         if self._pipe.closed:
             return
         if self.alive():
@@ -213,13 +246,29 @@ def run(
                     return "interrupted", "execution_timeout", None
                 if not receive.poll(min(0.1, remaining)):
                     continue
-                return _outcome(receive.recv_bytes(_MAX_RESULT))
+                response: list[bytes] = []
+
+                def read_frame() -> None:
+                    """Не блокирует остановку при передаче только части кадра."""
+                    try:
+                        response.append(receive.recv_bytes(_MAX_RESULT))
+                    except (OSError, EOFError, ValueError):
+                        return
+
+                reader = Thread(target=read_frame, daemon=True)
+                reader.start()
+                while reader.is_alive() and not stop.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return "interrupted", "execution_timeout", None
+                    reader.join(min(0.1, remaining))
+                return _outcome(response[0]) if response and not stop.is_set() else uncertain
             return uncertain
         except EOFError:
             # Канал уже закрыт. Даём дочернему процессу дописать диагностику ошибки запуска.
             child.join(timeout=0.5)
             return uncertain
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return uncertain
         finally:
             if child.pid is not None:

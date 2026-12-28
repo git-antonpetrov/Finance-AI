@@ -485,3 +485,88 @@ def test_jobs_startup_recovery_preserves_unrelated_scheduled_tasks(tmp_path: Pat
             assert row["lease_owner"] == "monitor-worker"
             assert row["lease_until"] is not None
             assert row["fence"] == 1
+
+
+def test_fair_background_quantum(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """После восьми ответов пропускает один фоновый шаг и сразу возвращается к диалогу."""
+    from src.agent_runtime.jobs import proactive
+    from src.agent_runtime.jobs.scheduler import Schedule, Scheduler
+    from src.agent_runtime.jobs.worker import GramineWorker
+    from unittest.mock import Mock
+
+    order = []
+    checkpoint = proactive.checkpoint
+
+    def record(*args):
+        """Отмечает фактическую запись контрольной точки."""
+        checkpoint(*args)
+        order.append("background")
+
+    def send(*args, **kwargs):
+        """Имитирует короткий ответ PAL."""
+        order.append("interactive")
+        return "succeeded", None, b'{"status":"answer"}'
+
+    process = Mock(spec=GramineWorker)
+    process.alive.return_value = True
+    process.run.side_effect = send
+    monkeypatch.setattr(proactive, "checkpoint", record)
+    with pytest.raises(ValueError):
+        Jobs(str(tmp_path / "runtime"), _execute, workers=2, process=process)
+    with _running(tmp_path / "runtime", workers=1, process=process) as jobs:
+        with jobs._condition:
+            with jobs._db:
+                store = Scheduler(jobs._db, jobs._state_cipher)
+                for _ in range(2):
+                    store.enqueue("client", Schedule())
+            for i in range(9):
+                thread = jobs.create("client", f"create-{i}")["thread_id"]
+                jobs.submit("client", f"request-{i}", thread, message="hi")
+        deadline = time.monotonic() + 5
+        while len(order) < 11:
+            assert jobs.healthy() and time.monotonic() < deadline
+            time.sleep(0.01)
+        assert order == ["interactive"] * 8 + ["background", "interactive", "background"]
+
+
+@pytest.mark.parametrize("failure", ["partial", "eof", "malformed", "parallel"])
+def test_pipe_exchange_exclusive_and_bounded(failure: str) -> None:
+    """Воспроизводит зависший кадр, EOF и конкурентные вызовы одного канала."""
+    from threading import Event, Lock
+    from unittest.mock import Mock
+    from src.agent_runtime.jobs.worker import GramineWorker
+
+    worker = GramineWorker.__new__(GramineWorker)
+    worker._broken = False
+    worker._exchange_lock = Lock()
+    worker._child = Mock()
+    worker._pipe = Mock(closed=False)
+    active = Lock()
+    release = Event()
+    worker._child.kill.side_effect = release.set
+
+    def send(raw: bytes) -> None:
+        """Отклоняет отправку до чтения предыдущего ответа."""
+        assert active.acquire(False)
+
+    def receive(limit: int) -> bytes:
+        """Моделирует обрыв в середине чтения."""
+        if failure == "partial":
+            release.wait(2)
+        if failure in ("partial", "eof"):
+            raise EOFError
+        time.sleep(0.01)
+        active.release()
+        return b"{" if failure == "malformed" else b'{"status":"answer"}'
+
+    worker._pipe.send_bytes.side_effect = send
+    worker._pipe.recv_bytes.side_effect = receive
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(lambda _: worker.run({}, 0.2, Event()), range(4)))
+    if failure == "parallel":
+        assert worker.alive() and all(answer[0] == "succeeded" for answer in answers)
+    else:
+        assert not worker.alive() and worker._pipe.send_bytes.call_count == 1
+        assert answers[0][0] == "interrupted"
+        if failure == "partial":
+            assert answers[0][1] == "execution_timeout"

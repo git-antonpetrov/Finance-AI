@@ -18,6 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
 from ..agents.supervisor.execution import execute, install_privacy_log_filter, validate_configuration
+from ..jobs.events import ProviderSignal, publish
+from ..jobs.scheduler import Scheduler
 from ..jobs.queue import JobError, Jobs
 from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyError, PrivacyKeyError, PrivacyStorageError
@@ -64,6 +66,35 @@ class StateRequest(BaseModel):
     def execute(self, path: str, owner: str) -> dict:
         """Выполняет операцию в рабочем потоке с отдельным соединением."""
         raise NotImplementedError
+
+
+class IngestEvent(StateRequest, ProviderSignal):
+    """Принимает привязку подключения к субъекту после проверки подписи сервера."""
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Сохраняет событие в одной транзакции с задачей."""
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            return publish(Scheduler(db, postgres.resolve_state_cipher(path)), owner, self)
+
+
+class ListSchedules(StateRequest):
+    """Принимает пустой объект без селектора владельца."""
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Читает только метаданные фоновой очереди субъекта."""
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            return {"schedules": Scheduler(db, postgres.resolve_state_cipher(path)).pending(owner)}
+
+
+class CancelSchedule(StateRequest):
+    """Принимает канонический идентификатор задачи."""
+
+    task_id: str = Field(pattern=r"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Не различает чужие, отсутствующие и завершённые задачи."""
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            return {"cancelled": Scheduler(db, postgres.resolve_state_cipher(path)).cancel(owner, self.task_id)}
 
 
 class EntitlementSync(StateRequest):
@@ -522,6 +553,9 @@ def _create_app(worker: GramineWorker | None = None) -> FastAPI:
         user, _ = await _authorize(request, "tasks:cancel")
         return await asyncio.to_thread(request.app.state.jobs.cancel, user.client_id, str(task_id))
 
+    app.post("/v1/events/ingest")(_state_endpoint("events:ingest", IngestEvent))
+    app.post("/v1/schedules/list")(_state_endpoint("schedules:read", ListSchedules))
+    app.post("/v1/schedules/cancel")(_state_endpoint("schedules:cancel", CancelSchedule))
     app.post("/v1/authority/grants")(_state_endpoint("authority:grant", IssueGrant))
     app.post("/v1/authority/revoke")(_state_endpoint("authority:revoke", RevokeGrant))
     app.post("/v1/authority/stop")(_state_endpoint("authority:stop", EmergencyStop))
