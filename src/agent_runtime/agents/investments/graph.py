@@ -73,6 +73,23 @@ def _parse_utc(raw: object) -> datetime | None:
     return None
 
 
+def _normalize_restrictions(raw: object) -> tuple[str, ...]:
+    """Приводит ограничения по инвестиционной позиции к каноническому кортежу строк."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        return (text,) if text else ()
+    if isinstance(raw, Mapping):
+        return tuple(
+            f"{str(key).strip().lower()}={str(val).strip().lower()}"
+            for key, val in sorted(raw.items(), key=lambda item: str(item[0]))
+        )
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return tuple(sorted(str(item).strip().lower() for item in raw if str(item).strip()))
+    return (str(raw).strip().lower(),)
+
+
 class _ScenarioState(TypedDict, total=False):
     """Хранит параметры инвестиционного сценария внутри несохраняемого графа."""
 
@@ -141,9 +158,21 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         }
 
     target_ccy = state["currency"]
-    positions: Sequence[Mapping[str, Any]] = dataset.get("positions") or ()
-    seen: dict[str, tuple[str, Decimal]] = {}
-    conflicts: list[dict[str, str]] = []
+    raw_positions = dataset.get("positions")
+    if not isinstance(raw_positions, Sequence) or isinstance(raw_positions, (str, bytes)):
+        return {
+            "outcome": {
+                "domain": "invest",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "missing_data",
+                "message": "Список инвестиционных позиций отсутствует в срезе.",
+                "freshness_status": freshness_status,
+            }
+        }
+    positions: Sequence[Mapping[str, Any]] = raw_positions
+    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+    conflicts: list[dict[str, Any]] = []
     by_class: dict[str, Decimal] = {}
     by_instrument: dict[str, Decimal] = {}
     total_value = _ZERO
@@ -152,8 +181,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
     for pos in positions:
         if not isinstance(pos, Mapping):
             continue
-        if str(pos.get("currency") or "RUB").strip().upper() != target_ccy:
-            continue
+        ccy = str(pos.get("currency") or "RUB").strip().upper()
         instrument_id = str(pos.get("instrument_id") or "")
         asset_class = str(pos.get("asset_class") or "other").strip().lower()
         value = _dec(pos.get("market_value", "0.00"), field_name="position.market_value")
@@ -162,23 +190,41 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             field_name="position.expected_annual_yield",
             quant=_SCORE_QUANT,
         )
+        status = str(pos.get("status") or "active").strip().lower()
+        restrictions = _normalize_restrictions(pos.get("restrictions"))
         source = str(pos.get("source") or "broker")
+        fingerprint: dict[str, Any] = {
+            "currency": ccy,
+            "asset_class": asset_class,
+            "market_value": format_money(value),
+            "expected_annual_yield": str(expected_yield),
+            "status": status,
+            "restrictions": list(restrictions),
+        }
         if instrument_id:
             prev = seen.get(instrument_id)
-            if prev is not None and prev[1] != value:
-                conflicts.append(
-                    {
-                        "instrument_id": instrument_id,
-                        "left_source": prev[0],
-                        "right_source": source,
-                        "left_value": format_money(prev[1]),
-                        "right_value": format_money(value),
-                    }
-                )
-                continue
             if prev is not None:
+                prev_source, prev_fields = prev
+                if prev_fields != fingerprint:
+                    diff_fields = sorted(
+                        key for key in fingerprint if prev_fields.get(key) != fingerprint.get(key)
+                    )
+                    conflicts.append(
+                        {
+                            "instrument_id": instrument_id,
+                            "left_source": prev_source,
+                            "right_source": source,
+                            "left_value": prev_fields["market_value"],
+                            "right_value": fingerprint["market_value"],
+                            "conflicting_fields": diff_fields,
+                            "left": prev_fields,
+                            "right": fingerprint,
+                        }
+                    )
                 continue
-            seen[instrument_id] = (source, value)
+            seen[instrument_id] = (source, fingerprint)
+        if ccy != target_ccy:
+            continue
         total_value = (total_value + value).quantize(_MONEY_QUANT, ROUND_HALF_UP)
         by_class[asset_class] = (by_class.get(asset_class, _ZERO) + value).quantize(_MONEY_QUANT, ROUND_HALF_UP)
         by_instrument[instrument_id or "unnamed"] = (
@@ -193,7 +239,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
                 "intent": intent,
                 "status": "conflict",
                 "reason": "conflicting_sources",
-                "message": "Обнаружены противоречивые оценки одного инструмента из разных источников.",
+                "message": "Обнаружены противоречивые параметры одного инструмента из разных источников.",
                 "conflicts": conflicts,
                 "freshness_status": freshness_status,
             }

@@ -60,12 +60,47 @@ def _contradicts(left: str, right: str) -> bool:
     return _NUMBER.sub("#", a) == _NUMBER.sub("#", b)
 
 
+def validate_evidence_facts(facts: Sequence[Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Проверяет структуру каждой выдержки и отклоняет пустые или некорректные записи.
+
+    Аргументы:
+        facts: Последовательность записей свидетельств.
+
+    Возвращает:
+        Кортеж ``(valid_facts, errors)`` с проверенными словарями и списком ошибок формата.
+    """
+    valid: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for index, raw in enumerate(facts):
+        if not isinstance(raw, Mapping):
+            errors.append(f"fact[{index}]: ожидался словарь выдержки.")
+            continue
+        quote = raw.get("quote")
+        if not isinstance(quote, str) or not quote.strip():
+            errors.append(f"fact[{index}]: отсутствует непустая цитата quote.")
+            continue
+        source_url = raw.get("source_url")
+        if not isinstance(source_url, str) or not source_url.strip():
+            errors.append(f"fact[{index}]: отсутствует непустой адрес source_url.")
+            continue
+        raw_rev = raw.get("revision_date")
+        if raw_rev is not None and _parse_revision_date(raw_rev) is None:
+            errors.append(f"fact[{index}]: некорректный формат даты revision_date.")
+            continue
+        valid.append(dict(raw))
+    return valid, errors
+
+
 def conflicts(facts: list[dict]) -> list[list[str]]:
     """Сверяет выдержки внутри каждого источника и между источниками."""
     pairs = []
     for left, right in combinations(facts, 2):
-        if _contradicts(left["quote"], right["quote"]):
-            pair = [left["source_url"], right["source_url"]]
+        left_quote = left.get("quote")
+        right_quote = right.get("quote")
+        if not isinstance(left_quote, str) or not isinstance(right_quote, str):
+            continue
+        if _contradicts(left_quote, right_quote):
+            pair = [str(left.get("source_url") or ""), str(right.get("source_url") or "")]
             if pair not in pairs:
                 pairs.append(pair)
     return pairs
@@ -138,17 +173,21 @@ def check_freshness(
             "status": "missing",
             "fresh_count": 0,
             "stale_count": 0,
+            "future_count": 0,
             "undated_count": 0,
             "fresh_ratio": "0.0000",
             "stale_sources": [],
+            "future_sources": [],
             "oldest_revision_date": None,
             "newest_revision_date": None,
         }
 
     fresh_count = 0
     stale_count = 0
+    future_count = 0
     undated_count = 0
     stale_sources: list[str] = []
+    future_sources: list[str] = []
     parsed_dates: list[date] = []
 
     for fact in facts:
@@ -158,7 +197,12 @@ def check_freshness(
             continue
         parsed_dates.append(rev_date)
         age_days = (reference_day - rev_date).days
-        if age_days > max_age_days:
+        if age_days < 0:
+            future_count += 1
+            url = str(fact.get("source_url") or "")
+            if url and url not in future_sources:
+                future_sources.append(url)
+        elif age_days > max_age_days:
             stale_count += 1
             url = str(fact.get("source_url") or "")
             if url and url not in stale_sources:
@@ -168,9 +212,11 @@ def check_freshness(
 
     total = len(facts)
     fresh_ratio = _fraction_to_decimal(Fraction(fresh_count, total), quant=_SCORE_QUANT)
-    if stale_count == total:
+    if future_count == total:
+        status = "future_dated"
+    elif stale_count == total:
         status = "stale"
-    elif stale_count > 0 or undated_count > 0:
+    elif future_count > 0 or stale_count > 0 or undated_count > 0:
         status = "partial"
     else:
         status = "fresh"
@@ -181,9 +227,11 @@ def check_freshness(
         "status": status,
         "fresh_count": fresh_count,
         "stale_count": stale_count,
+        "future_count": future_count,
         "undated_count": undated_count,
         "fresh_ratio": str(fresh_ratio),
         "stale_sources": stale_sources,
+        "future_sources": future_sources,
         "oldest_revision_date": min(parsed_dates).isoformat() if parsed_dates else None,
         "newest_revision_date": max(parsed_dates).isoformat() if parsed_dates else None,
     }

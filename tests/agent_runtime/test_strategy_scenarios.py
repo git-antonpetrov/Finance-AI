@@ -30,7 +30,9 @@ from src.agent_runtime.agents.knowledge.graph import KnowledgeAgent, evaluate_kn
 from src.agent_runtime.agents.knowledge.rag.reporting import (
     PendingKnowledgeGapStore,
     classify_non_law_gap_category,
+    get_default_gap_store,
     match_fixed_topic,
+    reset_default_gap_store,
     sanitize_legacy_report_metrics,
 )
 from src.agent_runtime.agents.strategies.graph import evaluate_strategy_scenario, optimize_plan
@@ -645,3 +647,507 @@ def test_six_domains_handle_unsupported_unavailable_stale_and_conflicts() -> Non
 
     strategy_conflict = evaluate_strategy_scenario("optimize", upstream_conflict=True)
     assert strategy_conflict["status"] == "conflict"
+
+
+# ---------------------------------------------------------------------------
+# 5. QA1 Rework Regression Tests (Findings 1–10)
+# ---------------------------------------------------------------------------
+
+
+def test_optimizer_exact_unrounded_risk_and_ranking_boundaries() -> None:
+    """Проверяет отсутствие преждевременного округления в ограничениях и ранжировании (Finding 1)."""
+    borderline_bucket = AllocationBucket(
+        bucket_id="borderline",
+        label="Пограничная корзина",
+        expected_annual_return=Decimal("0.1200"),
+        risk_score=Decimal("0.50004"),
+        liquidity_days=0,
+        current_allocation=Decimal("100000.00"),
+        is_liquid=True,
+    )
+    request = OptimizationRequest(
+        client_id="alice",
+        total_capital=Decimal("100000.00"),
+        buckets=[borderline_bucket],
+        constraints=OptimizationConstraints(
+            min_liquidity_reserve=Decimal("0.00"),
+            max_portfolio_risk=Decimal("0.5000"),
+        ),
+        as_of=_AS_OF,
+    )
+    report = validate_plan_alternative(request, {"borderline": Decimal("100000.00")})
+    assert report.is_feasible is False
+    risk_violations = [v for v in report.violations if v.code == "risk_limit"]
+    assert len(risk_violations) == 1
+    assert Decimal(risk_violations[0].actual) > Decimal("0.5000")
+
+    opt = optimize_financial_plan(request)
+    assert opt.status == "infeasible"
+    assert opt.recommended_alternative_id is None
+
+
+def test_optimizer_rejects_inaccessible_capital_for_mandatory_goal_deadlines() -> None:
+    """Проверяет ликвидность корзин к срокам целей, резерв и конкурирующие ранние цели (Finding 2)."""
+    buckets = [
+        AllocationBucket(
+            bucket_id="cash",
+            label="Наличные",
+            expected_annual_return=Decimal("0.0500"),
+            risk_score=Decimal("0.0100"),
+            liquidity_days=0,
+            max_allocation=Decimal("20000.00"),
+            current_allocation=Decimal("20000.00"),
+            is_liquid=True,
+        ),
+        AllocationBucket(
+            bucket_id="locked_year",
+            label="Годовой депозит",
+            expected_annual_return=Decimal("0.1600"),
+            risk_score=Decimal("0.1000"),
+            liquidity_days=365,
+            current_allocation=Decimal("80000.00"),
+            is_liquid=False,
+        ),
+    ]
+    request = OptimizationRequest(
+        client_id="alice",
+        total_capital=Decimal("100000.00"),
+        buckets=buckets,
+        goals=[
+            FinancialGoalTarget(
+                goal_id="urgent_1m",
+                label="Срочный платёж через 1 мес.",
+                target_amount=Decimal("50000.00"),
+                deadline_months=1,
+                priority=100,
+                mandatory=True,
+            ),
+        ],
+        constraints=OptimizationConstraints(
+            min_liquidity_reserve=Decimal("20000.00"),
+            max_portfolio_risk=Decimal("0.5000"),
+            horizon_months=12,
+            require_mandatory_goals_funded=True,
+        ),
+        as_of=_AS_OF,
+    )
+    opt = optimize_financial_plan(request)
+    assert opt.status == "infeasible"
+    assert opt.recommended_alternative_id is None
+
+    # Поддельный план, пытающийся профинансировать 1-месячную цель из 365-дневного депозита, отклоняется.
+    crafted = validate_plan_alternative(
+        request,
+        {"cash": Decimal("20000.00"), "locked_year": Decimal("80000.00")},
+        {"urgent_1m": Decimal("50000.00")},
+    )
+    assert crafted.is_feasible is False
+    assert "goal_liquidity_mismatch" in {v.code for v in crafted.violations}
+
+    # Проверка конкурирующих ранних целей: к 1 мес. доступно 40k сверх резерва 20k, но целям назначено 50k.
+    competing_req = OptimizationRequest(
+        client_id="alice",
+        total_capital=Decimal("100000.00"),
+        buckets=[
+            AllocationBucket(
+                bucket_id="cash",
+                label="Наличные",
+                expected_annual_return=Decimal("0.0500"),
+                risk_score=Decimal("0.0100"),
+                liquidity_days=0,
+                is_liquid=True,
+            ),
+            AllocationBucket(
+                bucket_id="bond_90d",
+                label="Облигация 90 дн.",
+                expected_annual_return=Decimal("0.1200"),
+                risk_score=Decimal("0.1000"),
+                liquidity_days=90,
+                is_liquid=False,
+            ),
+        ],
+        goals=[
+            FinancialGoalTarget("g1", "Цель 1", Decimal("30000.00"), deadline_months=1, mandatory=True),
+            FinancialGoalTarget("g2", "Цель 2", Decimal("20000.00"), deadline_months=1, mandatory=True),
+        ],
+        constraints=OptimizationConstraints(
+            min_liquidity_reserve=Decimal("20000.00"),
+            max_portfolio_risk=Decimal("0.5000"),
+            require_mandatory_goals_funded=True,
+        ),
+        as_of=_AS_OF,
+    )
+    competing_check = validate_plan_alternative(
+        competing_req,
+        {"cash": Decimal("60000.00"), "bond_90d": Decimal("40000.00")},
+        {"g1": Decimal("30000.00"), "g2": Decimal("20000.00")},
+    )
+    assert competing_check.is_feasible is False
+    assert "goal_liquidity_mismatch" in {v.code for v in competing_check.violations}
+
+
+def test_independent_validator_rejects_spending_protected_reserve_on_goals() -> None:
+    """Проверяет запрет расходования защищённого резерва в ``validate_plan_alternative`` (Finding 3)."""
+    request = OptimizationRequest(
+        client_id="alice",
+        total_capital=Decimal("100.00"),
+        buckets=[
+            AllocationBucket(
+                bucket_id="cash",
+                label="Ликвидный счёт",
+                expected_annual_return=Decimal("0.0500"),
+                risk_score=Decimal("0.0100"),
+                liquidity_days=0,
+                current_allocation=Decimal("100.00"),
+                is_liquid=True,
+            ),
+        ],
+        goals=[
+            FinancialGoalTarget(
+                goal_id="goal_1",
+                label="Цель на 100",
+                target_amount=Decimal("100.00"),
+                deadline_months=3,
+                mandatory=False,
+            ),
+        ],
+        constraints=OptimizationConstraints(
+            min_liquidity_reserve=Decimal("80.00"),
+            max_portfolio_risk=Decimal("0.5000"),
+        ),
+        as_of=_AS_OF,
+    )
+    crafted = validate_plan_alternative(
+        request,
+        {"cash": Decimal("100.00")},
+        {"goal_1": Decimal("100.00")},
+    )
+    assert crafted.is_feasible is False
+    assert "goal_over_allocation" in {v.code for v in crafted.violations}
+
+    valid = validate_plan_alternative(
+        request,
+        {"cash": Decimal("100.00")},
+        {"goal_1": Decimal("20.00")},
+    )
+    assert valid.is_feasible is True
+
+
+def test_optimizer_no_action_never_invents_allocation_when_current_is_zero() -> None:
+    """Проверяет, что ``no_action`` не придумывает размещение при нулевых текущих остатках (Finding 9)."""
+    buckets = [
+        AllocationBucket(
+            bucket_id="equity",
+            label="Акции",
+            expected_annual_return=Decimal("0.2000"),
+            risk_score=Decimal("0.7000"),
+            liquidity_days=3,
+            current_allocation=Decimal("0.00"),
+            is_liquid=False,
+        ),
+        AllocationBucket(
+            bucket_id="cash",
+            label="Наличные",
+            expected_annual_return=Decimal("0.0500"),
+            risk_score=Decimal("0.0500"),
+            liquidity_days=0,
+            current_allocation=Decimal("0.00"),
+            is_liquid=True,
+        ),
+    ]
+    request = OptimizationRequest(
+        client_id="alice",
+        total_capital=Decimal("100000.00"),
+        buckets=buckets,
+        constraints=OptimizationConstraints(
+            min_liquidity_reserve=Decimal("20000.00"),
+            max_portfolio_risk=Decimal("0.5000"),
+        ),
+        as_of=_AS_OF,
+    )
+    result = optimize_financial_plan(request)
+    no_action = next(alt for alt in result.alternatives if alt.alternative_id == "no_action")
+    assert no_action.allocations == {"equity": Decimal("0.00"), "cash": Decimal("0.00")}
+    assert no_action.validation.is_feasible is False
+    assert "budget_conservation" in {v.code for v in no_action.validation.violations}
+
+
+def test_forecast_reconciles_multi_connection_balances_and_excludes_failed_txs() -> None:
+    """Проверяет независимое суммирование остатков, исключение неуспешных операций и дедупликацию (Finding 4)."""
+    t1 = (_AS_OF - timedelta(days=30)).isoformat()
+    t2 = (_AS_OF - timedelta(hours=2)).isoformat()
+    snap_conn1_old = {
+        "captured_at": t1,
+        "connection_id": "bank-1",
+        "payload": {
+            "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "80.00"}],
+            "transactions": [
+                {"id": "tx-1", "client_id": "alice", "currency": "RUB", "amount": "50.00", "direction": "in", "status": "completed", "date": "2026-11-15"},
+                {"id": "tx-fail-1", "client_id": "alice", "currency": "RUB", "amount": "999.00", "direction": "out", "status": "failed", "date": "2026-11-15"},
+                {"id": "tx-cancel-1", "client_id": "alice", "currency": "RUB", "amount": "500.00", "direction": "out", "status": "cancelled", "date": "2026-11-15"},
+                {"id": "tx-reject-1", "client_id": "alice", "currency": "RUB", "amount": "300.00", "direction": "out", "status": "rejected", "date": "2026-11-15"},
+            ],
+        },
+    }
+    snap_conn1_new = {
+        "captured_at": t2,
+        "connection_id": "bank-1",
+        "payload": {
+            "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "100.00"}],
+            "transactions": [
+                # Перекрывающаяся история: tx-1 повторяется и не должен удваиваться!
+                {"id": "tx-1", "client_id": "alice", "currency": "RUB", "amount": "50.00", "direction": "in", "status": "completed", "date": "2026-11-15"},
+                {"id": "tx-2", "client_id": "alice", "currency": "RUB", "amount": "30.00", "direction": "in", "status": "completed", "date": "2026-12-15"},
+            ],
+        },
+    }
+    snap_conn2_new = {
+        "captured_at": t2,
+        "connection_id": "bank-2",
+        "payload": {
+            "accounts": [{"account_id": "a2", "client_id": "alice", "currency": "RUB", "balance": "200.00"}],
+            "transactions": [
+                {"id": "tx-3", "client_id": "alice", "currency": "RUB", "amount": "20.00", "direction": "in", "status": "completed", "date": "2026-12-15"},
+                {"id": "tx-fail-2", "client_id": "alice", "currency": "RUB", "amount": "400.00", "direction": "out", "status": "failed", "date": "2026-12-15"},
+            ],
+        },
+    }
+
+    order_a = [snap_conn1_old, snap_conn1_new, snap_conn2_new, snap_conn2_new]
+    order_b = [snap_conn2_new, snap_conn1_new, snap_conn1_old, snap_conn1_old]
+    res_a = forecast_from_snapshots(order_a, client_id="alice", currency="RUB", horizon_periods=1, as_of=_AS_OF)
+    res_b = forecast_from_snapshots(order_b, client_id="alice", currency="RUB", horizon_periods=1, as_of=_AS_OF)
+
+    assert res_a == res_b
+    assert res_a.status == "forecast_ready"
+    # Период 2026-11-15: +50; Период 2026-12-15: +30 + 20 = +50 -> средний поток = +50.00.
+    assert res_a.baseline_net_flow == Decimal("50.00")
+    # Остаток: 100.00 (bank-1) + 200.00 (bank-2) = 300.00; прогноз периода 1 = 350.00.
+    assert res_a.points[0].projected_balance == Decimal("350.00")
+
+
+def test_digital_ruble_rejects_negative_collateral_and_reports_existing_deficit() -> None:
+    """Проверяет отказ при отрицательном обеспечении и учёт существующего дефицита (Finding 5)."""
+    neg_locked = evaluate_digital_ruble_scenario(
+        "contract_collateral_check",
+        {
+            "snapshot_at": _AS_OF.isoformat(),
+            "wallet": {"wallet_id": "w-1", "balance": "100.00"},
+            "smart_contracts": [{"contract_id": "sc-1", "status": "active", "locked_amount": "-50.00"}],
+        },
+        as_of=_AS_OF,
+        proposed_collateral=Decimal("10.00"),
+    )
+    assert neg_locked["status"] == "abstained"
+    assert neg_locked["reason"] == "invalid_monetary_data"
+
+    neg_proposed = evaluate_digital_ruble_scenario(
+        "contract_collateral_check",
+        {
+            "snapshot_at": _AS_OF.isoformat(),
+            "wallet": {"wallet_id": "w-1", "balance": "100.00"},
+            "smart_contracts": [],
+        },
+        as_of=_AS_OF,
+        proposed_collateral=Decimal("-10.00"),
+    )
+    assert neg_proposed["status"] == "abstained"
+    assert neg_proposed["reason"] == "invalid_monetary_data"
+
+    deficit = evaluate_digital_ruble_scenario(
+        "contract_collateral_check",
+        {
+            "snapshot_at": _AS_OF.isoformat(),
+            "wallet": {"wallet_id": "w-1", "balance": "50.00"},
+            "smart_contracts": [{"contract_id": "sc-1", "status": "active", "locked_amount": "80.00"}],
+        },
+        as_of=_AS_OF,
+        proposed_collateral=Decimal("10.00"),
+    )
+    assert deficit["status"] == "verified"
+    assert deficit["data"]["free_balance"] == "-30.00"
+    assert deficit["data"]["collateral_sufficient"] is False
+    assert deficit["data"]["collateral_shortfall"] == "40.00"
+
+
+def test_banking_and_investments_detect_conflicts_across_all_fields_in_both_orders() -> None:
+    """Проверяет выявление конфликтов по всем значимым полям независимо от порядка источников (Finding 6)."""
+    acc_active = {"account_id": "acc-1", "currency": "RUB", "balance": "100.00", "status": "active", "source": "s1"}
+    acc_blocked = {"account_id": "acc-1", "currency": "RUB", "balance": "100.00", "status": "blocked", "source": "s2"}
+    for pair in ([acc_active, acc_blocked], [acc_blocked, acc_active]):
+        res = evaluate_banking_scenario(
+            "balance_summary",
+            {"snapshot_at": _AS_OF.isoformat(), "accounts": pair},
+            as_of=_AS_OF,
+        )
+        assert res["status"] == "conflict"
+        assert "status" in res["conflicts"][0]["conflicting_fields"]
+
+    acc_restr = {
+        "account_id": "acc-1", "currency": "RUB", "balance": "100.00",
+        "status": "active", "restrictions": ["no_outbound"], "source": "s2",
+    }
+    for pair in ([acc_active, acc_restr], [acc_restr, acc_active]):
+        res = evaluate_banking_scenario(
+            "account_restrictions",
+            {"snapshot_at": _AS_OF.isoformat(), "accounts": pair},
+            as_of=_AS_OF,
+        )
+        assert res["status"] == "conflict"
+        assert "restrictions" in res["conflicts"][0]["conflicting_fields"]
+
+    pos_a = {
+        "instrument_id": "SBER", "currency": "RUB", "asset_class": "equities",
+        "market_value": "1000.00", "expected_annual_yield": "0.1500", "status": "active", "source": "b1",
+    }
+    pos_b = {
+        "instrument_id": "SBER", "currency": "RUB", "asset_class": "bonds",
+        "market_value": "1000.00", "expected_annual_yield": "0.1800", "status": "frozen", "source": "b2",
+    }
+    for pair in ([pos_a, pos_b], [pos_b, pos_a]):
+        res = evaluate_investments_scenario(
+            "portfolio_summary",
+            {"snapshot_at": _AS_OF.isoformat(), "positions": pair},
+            as_of=_AS_OF,
+        )
+        assert res["status"] == "conflict"
+        assert {"asset_class", "expected_annual_yield", "status"} <= set(res["conflicts"][0]["conflicting_fields"])
+
+
+def test_banking_and_investments_distinguish_missing_vs_confirmed_empty_collections() -> None:
+    """Проверяет различие между отсутствующими коллекциями и явно пустым списком (Finding 10)."""
+    assert evaluate_banking_scenario(
+        "balance_summary", {"snapshot_at": _AS_OF.isoformat()}, as_of=_AS_OF
+    )["reason"] == "missing_data"
+    assert evaluate_banking_scenario(
+        "balance_summary", {"snapshot_at": _AS_OF.isoformat(), "accounts": None}, as_of=_AS_OF
+    )["reason"] == "missing_data"
+    assert evaluate_banking_scenario(
+        "balance_summary", {"snapshot_at": _AS_OF.isoformat(), "accounts": []}, as_of=_AS_OF
+    )["status"] == "verified"
+
+    assert evaluate_banking_scenario(
+        "cashflow_overview", {"snapshot_at": _AS_OF.isoformat(), "accounts": []}, as_of=_AS_OF
+    )["reason"] == "missing_data"
+    assert evaluate_banking_scenario(
+        "cashflow_overview", {"snapshot_at": _AS_OF.isoformat(), "accounts": [], "transactions": []}, as_of=_AS_OF
+    )["status"] == "verified"
+
+    assert evaluate_investments_scenario(
+        "portfolio_summary", {"snapshot_at": _AS_OF.isoformat()}, as_of=_AS_OF
+    )["reason"] == "missing_data"
+    assert evaluate_investments_scenario(
+        "portfolio_summary", {"snapshot_at": _AS_OF.isoformat(), "positions": None}, as_of=_AS_OF
+    )["reason"] == "missing_data"
+    assert evaluate_investments_scenario(
+        "portfolio_summary", {"snapshot_at": _AS_OF.isoformat(), "positions": []}, as_of=_AS_OF
+    )["status"] == "verified"
+
+
+def test_knowledge_rejects_malformed_stale_missing_and_future_evidence() -> None:
+    """Проверяет отклонение пустых, некорректных, устаревших и будущих свидетельств (Finding 7)."""
+    # 1. evaluate_knowledge_scenario
+    assert evaluate_knowledge_scenario("verify_claim", [{}], as_of=_AS_OF.date())["reason"] == "malformed_evidence"
+    assert evaluate_knowledge_scenario("verify_claim", [], as_of=_AS_OF.date())["reason"] == "missing_evidence"
+    assert evaluate_knowledge_scenario("verify_claim", None, as_of=_AS_OF.date())["reason"] == "missing_evidence"
+    assert evaluate_knowledge_scenario(
+        "verify_claim",
+        [{"origin": "rag", "source_url": "https://rag.test/old", "revision_date": "2001-01-01", "quote": "Старое."}],
+        as_of=_AS_OF.date(),
+        require_fresh=True,
+    )["reason"] == "stale_data"
+    assert evaluate_knowledge_scenario(
+        "verify_claim",
+        [{"origin": "rag", "source_url": "https://rag.test/future", "revision_date": "2099-01-01", "quote": "Будущее."}],
+        as_of=_AS_OF.date(),
+        require_fresh=True,
+    )["reason"] == "future_dated_evidence"
+    assert evaluate_knowledge_scenario(
+        "verify_claim",
+        [{"origin": "rag", "source_url": "https://rag.test/undated", "quote": "Без даты."}],
+        as_of=_AS_OF.date(),
+        require_fresh=True,
+    )["reason"] == "missing_freshness"
+
+    # 2. KnowledgeAgent._report
+    agent = KnowledgeAgent(OfflineGateway(owner="alice"), "alice")
+    malformed_report = agent._report({"query": "Комиссия", "mode": "RAG_ONLY", "rag": [{}], "web": []})
+    assert malformed_report["sufficient"] is False
+    assert "knowledge.malformed" in malformed_report["gaps"]
+
+    stale_report = agent._report(
+        {
+            "query": "Комиссия",
+            "mode": "RAG_ONLY",
+            "rag": [
+                {
+                    "origin": "rag",
+                    "source_url": "https://rag.test/old",
+                    "revision_date": "2001-01-01",
+                    "quote": "Комиссия 5 процентов.",
+                }
+            ],
+            "web": [],
+        }
+    )
+    assert stale_report["sufficient"] is False
+    assert "knowledge.stale" in stale_report["gaps"]
+
+    future_report = agent._report(
+        {
+            "query": "Комиссия",
+            "mode": "RAG_ONLY",
+            "rag": [
+                {
+                    "origin": "rag",
+                    "source_url": "https://rag.test/future",
+                    "revision_date": "2099-01-01",
+                    "quote": "Комиссия 5 процентов.",
+                }
+            ],
+            "web": [],
+        }
+    )
+    assert future_report["sufficient"] is False
+    assert "knowledge.future_dated" in future_report["gaps"]
+
+
+def test_supervisor_knowledge_records_encrypted_deduplicated_gaps_by_default(tmp_path: Any) -> None:
+    """Проверяет запись зашифрованных дедуплицированных пробелов через штатный ``Supervisor`` (Finding 8)."""
+    from src.agent_runtime import Supervisor
+    from src.agent_runtime.privacy import PrivacyEngine
+    from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
+
+    class _RagRouteModel:
+        """Маршрутизирует запрос в ветку базы знаний."""
+
+        def generate(self, instruction: str, message: str) -> str:
+            """Возвращает маршрут ``rag``."""
+            return '{"route":"rag"}'
+
+    reset_default_gap_store()
+    gateway = OfflineGateway(owner="alice")
+    gateway.empty = "rag_search"
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(gateway, privacy, str(tmp_path / "state.db"))
+        supervisor = Supervisor(_RagRouteModel(), dynamic_runtime=runtime, privacy_engine=privacy)
+        res1 = supervisor.run("Какая комиссия за перевод по СБП для клиента Иванов?", client_id="alice")
+        res2 = supervisor.run("Уточни тариф СБП по карте для почты alice@example.com", client_id="alice")
+        assert res1.route == "rag" and res2.route == "rag"
+
+    store = get_default_gap_store()
+    alice_gaps = store.list_pending_gaps(owner_scope="alice")
+    assert len(alice_gaps) == 1
+    assert alice_gaps[0]["category"] == "banking_tariff"
+    assert alice_gaps[0]["occurrence_count"] == 2
+    assert store.list_pending_gaps(owner_scope="bob") == []
+
+    raw = store.raw_encrypted_records(owner_scope="alice")
+    assert len(raw) == 1
+    token = next(iter(raw.values()))
+    assert token.startswith("PENC1:")
+    serialized = json.dumps(alice_gaps[0], ensure_ascii=False)
+    for forbidden in ("Иванов", "alice@example.com", "комиссия", "СБП", "тариф"):
+        assert forbidden not in token
+        assert forbidden not in serialized
+    reset_default_gap_store()

@@ -69,7 +69,7 @@ class _ScenarioState(TypedDict, total=False):
     as_of: datetime
     max_freshness_hours: int
     require_fresh: bool
-    proposed_collateral: Decimal
+    proposed_collateral: object
     outcome: dict[str, Any]
 
 
@@ -140,6 +140,29 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             }
         }
 
+    try:
+        proposed = _money(state["proposed_collateral"], field_name="proposed_collateral")
+    except ValueError:
+        return {
+            "outcome": {
+                "domain": "digital",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "invalid_monetary_data",
+                "message": "Предлагаемое обеспечение имеет некорректное денежное значение.",
+            }
+        }
+    if proposed < _ZERO:
+        return {
+            "outcome": {
+                "domain": "digital",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "invalid_monetary_data",
+                "message": "Предлагаемое обеспечение не может быть отрицательным.",
+            }
+        }
+
     seen_wallets: dict[str, tuple[str, Decimal]] = {}
     conflicts: list[dict[str, str]] = []
     wallet_balance = _ZERO
@@ -147,7 +170,28 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         if not isinstance(wallet, Mapping):
             continue
         wallet_id = str(wallet.get("wallet_id") or "default")
-        balance = _money(wallet.get("balance", "0.00"), field_name="wallet.balance")
+        try:
+            balance = _money(wallet.get("balance", "0.00"), field_name="wallet.balance")
+        except ValueError:
+            return {
+                "outcome": {
+                    "domain": "digital",
+                    "intent": intent,
+                    "status": "abstained",
+                    "reason": "invalid_monetary_data",
+                    "message": "Баланс кошелька цифрового рубля содержит некорректную сумму.",
+                }
+            }
+        if balance < _ZERO:
+            return {
+                "outcome": {
+                    "domain": "digital",
+                    "intent": intent,
+                    "status": "abstained",
+                    "reason": "invalid_monetary_data",
+                    "message": "Баланс кошелька цифрового рубля не может быть отрицательным.",
+                }
+            }
         source = str(wallet.get("source") or "platform")
         prev = seen_wallets.get(wallet_id)
         if prev is not None and prev[1] != balance:
@@ -188,7 +232,28 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         status = str(contract.get("status") or "active").strip().lower()
         if status not in ("active", "locked", "pending"):
             continue
-        locked = _money(contract.get("locked_amount", "0.00"), field_name="smart_contract.locked_amount")
+        try:
+            locked = _money(contract.get("locked_amount", "0.00"), field_name="smart_contract.locked_amount")
+        except ValueError:
+            return {
+                "outcome": {
+                    "domain": "digital",
+                    "intent": intent,
+                    "status": "abstained",
+                    "reason": "invalid_monetary_data",
+                    "message": "Обеспечение смарт-контракта содержит некорректную сумму.",
+                }
+            }
+        if locked < _ZERO:
+            return {
+                "outcome": {
+                    "domain": "digital",
+                    "intent": intent,
+                    "status": "abstained",
+                    "reason": "invalid_monetary_data",
+                    "message": "Заблокированное обеспечение смарт-контракта не может быть отрицательным.",
+                }
+            }
         locked_collateral = (locked_collateral + locked).quantize(_QUANT, ROUND_HALF_UP)
         active_contracts.append(
             {
@@ -199,9 +264,8 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         )
 
     free_balance = (wallet_balance - locked_collateral).quantize(_QUANT, ROUND_HALF_UP)
-    proposed = state["proposed_collateral"]
     collateral_sufficient = free_balance >= proposed and free_balance >= _ZERO
-    shortfall = max(_ZERO, (proposed - max(_ZERO, free_balance)).quantize(_QUANT, ROUND_HALF_UP))
+    shortfall = max(_ZERO, (proposed - free_balance).quantize(_QUANT, ROUND_HALF_UP))
 
     return {
         "outcome": {
@@ -253,6 +317,6 @@ def evaluate_digital_ruble_scenario(
             "as_of": as_of_utc,
             "max_freshness_hours": max_freshness_hours,
             "require_fresh": require_fresh,
-            "proposed_collateral": _money(proposed_collateral, field_name="proposed_collateral"),
+            "proposed_collateral": proposed_collateral,
         }
     )["outcome"]

@@ -60,6 +60,23 @@ def _parse_utc(raw: object) -> datetime | None:
     return None
 
 
+def _normalize_restrictions(raw: object) -> tuple[str, ...]:
+    """Приводит ограничения счёта к каноническому отсортированному кортежу строк."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        return (text,) if text else ()
+    if isinstance(raw, Mapping):
+        return tuple(
+            f"{str(key).strip().lower()}={str(val).strip().lower()}"
+            for key, val in sorted(raw.items(), key=lambda item: str(item[0]))
+        )
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return tuple(sorted(str(item).strip().lower() for item in raw if str(item).strip()))
+    return (str(raw).strip().lower(),)
+
+
 class _ScenarioState(TypedDict, total=False):
     """Передаёт параметры банковского сценария внутри локального графа."""
 
@@ -127,12 +144,24 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             }
         }
 
-    accounts: Sequence[Mapping[str, Any]] = dataset.get("accounts") or ()
-    seen_balances: dict[str, tuple[str, Decimal]] = {}
-    conflicts: list[dict[str, str]] = []
+    raw_accounts = dataset.get("accounts")
+    if not isinstance(raw_accounts, Sequence) or isinstance(raw_accounts, (str, bytes)):
+        return {
+            "outcome": {
+                "domain": "bank",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "missing_data",
+                "message": "Список банковских счетов отсутствует в срезе.",
+                "freshness_status": freshness_status,
+            }
+        }
+    accounts: Sequence[Mapping[str, Any]] = raw_accounts
+    seen_accounts: dict[str, tuple[str, dict[str, Any]]] = {}
+    conflicts: list[dict[str, Any]] = []
     totals_by_currency: dict[str, Decimal] = {}
     available_by_currency: dict[str, Decimal] = {}
-    restricted_accounts: list[dict[str, str]] = []
+    restricted_accounts: list[dict[str, Any]] = []
 
     for acc in accounts:
         if not isinstance(acc, Mapping):
@@ -141,31 +170,50 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         ccy = str(acc.get("currency") or "RUB").strip().upper()
         balance = _money(acc.get("balance", "0.00"), field_name="account.balance")
         status = str(acc.get("status") or "active").strip().lower()
+        restrictions = _normalize_restrictions(acc.get("restrictions"))
         source = str(acc.get("source") or "primary")
+        fingerprint: dict[str, Any] = {
+            "balance": format_money(balance),
+            "currency": ccy,
+            "status": status,
+            "restrictions": list(restrictions),
+        }
         if acc_id:
-            prev = seen_balances.get(acc_id)
-            if prev is not None and prev[1] != balance:
-                conflicts.append(
-                    {
-                        "account_id": acc_id,
-                        "left_source": prev[0],
-                        "right_source": source,
-                        "left_balance": format_money(prev[1]),
-                        "right_balance": format_money(balance),
-                    }
-                )
-                continue
+            prev = seen_accounts.get(acc_id)
             if prev is not None:
+                prev_source, prev_fields = prev
+                if prev_fields != fingerprint:
+                    diff_fields = sorted(
+                        key for key in fingerprint if prev_fields.get(key) != fingerprint.get(key)
+                    )
+                    conflicts.append(
+                        {
+                            "account_id": acc_id,
+                            "left_source": prev_source,
+                            "right_source": source,
+                            "left_balance": prev_fields["balance"],
+                            "right_balance": fingerprint["balance"],
+                            "conflicting_fields": diff_fields,
+                            "left": prev_fields,
+                            "right": fingerprint,
+                        }
+                    )
                 continue
-            seen_balances[acc_id] = (source, balance)
+            seen_accounts[acc_id] = (source, fingerprint)
         totals_by_currency[ccy] = (totals_by_currency.get(ccy, _ZERO) + balance).quantize(_QUANT, ROUND_HALF_UP)
-        if status == "active":
+        if status == "active" and not restrictions:
             available_by_currency[ccy] = (available_by_currency.get(ccy, _ZERO) + balance).quantize(
                 _QUANT, ROUND_HALF_UP
             )
         else:
             restricted_accounts.append(
-                {"account_id": acc_id or "unknown", "currency": ccy, "balance": format_money(balance), "status": status}
+                {
+                    "account_id": acc_id or "unknown",
+                    "currency": ccy,
+                    "balance": format_money(balance),
+                    "status": status,
+                    "restrictions": list(restrictions),
+                }
             )
 
     if conflicts:
@@ -175,7 +223,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
                 "intent": intent,
                 "status": "conflict",
                 "reason": "conflicting_sources",
-                "message": "Обнаружено расхождение остатков одного счёта между источниками.",
+                "message": "Обнаружено расхождение параметров одного счёта между источниками.",
                 "conflicts": conflicts,
                 "freshness_status": freshness_status,
             }
@@ -200,9 +248,21 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             "shortfall": format_money(shortfall),
         }
     elif intent == "cashflow_overview":
+        raw_transactions = dataset.get("transactions")
+        if not isinstance(raw_transactions, Sequence) or isinstance(raw_transactions, (str, bytes)):
+            return {
+                "outcome": {
+                    "domain": "bank",
+                    "intent": intent,
+                    "status": "abstained",
+                    "reason": "missing_data",
+                    "message": "Список банковских операций отсутствует в срезе.",
+                    "freshness_status": freshness_status,
+                }
+            }
         income = _ZERO
         expense = _ZERO
-        for tx in dataset.get("transactions") or ():
+        for tx in raw_transactions:
             if not isinstance(tx, Mapping):
                 continue
             if str(tx.get("currency") or "RUB").strip().upper() != target_ccy:

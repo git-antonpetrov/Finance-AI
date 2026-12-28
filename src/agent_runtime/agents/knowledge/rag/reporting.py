@@ -31,6 +31,7 @@ from src.common.wire.rag import (
     response_receipt,
 )
 
+from ....privacy.engine import get_active_privacy_context
 from ....privacy.store import StateCipher
 from ....shared.http_pki import (
     certificate_is_current,
@@ -236,6 +237,41 @@ class PendingKnowledgeGapStore:
             }
 
 
+_DEFAULT_GAP_STORE_LOCK = threading.Lock()
+_DEFAULT_GAP_STORE: PendingKnowledgeGapStore | None = None
+
+
+def _resolve_runtime_state_cipher() -> StateCipher:
+    """Возвращает ``StateCipher`` активного контекста защиты ПДн либо новый 32-байтный ключ."""
+    active_ctx = get_active_privacy_context()
+    if active_ctx is not None:
+        engine = active_ctx.engine
+        store = getattr(engine, "store", None) or getattr(engine, "_store", None)
+        cipher = getattr(store, "state_cipher", None)
+        if isinstance(cipher, StateCipher):
+            return cipher
+    return StateCipher(secrets.token_bytes(32))
+
+
+def get_default_gap_store(*, cipher: StateCipher | None = None) -> PendingKnowledgeGapStore:
+    """Возвращает разделяемое хранилище ненормативных пробелов уровня процесса."""
+    global _DEFAULT_GAP_STORE
+    with _DEFAULT_GAP_STORE_LOCK:
+        if _DEFAULT_GAP_STORE is None:
+            _DEFAULT_GAP_STORE = PendingKnowledgeGapStore(cipher=cipher or _resolve_runtime_state_cipher())
+        return _DEFAULT_GAP_STORE
+
+
+def reset_default_gap_store(store: PendingKnowledgeGapStore | None = None) -> PendingKnowledgeGapStore:
+    """Переинициализирует хранилище пробелов по умолчанию для изолированного жизненного цикла."""
+    global _DEFAULT_GAP_STORE
+    with _DEFAULT_GAP_STORE_LOCK:
+        _DEFAULT_GAP_STORE = store if store is not None else PendingKnowledgeGapStore(
+            cipher=_resolve_runtime_state_cipher()
+        )
+        return _DEFAULT_GAP_STORE
+
+
 class RagReportingClient:
     """Отправляет отчёты и заявки по защищённому каналу без доступа к чтению корпуса."""
 
@@ -274,7 +310,7 @@ class RagReportingClient:
         self._client_key = client_key
         self._server_certificate = server_certificate
         self._server_key = server_key
-        self._gap_store = gap_store
+        self._gap_store = gap_store if gap_store is not None else get_default_gap_store()
 
     @classmethod
     def from_env(cls) -> "RagReportingClient | None":
@@ -325,6 +361,7 @@ class RagReportingClient:
             materials.tls,
             client_key=materials.client_key,
             server_certificate=materials.server_certificate,
+            gap_store=get_default_gap_store(),
         )
 
     def suggest_topic(self, query: str) -> None:

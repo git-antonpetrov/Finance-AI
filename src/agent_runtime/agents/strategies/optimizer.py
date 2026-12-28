@@ -55,6 +55,50 @@ def _fraction_to_decimal(value: Fraction, *, quant: Decimal = _MONEY_QUANT) -> D
     return (Decimal(quotient) * quant).quantize(quant, rounding=ROUND_HALF_UP)
 
 
+def _format_fraction_for_violation(actual: Fraction, limit: Fraction) -> str:
+    """Форматирует точное значение нарушения так, чтобы оно не округлялось до предела."""
+    rounded = _fraction_to_decimal(actual, quant=_SCORE_QUANT)
+    if Fraction(rounded) > limit:
+        return str(rounded)
+    for digits in (6, 8, 12):
+        quant = Decimal(1) / (Decimal(10) ** digits)
+        candidate = _fraction_to_decimal(actual, quant=quant)
+        if Fraction(candidate) > limit:
+            return str(candidate)
+    return f"{actual.numerator}/{actual.denominator}"
+
+
+def _deadline_days(deadline_months: int) -> int:
+    """Переводит срок цели в месяцах в консервативный порог ликвидности в днях."""
+    return deadline_months * 30
+
+
+def _accessible_for_goals(
+    request: OptimizationRequest,
+    allocations: Mapping[str, Decimal],
+    deadline_days: int,
+) -> Decimal:
+    """Вычисляет капитал, доступный к сроку цели сверх защищённого ликвидного резерва."""
+    accessible_gross = sum(
+        (
+            allocations.get(bucket.bucket_id, _ZERO)
+            for bucket in request.buckets
+            if bucket.liquidity_days <= deadline_days
+        ),
+        _ZERO,
+    )
+    inaccessible_liquid = sum(
+        (
+            allocations.get(bucket.bucket_id, _ZERO)
+            for bucket in request.buckets
+            if bucket.is_liquid and bucket.liquidity_days > deadline_days
+        ),
+        _ZERO,
+    )
+    reserve_in_accessible = max(_ZERO, request.constraints.min_liquidity_reserve - inaccessible_liquid)
+    return max(_ZERO, (accessible_gross - reserve_in_accessible).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP))
+
+
 def _floor_money(value: Fraction) -> Decimal:
     """Округляет сумму вниз до копеек без превышения бюджета."""
     scaled = value * Fraction(100, 1)
@@ -85,9 +129,9 @@ class AllocationBucket:
         if isinstance(self.liquidity_days, bool) or not isinstance(self.liquidity_days, int) or self.liquidity_days < 0:
             raise ValueError("Срок ликвидности liquidity_days должен быть целым числом >= 0.")
         annual_ret = _parse_decimal(
-            self.expected_annual_return, field_name="expected_annual_return", quant=_SCORE_QUANT
+            self.expected_annual_return, field_name="expected_annual_return", quant=None
         )
-        risk = _parse_decimal(self.risk_score, field_name="risk_score", quant=_SCORE_QUANT)
+        risk = _parse_decimal(self.risk_score, field_name="risk_score", quant=None)
         if risk < Decimal("0") or risk > Decimal("1"):
             raise ValueError("Оценка риска risk_score должна быть в диапазоне [0, 1].")
         min_alloc = _parse_decimal(self.min_allocation, field_name="min_allocation")
@@ -142,7 +186,7 @@ class FinancialGoalTarget:
         if target <= _ZERO or current < _ZERO:
             raise ValueError("Целевая сумма должна быть положительной, текущая — неотрицательной.")
         max_risk = (
-            _parse_decimal(self.max_risk_score, field_name="max_risk_score", quant=_SCORE_QUANT)
+            _parse_decimal(self.max_risk_score, field_name="max_risk_score", quant=None)
             if self.max_risk_score is not None
             else None
         )
@@ -175,7 +219,7 @@ class OptimizationConstraints:
         min_liq = _parse_decimal(self.min_liquidity_reserve, field_name="min_liquidity_reserve")
         if min_liq < _ZERO:
             raise ValueError("Минимальный резерв ликвидности не может быть отрицательным.")
-        max_risk = _parse_decimal(self.max_portfolio_risk, field_name="max_portfolio_risk", quant=_SCORE_QUANT)
+        max_risk = _parse_decimal(self.max_portfolio_risk, field_name="max_portfolio_risk", quant=None)
         if max_risk < Decimal("0") or max_risk > Decimal("1"):
             raise ValueError("Предел риска портфеля должен находиться в диапазоне [0, 1].")
         if (
@@ -185,7 +229,7 @@ class OptimizationConstraints:
         ):
             raise ValueError("Горизонт планирования должен быть целым числом >= 1.")
         max_share = _parse_decimal(
-            self.max_single_bucket_share, field_name="max_single_bucket_share", quant=_SCORE_QUANT
+            self.max_single_bucket_share, field_name="max_single_bucket_share", quant=None
         )
         if max_share <= Decimal("0") or max_share > Decimal("1"):
             raise ValueError("Предельная доля одной корзины должна находиться в (0, 1].")
@@ -266,6 +310,8 @@ class PlanValidationReport:
     projected_horizon_value: Decimal
     funded_goal_ids: tuple[str, ...]
     unfunded_goal_ids: tuple[str, ...]
+    exact_weighted_risk: Fraction = field(default=Fraction(0), repr=False)
+    exact_weighted_annual_return: Fraction = field(default=Fraction(0), repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Сериализует отчёт независимой проверки без float."""
@@ -421,12 +467,13 @@ def validate_plan_alternative(
             )
         if total_cap_frac > 0:
             share = Fraction(amount) / total_cap_frac
-            if share > Fraction(constraints.max_single_bucket_share):
+            max_share_frac = Fraction(constraints.max_single_bucket_share)
+            if share > max_share_frac:
                 violations.append(
                     ConstraintViolation(
                         code="concentration_limit",
                         message=f"Доля корзины {bucket_id} превышает лимит концентрации.",
-                        actual=str(_fraction_to_decimal(share, quant=_SCORE_QUANT)),
+                        actual=_format_fraction_for_violation(share, max_share_frac),
                         limit=str(constraints.max_single_bucket_share),
                     )
                 )
@@ -451,12 +498,13 @@ def validate_plan_alternative(
     weighted_risk = _fraction_to_decimal(weighted_risk_frac, quant=_SCORE_QUANT)
     weighted_ret = _fraction_to_decimal(weighted_ret_frac, quant=_SCORE_QUANT)
 
-    if weighted_risk_frac > Fraction(constraints.max_portfolio_risk):
+    max_portfolio_risk_frac = Fraction(constraints.max_portfolio_risk)
+    if weighted_risk_frac > max_portfolio_risk_frac:
         violations.append(
             ConstraintViolation(
                 code="risk_limit",
                 message="Взвешенный риск портфеля превышает допустимый предел.",
-                actual=str(weighted_risk),
+                actual=_format_fraction_for_violation(weighted_risk_frac, max_portfolio_risk_frac),
                 limit=str(constraints.max_portfolio_risk),
             )
         )
@@ -492,15 +540,39 @@ def validate_plan_alternative(
 
     total_goal_alloc = sum(parsed_goals.values(), _ZERO).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
     investable_for_goals = max(_ZERO, (request.total_capital - constraints.min_liquidity_reserve))
-    if total_goal_alloc > request.total_capital:
+    if total_goal_alloc > investable_for_goals:
         violations.append(
             ConstraintViolation(
                 code="goal_over_allocation",
-                message="Суммарное распределение по целям превышает совокупный капитал.",
+                message="Суммарное распределение по целям превышает капитал, доступный сверх защищённого резерва.",
                 actual=format_money(total_goal_alloc),
-                limit=format_money(request.total_capital),
+                limit=format_money(investable_for_goals),
             )
         )
+
+    # Проверяем доступность капитала к срокам целей с учётом liquidity_days, резерва и более ранних целей.
+    deadlines_months = sorted(
+        {goal.deadline_months for goal in request.goals if parsed_goals.get(goal.goal_id, _ZERO) > _ZERO}
+    )
+    for deadline_m in deadlines_months:
+        limit_days = _deadline_days(deadline_m)
+        cumulative_goal_alloc = sum(
+            (parsed_goals.get(goal.goal_id, _ZERO) for goal in request.goals if goal.deadline_months <= deadline_m),
+            _ZERO,
+        ).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+        accessible_cap = _accessible_for_goals(request, parsed_allocs, limit_days)
+        if cumulative_goal_alloc > accessible_cap:
+            violations.append(
+                ConstraintViolation(
+                    code="goal_liquidity_mismatch",
+                    message=(
+                        f"К сроку {deadline_m} мес. ({limit_days} дн.) доступно сверх резерва "
+                        f"{format_money(accessible_cap)}, но целям назначено {format_money(cumulative_goal_alloc)}."
+                    ),
+                    actual=format_money(cumulative_goal_alloc),
+                    limit=format_money(accessible_cap),
+                )
+            )
 
     funded: list[str] = []
     unfunded: list[str] = []
@@ -516,12 +588,13 @@ def validate_plan_alternative(
                 )
             )
         if goal.max_risk_score is not None and allocated_to_goal > _ZERO:
-            if weighted_risk_frac > Fraction(goal.max_risk_score):
+            goal_risk_limit_frac = Fraction(goal.max_risk_score)
+            if weighted_risk_frac > goal_risk_limit_frac:
                 violations.append(
                     ConstraintViolation(
                         code="goal_risk_limit",
                         message=f"Риск портфеля превышает предел риска цели {goal.goal_id}.",
-                        actual=str(weighted_risk),
+                        actual=_format_fraction_for_violation(weighted_risk_frac, goal_risk_limit_frac),
                         limit=str(goal.max_risk_score),
                     )
                 )
@@ -552,6 +625,8 @@ def validate_plan_alternative(
         projected_horizon_value=projected_value,
         funded_goal_ids=tuple(funded),
         unfunded_goal_ids=tuple(unfunded),
+        exact_weighted_risk=weighted_risk_frac,
+        exact_weighted_annual_return=weighted_ret_frac,
     )
 
 
@@ -563,33 +638,43 @@ def _bucket_upper_bound(bucket: AllocationBucket, total_capital: Decimal, max_sh
     return min(bucket.max_allocation, share_cap)
 
 
-def _allocate_goals(request: OptimizationRequest, available_for_goals: Decimal) -> dict[str, Decimal]:
-    """Распределяет доступный капитал по целям в порядке обязательности, приоритета и срока."""
+def _allocate_goals(
+    request: OptimizationRequest,
+    allocations: Mapping[str, Decimal],
+) -> dict[str, Decimal]:
+    """Распределяет доступный к сроку капитал по целям без нарушения резерва и конкурирующих сроков."""
+    if not request.goals:
+        return {}
+    investable_total = max(_ZERO, request.total_capital - request.constraints.min_liquidity_reserve)
+    deadlines = sorted({goal.deadline_months for goal in request.goals})
+    slack_by_deadline: dict[int, Decimal] = {
+        deadline_m: min(investable_total, _accessible_for_goals(request, allocations, _deadline_days(deadline_m)))
+        for deadline_m in deadlines
+    }
+    remaining_total = investable_total
     ordered = sorted(
         request.goals,
         key=lambda g: (0 if g.mandatory else 1, -g.priority, g.deadline_months, g.goal_id),
     )
-    remaining = max(_ZERO, available_for_goals)
-    allocations: dict[str, Decimal] = {}
+    goal_allocations: dict[str, Decimal] = {}
     for goal in ordered:
         need = goal.remaining_amount
-        grant = min(need, remaining).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
-        allocations[goal.goal_id] = grant
-        remaining = (remaining - grant).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
-    return allocations
+        max_allowed = min(
+            remaining_total,
+            min(slack_by_deadline[d] for d in deadlines if d >= goal.deadline_months),
+        )
+        grant = max(_ZERO, min(need, max_allowed)).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+        goal_allocations[goal.goal_id] = grant
+        remaining_total = (remaining_total - grant).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+        for d in deadlines:
+            if d >= goal.deadline_months:
+                slack_by_deadline[d] = (slack_by_deadline[d] - grant).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+    return goal_allocations
 
 
 def _build_no_action_allocations(request: OptimizationRequest) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
-    """Формирует базовый вариант ``no_action`` по текущим остаткам корзин."""
+    """Формирует базовый вариант ``no_action`` строго по текущим остаткам без выдумывания вложений."""
     allocations = {bucket.bucket_id: bucket.current_allocation for bucket in request.buckets}
-    current_sum = sum(allocations.values(), _ZERO).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
-    if current_sum == _ZERO and request.total_capital > _ZERO and request.buckets:
-        liquid_buckets = sorted(
-            (b for b in request.buckets if b.is_liquid),
-            key=lambda b: (b.liquidity_days, b.risk_score, b.bucket_id),
-        )
-        target_bucket = liquid_buckets[0] if liquid_buckets else request.buckets[0]
-        allocations[target_bucket.bucket_id] = request.total_capital
     goal_allocs = {goal.goal_id: _ZERO for goal in request.goals}
     return allocations, goal_allocs
 
@@ -609,7 +694,7 @@ def _build_constrained_allocation(
     }
     remaining = (total - sum(allocs.values(), _ZERO)).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
     if remaining < _ZERO:
-        return allocs, _allocate_goals(request, _ZERO)
+        return allocs, _allocate_goals(request, allocs)
 
     # Шаг 1: гарантируем ликвидный резерв.
     current_liquid = sum(
@@ -651,12 +736,56 @@ def _build_constrained_allocation(
             ),
         )
 
-    # Шаг 2: распределяем остаток, соблюдая бюджет риска total_capital * max_portfolio_risk.
+    # Шаг 2: обеспечиваем ликвидность к срокам обязательных целей сверх защищённого резерва.
     risk_budget = Fraction(total) * Fraction(constraints.max_portfolio_risk)
     used_risk = sum(
         (Fraction(allocs[b.bucket_id]) * Fraction(b.risk_score) for b in request.buckets),
         Fraction(0),
     )
+
+    mandatory_goals = [g for g in request.goals if g.mandatory and g.remaining_amount > _ZERO]
+    if mandatory_goals and remaining > _ZERO:
+        for deadline_m in sorted({g.deadline_months for g in mandatory_goals}):
+            if remaining <= _ZERO:
+                break
+            limit_days = _deadline_days(deadline_m)
+            cum_need = sum(
+                (g.remaining_amount for g in mandatory_goals if g.deadline_months <= deadline_m),
+                _ZERO,
+            ).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+            currently_accessible = _accessible_for_goals(request, allocs, limit_days)
+            deficit = max(_ZERO, cum_need - currently_accessible)
+            if deficit <= _ZERO:
+                continue
+            eligible_buckets = sorted(
+                (b for b in request.buckets if b.liquidity_days <= limit_days),
+                key=lambda b: (b.risk_score, -b.expected_annual_return, b.bucket_id),
+            )
+            for bucket in eligible_buckets:
+                if deficit <= _ZERO or remaining <= _ZERO:
+                    break
+                room = max(_ZERO, caps[bucket.bucket_id] - allocs[bucket.bucket_id])
+                if room <= _ZERO:
+                    continue
+                risk_frac = Fraction(bucket.risk_score)
+                if risk_frac == 0:
+                    max_by_risk = remaining
+                else:
+                    avail_risk = risk_budget - used_risk
+                    if avail_risk <= 0:
+                        continue
+                    max_by_risk = _floor_money(avail_risk / risk_frac)
+                add_amount = min(room, remaining, deficit, max_by_risk).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+                if add_amount <= _ZERO:
+                    continue
+                allocs[bucket.bucket_id] = (allocs[bucket.bucket_id] + add_amount).quantize(
+                    _MONEY_QUANT, rounding=ROUND_HALF_UP
+                )
+                used_risk += Fraction(add_amount) * risk_frac
+                remaining = (remaining - add_amount).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+                deficit = (deficit - add_amount).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    # Шаг 3: распределяем остаток, соблюдая бюджет риска total_capital * max_portfolio_risk.
 
     for bucket in ordered:
         if remaining <= _ZERO:
@@ -695,26 +824,30 @@ def _build_constrained_allocation(
                 )
                 remaining = (remaining - add_amount).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
 
-    surplus_for_goals = max(_ZERO, total - constraints.min_liquidity_reserve)
-    goal_allocs = _allocate_goals(request, surplus_for_goals)
+    goal_allocs = _allocate_goals(request, allocs)
     return allocs, goal_allocs
 
 
-def _compute_utility(request: OptimizationRequest, validation: PlanValidationReport) -> Decimal:
-    """Вычисляет детерминированную оценку полезности допустимого плана."""
+def _compute_utility_fraction(request: OptimizationRequest, validation: PlanValidationReport) -> Fraction:
+    """Вычисляет точную неокруглённую оценку полезности допустимого плана."""
     if not validation.is_feasible:
-        return Decimal("0.0000")
+        return Fraction(0)
     total_goals = len(request.goals)
     goal_ratio = Fraction(len(validation.funded_goal_ids), total_goals) if total_goals > 0 else Fraction(1, 1)
-    return_component = Fraction(validation.weighted_annual_return) * Fraction(5, 1)
-    risk_penalty = Fraction(validation.weighted_risk) * Fraction(4, 10)
+    return_component = validation.exact_weighted_annual_return * Fraction(5, 1)
+    risk_penalty = validation.exact_weighted_risk * Fraction(4, 10)
     liquidity_bonus = (
         (Fraction(validation.liquid_reserve) / Fraction(request.total_capital)) * Fraction(1, 10)
         if request.total_capital > _ZERO
         else Fraction(0)
     )
     score = goal_ratio * Fraction(5, 10) + return_component - risk_penalty + liquidity_bonus
-    return _fraction_to_decimal(max(Fraction(0), score), quant=_SCORE_QUANT)
+    return max(Fraction(0), score)
+
+
+def _compute_utility(request: OptimizationRequest, validation: PlanValidationReport) -> Decimal:
+    """Форматирует детерминированную оценку полезности допустимого плана для вывода."""
+    return _fraction_to_decimal(_compute_utility_fraction(request, validation), quant=_SCORE_QUANT)
 
 
 def optimize_financial_plan(request: OptimizationRequest) -> OptimizationResult:
@@ -782,41 +915,58 @@ def optimize_financial_plan(request: OptimizationRequest) -> OptimizationResult:
         ),
     )
 
-    built: list[PlanAlternative] = []
+    built: list[tuple[PlanAlternative, Fraction]] = []
     for alt_id, kind, title, tradeoffs in candidates_spec:
+        alt_tradeoffs = list(tradeoffs)
         if kind == "no_action":
             allocs, goal_allocs = _build_no_action_allocations(request)
+            current_sum = sum(allocs.values(), _ZERO).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+            if current_sum == _ZERO and request.total_capital > _ZERO:
+                alt_tradeoffs.append(
+                    "Текущие размещения не указаны; базовый вариант сохраняет неразмещённый капитал без изменений."
+                )
+            elif current_sum < request.total_capital:
+                alt_tradeoffs.append(
+                    f"Неразмещённый остаток капитала: {format_money(request.total_capital - current_sum)}."
+                )
         else:
             allocs, goal_allocs = _build_constrained_allocation(request, mode=kind)
         validation = validate_plan_alternative(request, allocs, goal_allocs)
-        utility = _compute_utility(request, validation)
+        exact_utility = _compute_utility_fraction(request, validation)
+        utility = _fraction_to_decimal(exact_utility, quant=_SCORE_QUANT)
         built.append(
-            PlanAlternative(
-                alternative_id=alt_id,
-                strategy_kind=kind,
-                title=title,
-                allocations=allocs,
-                goal_allocations=goal_allocs,
-                rank=None,
-                utility_score=utility,
-                validation=validation,
-                tradeoffs=tradeoffs,
+            (
+                PlanAlternative(
+                    alternative_id=alt_id,
+                    strategy_kind=kind,
+                    title=title,
+                    allocations=allocs,
+                    goal_allocations=goal_allocs,
+                    rank=None,
+                    utility_score=utility,
+                    validation=validation,
+                    tradeoffs=tuple(alt_tradeoffs),
+                ),
+                exact_utility,
             )
         )
 
-    feasible = [item for item in built if item.validation.is_feasible]
-    infeasible = [item for item in built if not item.validation.is_feasible]
+    feasible = [(item, util) for item, util in built if item.validation.is_feasible]
+    infeasible = [item for item, _ in built if not item.validation.is_feasible]
 
-    feasible_sorted = sorted(
-        feasible,
-        key=lambda item: (
-            -item.utility_score,
-            item.validation.weighted_risk,
-            -item.validation.weighted_annual_return,
-            0 if item.alternative_id != "no_action" else 1,
-            item.alternative_id,
-        ),
-    )
+    feasible_sorted = [
+        item
+        for item, _ in sorted(
+            feasible,
+            key=lambda pair: (
+                -pair[1],
+                pair[0].validation.exact_weighted_risk,
+                -pair[0].validation.exact_weighted_annual_return,
+                0 if pair[0].alternative_id != "no_action" else 1,
+                pair[0].alternative_id,
+            ),
+        )
+    ]
 
     ranked_feasible = [
         PlanAlternative(

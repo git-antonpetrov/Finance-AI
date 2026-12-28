@@ -544,6 +544,37 @@ def build_cashflow_forecast(request: ForecastRequest) -> ForecastResult:
     )
 
 
+_COMPLETED_TX_STATUSES = frozenset({"completed", "succeeded", "posted", "settled"})
+
+
+def _is_eligible_transaction(tx: Mapping[str, Any]) -> bool:
+    """Отбирает только завершённые операции, исключая отклонённые, отменённые и неуспешные."""
+    raw_status = tx.get("status")
+    if raw_status is None:
+        return True
+    status = str(raw_status).strip().lower()
+    if not status:
+        return True
+    return status in _COMPLETED_TX_STATUSES
+
+
+def _transaction_period_label(tx: Mapping[str, Any], *, fallback_label: str) -> str:
+    """Определяет метку периода транзакции по её дате или метке снимка."""
+    explicit = tx.get("period_label")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    for field_name in ("date", "timestamp", "occurred_at", "recorded_at"):
+        raw_val = tx.get(field_name)
+        if isinstance(raw_val, str) and len(raw_val.strip()) >= 10:
+            candidate = raw_val.strip()[:10]
+            if _parse_iso_utc(candidate) is not None:
+                return candidate
+        parsed = _parse_iso_utc(raw_val)
+        if parsed is not None:
+            return parsed.date().isoformat()
+    return fallback_label
+
+
 def forecast_from_snapshots(
     snapshots: Sequence[Mapping[str, Any]],
     *,
@@ -575,20 +606,36 @@ def forecast_from_snapshots(
         Результат ``ForecastResult`` с явным отказом при нехватке данных.
     """
     target_currency = currency.strip().upper()
-    current_balance = _ZERO
-    latest_balance_at: datetime | None = None
-    observations: list[CashFlowObservation] = []
 
-    for index, snap in enumerate(snapshots):
+    # Нормализуем и сортируем снимки детерминированно для независимости от порядка входа.
+    parsed_snaps: list[tuple[datetime, str, str, Mapping[str, Any], Mapping[str, Any]]] = []
+    for snap in snapshots:
         captured_at = _parse_iso_utc(snap.get("captured_at")) or _parse_iso_utc(snap.get("snapshot_at"))
         payload = snap.get("payload")
         if not isinstance(payload, Mapping) or captured_at is None:
             continue
+        conn_id = str(snap.get("connection_id") or "").strip()
+        period_hint = str(snap.get("period_label") or "").strip()
+        parsed_snaps.append((captured_at, conn_id, period_hint, snap, payload))
 
+    parsed_snaps.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    # 1. Агрегируем актуальные остатки независимо по каждому счёту и подключению.
+    latest_identified_accounts: dict[tuple[str, str], tuple[datetime, Decimal]] = {}
+    latest_anonymous_by_conn: dict[str, tuple[datetime, Decimal]] = {}
+
+    # 2. Собираем наблюдения cashflow_observations и дедуплицированные транзакции.
+    seen_cashflow_keys: set[tuple[str, str, datetime, Decimal, Decimal]] = set()
+    explicit_observations: list[CashFlowObservation] = []
+    seen_tx_ids: set[tuple[str, str]] = set()
+    seen_anonymous_tx_snaps: set[tuple[str, datetime, str]] = set()
+    tx_period_totals: dict[str, tuple[Decimal, Decimal, datetime]] = {}
+
+    for snap_idx, (captured_at, conn_id, period_hint, _snap, payload) in enumerate(parsed_snaps):
         accounts = payload.get("accounts")
         if isinstance(accounts, Sequence) and not isinstance(accounts, (str, bytes)):
-            balance_sum = _ZERO
-            has_currency_account = False
+            anon_sum = _ZERO
+            has_anon = False
             for account in accounts:
                 if not isinstance(account, Mapping):
                     continue
@@ -596,11 +643,20 @@ def forecast_from_snapshots(
                     continue
                 if str(account.get("currency") or "").strip().upper() != target_currency:
                     continue
-                balance_sum += _parse_decimal(account.get("balance", "0.00"), field_name="account.balance")
-                has_currency_account = True
-            if has_currency_account and (latest_balance_at is None or captured_at >= latest_balance_at):
-                latest_balance_at = captured_at
-                current_balance = balance_sum
+                bal = _parse_decimal(account.get("balance", "0.00"), field_name="account.balance")
+                raw_acc_id = account.get("account_id") or account.get("id") or account.get("account_number")
+                if raw_acc_id is not None and str(raw_acc_id).strip():
+                    acc_key = (conn_id, str(raw_acc_id).strip())
+                    prev_acc = latest_identified_accounts.get(acc_key)
+                    if prev_acc is None or captured_at > prev_acc[0]:
+                        latest_identified_accounts[acc_key] = (captured_at, bal)
+                else:
+                    anon_sum = (anon_sum + bal).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+                    has_anon = True
+            if has_anon:
+                prev_conn = latest_anonymous_by_conn.get(conn_id)
+                if prev_conn is None or captured_at > prev_conn[0]:
+                    latest_anonymous_by_conn[conn_id] = (captured_at, anon_sum)
 
         cashflow_rows = payload.get("cashflow_observations")
         if isinstance(cashflow_rows, Sequence) and not isinstance(cashflow_rows, (str, bytes)):
@@ -611,23 +667,33 @@ def forecast_from_snapshots(
                 if row_currency != target_currency:
                     continue
                 row_dt = _parse_iso_utc(row.get("recorded_at")) or captured_at
-                observations.append(
+                label = str(row.get("period_label") or f"snapshot-{snap_idx + 1}-{row_idx + 1}")
+                row_income = _parse_decimal(row.get("income", "0.00"), field_name="cashflow.income")
+                row_expense = _parse_decimal(row.get("expense", "0.00"), field_name="cashflow.expense")
+                source = conn_id or "snapshot"
+                dedup_key = (source, label, row_dt, row_income, row_expense)
+                if dedup_key in seen_cashflow_keys:
+                    continue
+                seen_cashflow_keys.add(dedup_key)
+                explicit_observations.append(
                     CashFlowObservation(
-                        period_label=str(row.get("period_label") or f"snapshot-{index + 1}-{row_idx + 1}"),
-                        income=_parse_decimal(row.get("income", "0.00"), field_name="cashflow.income"),
-                        expense=_parse_decimal(row.get("expense", "0.00"), field_name="cashflow.expense"),
+                        period_label=label,
+                        income=row_income,
+                        expense=row_expense,
                         recorded_at=row_dt,
                         currency=row_currency,
-                        source=str(snap.get("connection_id") or "snapshot"),
+                        source=source,
                     )
                 )
             continue
 
         txs = payload.get("transactions")
         if isinstance(txs, Sequence) and not isinstance(txs, (str, bytes)):
-            income = _ZERO
-            expense = _ZERO
-            has_tx = False
+            fallback_period = period_hint or captured_at.date().isoformat()
+            anon_snap_key = (conn_id, captured_at, fallback_period)
+            skip_anonymous_txs = anon_snap_key in seen_anonymous_tx_snaps
+            seen_anonymous_tx_snaps.add(anon_snap_key)
+
             for tx in txs:
                 if not isinstance(tx, Mapping):
                     continue
@@ -635,25 +701,56 @@ def forecast_from_snapshots(
                     continue
                 if str(tx.get("currency") or "").strip().upper() != target_currency:
                     continue
+                if not _is_eligible_transaction(tx):
+                    continue
+                raw_tx_id = tx.get("id") or tx.get("transaction_id") or tx.get("tx_id") or tx.get("idempotency_key")
+                if raw_tx_id is not None and str(raw_tx_id).strip():
+                    tx_key = (conn_id, str(raw_tx_id).strip())
+                    if tx_key in seen_tx_ids:
+                        continue
+                    seen_tx_ids.add(tx_key)
+                elif skip_anonymous_txs:
+                    continue
+
                 amount = _parse_decimal(tx.get("amount", "0.00"), field_name="transaction.amount")
                 direction = str(tx.get("direction") or "").strip().lower()
+                add_income = _ZERO
+                add_expense = _ZERO
                 if direction in ("in", "credit", "income") or (not direction and amount > _ZERO):
-                    income += abs(amount)
-                    has_tx = True
+                    add_income = abs(amount)
                 elif direction in ("out", "debit", "expense") or (not direction and amount < _ZERO):
-                    expense += abs(amount)
-                    has_tx = True
-            if has_tx:
-                observations.append(
-                    CashFlowObservation(
-                        period_label=str(snap.get("period_label") or captured_at.date().isoformat()),
-                        income=income,
-                        expense=expense,
-                        recorded_at=captured_at,
-                        currency=target_currency,
-                        source=str(snap.get("connection_id") or "snapshot"),
-                    )
+                    add_expense = abs(amount)
+                else:
+                    continue
+
+                period_label = _transaction_period_label(tx, fallback_label=fallback_period)
+                prev_inc, prev_exp, prev_dt = tx_period_totals.get(period_label, (_ZERO, _ZERO, captured_at))
+                tx_period_totals[period_label] = (
+                    (prev_inc + add_income).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP),
+                    (prev_exp + add_expense).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP),
+                    max(prev_dt, captured_at),
                 )
+
+    current_balance = (
+        sum((bal for _, bal in latest_identified_accounts.values()), _ZERO)
+        + sum((bal for _, bal in latest_anonymous_by_conn.values()), _ZERO)
+    ).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    observations: list[CashFlowObservation] = sorted(
+        explicit_observations,
+        key=lambda obs: (obs.period_label, obs.recorded_at, obs.source),
+    )
+    for period_label, (inc, exp, rec_dt) in sorted(tx_period_totals.items()):
+        observations.append(
+            CashFlowObservation(
+                period_label=period_label,
+                income=inc,
+                expense=exp,
+                recorded_at=rec_dt,
+                currency=target_currency,
+                source="reconciled_snapshots",
+            )
+        )
 
     request = ForecastRequest(
         client_id=client_id,
