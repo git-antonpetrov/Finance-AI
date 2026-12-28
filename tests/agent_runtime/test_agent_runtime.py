@@ -857,3 +857,130 @@ def test_granular_write_action_authorization_and_post_draft_revocation(
     )
     assert completed["status"] == "operation_completed"
     assert gateway.calls == [("bank.transfer_self", "execute")]
+
+
+def test_concurrent_revocation_during_catalog_discovery_and_drafting_blocks_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Отзыв права во время загрузки каталога при одобрении или при создании черновика блокирует вызов шлюза."""
+    from collections.abc import Callable
+    from contextlib import closing
+    from datetime import UTC, datetime
+    from typing import Any
+
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.entitlements import Entitlements, save_trusted_entitlements
+    from src.common.wire.connector import ExternalTool, WireResult
+
+    schema = {
+        "type": "object",
+        "properties": {"amount": {"type": "string", "minLength": 1, "maxLength": 32}},
+        "required": ["amount"],
+        "additionalProperties": False,
+    }
+    transfer_tool = ExternalTool(
+        tool_id="bank.transfer_self",
+        domain="bank",
+        version=1,
+        description="Write bank.transfer_self",
+        effect="write",
+        input_schema=schema,
+        output_schema=schema,
+        connection_id="conn-1",
+        provider_id="prov-1",
+        supports_status=True,
+        supports_cancel=False,
+        enabled=True,
+        owners=["alice"],
+        kind="api",
+        digest="b" * 64,
+    )
+
+    class _RevokingGateway:
+        def __init__(self, tool: ExternalTool) -> None:
+            self._tool = tool
+            self.calls: list[tuple[str, str]] = []
+            self.on_available: Callable[[], None] | None = None
+
+        def available(self, client_id: str) -> dict[str, ExternalTool]:
+            hook = self.on_available
+            if hook is not None:
+                self.on_available = None
+                hook()
+            return {self._tool.tool_id: self._tool}
+
+        def call(self, tool: ExternalTool, **kwargs: object) -> WireResult:
+            self.calls.append((tool.tool_id, str(kwargs.get("method", "execute"))))
+            return WireResult(
+                operation_id=str(kwargs["operation_id"]),
+                status="succeeded",
+                data={"amount": "100"},
+            )
+
+    db_path = tmp_path / "concurrent_revoke.db"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
+    monkeypatch.setenv("VERTEX_PROJECT", "unit-test")
+    monkeypatch.setattr(execution.RagReportingClient, "from_env", lambda: None)
+
+    gateway = _RevokingGateway(transfer_tool)
+    monkeypatch.setattr(execution.ExternalGateway, "from_env", lambda: gateway)
+
+    def _commit_entitlements(version: int, modes: dict[str, str]) -> None:
+        cipher = postgres.resolve_state_cipher(db_path)
+        with closing(postgres.open_postgres(db_path, require_entitlements=True)) as db, db:
+            save_trusted_entitlements(
+                db,
+                cipher,
+                "alice",
+                Entitlements(f"snap-{version}", version, datetime(2099, 1, 1, tzinfo=UTC), "Pro", modes),
+            )
+
+    # 1. Создаём черновик при активном праве transfer_self.
+    ctx_draft = _seed_entitlement_and_job(
+        db_path, "alice", tier="Pro", version=1, modes={"transfer_self": "manual"}
+    )
+    model = StubModel(json.dumps({
+        "route": "external", "tool_id": "bank.transfer_self", "arguments": {"amount": "100"},
+    }))
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model)
+    drafted = execution.execute(
+        client_id="alice", thread_id="t-race", message="Переведи себе 100",
+        approved=None, operation_id=None, draft_hash=None, job_context=ctx_draft,
+    )
+    assert drafted["status"] == "awaiting_confirmation"
+    op_id = drafted["confirmation"]["operation_id"]
+    draft_hash = drafted["confirmation"]["draft_hash"]
+    assert gateway.calls == []
+
+    # 2. Во время catalog discovery в resume(approved=True) фиксируем отзыв transfer_self в PostgreSQL.
+    ctx_resume = _seed_entitlement_and_job(db_path, "alice", tier="Pro", version=0)
+    gateway.on_available = lambda: _commit_entitlements(2, {"transfer_self": "disabled"})
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t-race", message=None,
+            approved=True, operation_id=op_id, draft_hash=draft_hash, job_context=ctx_resume,
+        )
+    assert gateway.calls == []
+
+    # 3. Отзыв права после загрузки каталога, во время выбора инструмента моделью при создании черновика.
+    ctx_draft_race = _seed_entitlement_and_job(
+        db_path, "alice", tier="Pro", version=3, modes={"transfer_self": "manual"}
+    )
+
+    class _RevokingModel(StubModel):
+        def generate_structured(
+            self, instruction: str, message: str, *, response_schema: dict[str, Any] | None = None
+        ) -> str:
+            _commit_entitlements(4, {"transfer_self": "disabled"})
+            return super().generate_structured(instruction, message, response_schema=response_schema)
+
+    revoking_model = _RevokingModel(json.dumps({
+        "route": "external", "tool_id": "bank.transfer_self", "arguments": {"amount": "100"},
+    }))
+    monkeypatch.setattr(execution, "VertexModel", lambda _: revoking_model)
+    denied = execution.execute(
+        client_id="alice", thread_id="t-draft-race", message="Переведи себе 100",
+        approved=None, operation_id=None, draft_hash=None, job_context=ctx_draft_race,
+    )
+    assert denied["status"] == "branch_unavailable"
+    assert gateway.calls == []

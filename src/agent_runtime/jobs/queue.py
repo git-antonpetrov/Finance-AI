@@ -169,26 +169,32 @@ class Jobs:
             self._db.execute("INSERT INTO job_keys (id, verifier) VALUES (1, %s)", (verifier,))
         elif not hmac.compare_digest(verifier, saved[0]):
             raise ValueError("Ключ очереди не соответствует базе.")
-        self._db.execute(
-            "UPDATE job_tasks SET status='interrupted', error='reconciliation_required' WHERE status='running'"
-        )
-        if self._db.core_available:
-            self._fence_running_tasks()
-
-    def _fence_running_tasks(self) -> None:
-        """Повышает поколение только прерванных задач очереди и освобождает резервы в исходных сутках."""
-        fenced = self._db.execute(
-            """UPDATE scheduled_tasks AS st
-               SET status='failed', lease_owner=NULL, lease_until=NULL, fence=fence + 1
-               WHERE st.status='running'
-                 AND EXISTS (
-                     SELECT 1 FROM job_tasks AS jt
-                     WHERE jt.task_id = st.task_id
-                       AND jt.status = 'interrupted'
-                       AND st.dedup_key = encode(jt.request_id, 'hex')
-                 )
-               RETURNING st.client_id, st.task_id, st.fence"""
+        interrupted = self._db.execute(
+            """UPDATE job_tasks
+               SET status='interrupted', error='reconciliation_required'
+               WHERE status='running'
+               RETURNING task_id, encode(request_id, 'hex') AS dedup_key"""
         ).fetchall()
+        if self._db.core_available and interrupted:
+            self._fence_running_tasks([(row["task_id"], row["dedup_key"]) for row in interrupted])
+
+    def _fence_running_tasks(self, interrupted: list[tuple[str, str]]) -> None:
+        """Повышает поколение только задач очереди, прерванных этим стартом, и освобождает резервы."""
+        if not interrupted:
+            return
+        fenced = []
+        for task_id, dedup_key in interrupted:
+            row = self._db.execute(
+                """UPDATE scheduled_tasks
+                   SET status='failed', lease_owner=NULL, lease_until=NULL, fence=fence + 1
+                   WHERE task_id=%s
+                     AND dedup_key=%s
+                     AND status='running'
+                   RETURNING client_id, task_id, fence""",
+                (task_id, dedup_key),
+            ).fetchone()
+            if row is not None:
+                fenced.append(row)
         if not self._db.entitlements_available:
             return
         for item in fenced:

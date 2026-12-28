@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -86,7 +87,37 @@ class DynamicRuntime:
         value = self.privacy.state_cipher.decrypt_bytes(row[1], table=_TABLE, row_key=operation_id, client_id=owner)
         return json.loads(value), row[1]
 
-    def _save(self, state: dict, principal: PrivacyPrincipal, previous: bytes | None = None) -> bytes:
+    def _write_operation(
+        self,
+        db: postgres.Connection,
+        operation_id: str,
+        owner: str,
+        payload: bytes,
+        previous: bytes | None,
+    ) -> None:
+        """Записывает новое или обновлённое состояние операции в открытой сессии PostgreSQL."""
+        if previous is None:
+            db.execute(
+                "INSERT INTO runtime_connector_operations VALUES (%s, %s, %s)",
+                (operation_id, owner, payload),
+            )
+            return
+        cursor = db.execute(
+            "UPDATE runtime_connector_operations SET payload=%s "
+            "WHERE operation_id=%s AND owner=%s AND payload=%s",
+            (payload, operation_id, owner, previous),
+        )
+        if cursor.rowcount != 1:
+            raise _Changed("Операция уже обработана.")
+
+    def _save(
+        self,
+        state: dict,
+        principal: PrivacyPrincipal,
+        previous: bytes | None = None,
+        *,
+        pre_commit: Callable[[postgres.Connection], None] | None = None,
+    ) -> bytes:
         """Атомарно меняет только прочитанную версию. Фиксирует отправку до сетевого запроса."""
         owner = _owner(principal)
         operation_id = state["draft"]["operation_id"]
@@ -94,19 +125,12 @@ class DynamicRuntime:
             canonical_json(state), table=_TABLE, row_key=operation_id, client_id=owner,
         )
         with closing(postgres.open_postgres(self.path)) as db:
-            if previous is None:
-                db.execute(
-                    "INSERT INTO runtime_connector_operations VALUES (%s, %s, %s)",
-                    (operation_id, owner, payload),
-                )
+            if pre_commit is None:
+                self._write_operation(db, operation_id, owner, payload, previous)
             else:
-                cursor = db.execute(
-                    "UPDATE runtime_connector_operations SET payload=%s "
-                    "WHERE operation_id=%s AND owner=%s AND payload=%s",
-                    (payload, operation_id, owner, previous),
-                )
-                if cursor.rowcount != 1:
-                    raise _Changed("Операция уже обработана.")
+                with db:
+                    pre_commit(db)
+                    self._write_operation(db, operation_id, owner, payload, previous)
         return payload
 
     def _resolve(
@@ -154,6 +178,7 @@ class DynamicRuntime:
     def run(
         self, tool: ExternalTool, *, principal: PrivacyPrincipal, arguments: dict,
         allowed_tokens: tuple[str, ...], cancel_operation_id: str | None = None,
+        authorize: Callable[[str, str, postgres.Connection], None] | None = None,
     ) -> dict[str, Any]:
         """Выполняет чтение или создаёт проект с точной версией каталога и параметрами."""
         if tool.domain == "knowledge":
@@ -162,7 +187,10 @@ class DynamicRuntime:
         client_id = principal.owner_client_id
         try:
             if cancel_operation_id:
-                original = self._read(cancel_operation_id, principal)
+                try:
+                    original = self._read(cancel_operation_id, principal)
+                except PermissionError:
+                    return _failure()
                 if arguments or not tool.supports_cancel or original is None:
                     return _failure()
                 source = original[0]
@@ -192,13 +220,14 @@ class DynamicRuntime:
                 draft_hash=draft_hash, resolved_details=resolved, tokens=tokens, expires_at=expiry,
                 allowed_principals=(principal,),
             )
-            self._save({"draft": draft, "status": "draft", "tokens": tokens}, principal)
+            pre_commit = (lambda db: authorize(tool.tool_id, tool.domain, db)) if authorize is not None else None
+            self._save({"draft": draft, "status": "draft", "tokens": tokens}, principal, pre_commit=pre_commit)
             return {
                 "status": "awaiting_confirmation", "requires_confirmation": True,
                 "message": "Подтверди отмену операции." if cancel_operation_id else "Подтверди операцию.",
                 "confirmation": {**draft, "draft_hash": draft_hash, "disclose": tool.disclose},
             }
-        except (ValueError, PrivacyError, PermissionError):
+        except (ValueError, PrivacyError):
             return _failure()
         except ExternalUncertain:
             return _result(tool.tool_id, operation_id, "uncertain", {})
@@ -212,6 +241,7 @@ class DynamicRuntime:
 
     def resume(
         self, operation_id: str, *, principal: PrivacyPrincipal, draft_hash: str | None, approved: bool,
+        authorize: Callable[[str, str, postgres.Connection], None] | None = None,
     ) -> dict[str, Any] | None:
         """Обрабатывает явное решение. Повтор одобрения допускает только сверку статуса."""
         try:
@@ -239,6 +269,9 @@ class DynamicRuntime:
             if checking:
                 if not approved or not tool.supports_status:
                     return uncertain
+                if authorize is not None:
+                    with closing(postgres.open_postgres(self.path)) as db, db:
+                        authorize(tool.tool_id, tool.domain, db)
                 method, arguments = "get_status", {}
             else:
                 if draft["cancel_operation_id"]:
@@ -249,7 +282,8 @@ class DynamicRuntime:
                 else:
                     method = "execute"
                     arguments = self._resolve(tool, draft["arguments"], principal, tuple(state["tokens"]))
-                previous = self._save(dict(state, status="sending"), principal, previous)
+                pre_commit = (lambda db: authorize(tool.tool_id, tool.domain, db)) if authorize is not None else None
+                previous = self._save(dict(state, status="sending"), principal, previous, pre_commit=pre_commit)
                 try:
                     self.privacy.consume_draft_binding(
                         operation_id=operation_id, client_id=client_id, thread_id=principal.scope_id,

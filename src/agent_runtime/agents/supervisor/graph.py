@@ -222,6 +222,41 @@ class EntitlementGuard:
             if not reservation.acquired:
                 raise PermissionError("Повторное использование резерва консультации запрещено.")
 
+    def authorize_write_action(
+        self,
+        client_id: str,
+        tool_id: str | None,
+        domain: str | None,
+        db: postgres.Connection | None = None,
+    ) -> None:
+        """Перепроверяет право на каноническое действие записи под блокировкой владельца в PostgreSQL."""
+        action = _resolve_write_action(tool_id, domain)
+        if action is None:
+            raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+
+        def _check_on(conn: postgres.Connection) -> None:
+            if not conn.entitlements_available:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':entitlements:' || %s, 0))",
+                (client_id,),
+            )
+            try:
+                settings = current_entitlements(conn, self._state_cipher, client_id)
+            except EntitlementError as exc:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.") from exc
+            if not _allows_write_action(settings, action):
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+
+        if db is not None:
+            _check_on(db)
+            return
+        with closing(postgres.open_postgres(self._db_path)) as conn:
+            if not conn.entitlements_available:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            with conn:
+                _check_on(conn)
+
 
 class SupervisorModel(Protocol):
     """Определяет границу вызова модели с отдельной системной инструкцией."""
@@ -746,22 +781,41 @@ class Supervisor:
                                 thread_id=thread_id,
                                 message="Внешний инструмент недоступен.",
                             )
-                        if tool.effect == "write" and entitlements is not None:
-                            action = _resolve_write_action(tool.tool_id, tool.domain)
-                            if not _allows_write_action(entitlements, action):
+                        run_kwargs: dict[str, Any] = {
+                            "principal": dialog_principal,
+                            "arguments": decision.arguments or {},
+                            "allowed_tokens": depersonalized.tokens_used,
+                            "cancel_operation_id": decision.cancel_operation_id,
+                        }
+                        if tool.effect == "write" and self._entitlement_guard is not None:
+                            if client_id is None:
                                 return SupervisorResult(
                                     status="branch_unavailable",
                                     route="external",
                                     thread_id=thread_id,
                                     message="Финансовое исполнение недоступно на текущем тарифе.",
                                 )
-                        outcome = self._dynamic.run(
-                            tool,
-                            principal=dialog_principal,
-                            arguments=decision.arguments or {},
-                            allowed_tokens=depersonalized.tokens_used,
-                            cancel_operation_id=decision.cancel_operation_id,
-                        )
+                            try:
+                                self._entitlement_guard.authorize_write_action(client_id, tool.tool_id, tool.domain)
+                            except PermissionError:
+                                return SupervisorResult(
+                                    status="branch_unavailable",
+                                    route="external",
+                                    thread_id=thread_id,
+                                    message="Финансовое исполнение недоступно на текущем тарифе.",
+                                )
+                            run_kwargs["authorize"] = partial(
+                                self._entitlement_guard.authorize_write_action, client_id
+                            )
+                        try:
+                            outcome = self._dynamic.run(tool, **run_kwargs)
+                        except PermissionError:
+                            return SupervisorResult(
+                                status="branch_unavailable",
+                                route="external",
+                                thread_id=thread_id,
+                                message="Финансовое исполнение недоступно на текущем тарифе.",
+                            )
                         return SupervisorResult(
                             route="external",
                             thread_id=thread_id,
@@ -931,7 +985,11 @@ class Supervisor:
         with self._acquire_thread_lock(clean_thread_id):
             if self._dynamic is not None and clean_op_id is not None:
                 principal = self._dialog_principal(clean_client_id, clean_thread_id)
+                authorize: Callable[[str, str, postgres.Connection], None] | None = None
                 if approved and self._entitlement_guard is not None:
+                    schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
+                    if not schema_v4 or entitlements is None:
+                        raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
                     reader = getattr(self._dynamic, "_read", None)
                     if not callable(reader):
                         raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
@@ -940,23 +998,23 @@ class Supervisor:
                         draft = saved[0].get("draft") if isinstance(saved[0], Mapping) else None
                         tool_id = draft.get("tool_id") if isinstance(draft, Mapping) else None
                         domain = draft.get("domain") if isinstance(draft, Mapping) else None
-                        action = _resolve_write_action(tool_id, domain)
-                        if entitlements is None or not _allows_write_action(entitlements, action):
-                            raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
-                    elif entitlements is None or not any(
-                        _allows_write_action(entitlements, act) for act in ACTIONS.actions
-                    ):
+                        self._entitlement_guard.authorize_write_action(clean_client_id, tool_id, domain)
+                    elif not any(_allows_write_action(entitlements, act) for act in ACTIONS.actions):
                         raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
-                outcome = self._dynamic.resume(
-                    clean_op_id,
-                    principal=principal,
-                    draft_hash=clean_hash,
-                    approved=approved,
-                )
+                    authorize = partial(self._entitlement_guard.authorize_write_action, clean_client_id)
+                resume_kwargs: dict[str, Any] = {
+                    "principal": principal,
+                    "draft_hash": clean_hash,
+                    "approved": approved,
+                }
+                if authorize is not None:
+                    resume_kwargs["authorize"] = authorize
+                outcome = self._dynamic.resume(clean_op_id, **resume_kwargs)
                 if outcome is not None:
                     return SupervisorResult(route="external", thread_id=clean_thread_id, **outcome)
             elif approved and self._entitlement_guard is not None:
-                if entitlements is None or not any(
+                schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
+                if not schema_v4 or entitlements is None or not any(
                     _allows_write_action(entitlements, act) for act in ACTIONS.actions
                 ):
                     raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")

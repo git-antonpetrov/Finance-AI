@@ -441,6 +441,20 @@ def test_jobs_live_lease_expiry_reconciles_without_restart(
             sched = db.execute("SELECT status, fence FROM scheduled_tasks WHERE task_id=%s", (task_id,)).fetchone()
             assert sched["status"] == "running" and sched["fence"] == 3
 
+    # Рестарт очереди после исторического live lease expiry не должен фенсить новое работающее поколение.
+    with closing(Jobs(str(path), _reserve_then_sleep_and_reply, workers=1, timeout=15)) as restarted:
+        restarted.start()
+        assert restarted.healthy()
+        with closing(pg_support.connect(path)) as db:
+            sched = db.execute(
+                "SELECT status, fence, lease_owner, lease_until FROM scheduled_tasks WHERE task_id=%s",
+                (task_id,),
+            ).fetchone()
+            assert sched["status"] == "running"
+            assert sched["fence"] == 3
+            assert sched["lease_owner"] == "newer"
+            assert sched["lease_until"] is not None
+
 
 def test_jobs_startup_recovery_preserves_unrelated_scheduled_tasks(tmp_path: Path) -> None:
     """Восстановление очереди при старте не затрагивает чужие строки scheduled_tasks без job_tasks."""
