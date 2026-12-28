@@ -5,7 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from psycopg2.errors import LockNotAvailable
+from psycopg2.errors import CheckViolation, LockNotAvailable
 
 from src.agent_runtime.privacy.errors import PrivacyStorageError
 from src.agent_runtime.privacy.store import StateCipher
@@ -92,6 +92,29 @@ def test_memory_scope_and_ciphertext() -> None:
             cipher.decrypt_bytes(stored, table="memory_entries", row_key="m", client_id="bob")
 
 
+@pytest.mark.parametrize("blank", ["\t", "\n"])
+def test_memory_owner_and_optional_scope_identifiers(blank: str) -> None:
+    """Разрешает NULL вне области видимости и отклоняет пробельные идентификаторы даже у существующего потока."""
+    with closing(postgres.open_postgres(require_core=True)) as db:
+        db.execute(
+            "INSERT INTO thread_owners (client_id, thread_id, created_at) VALUES ('alice', %s, '2026-01-01')",
+            (blank,),
+        )
+        insert = """
+            INSERT INTO memory_entries (client_id, memory_id, scope, agent_id, thread_id, provenance, payload)
+            VALUES (%s, 'm', %s, %s, %s, %s, %s)
+        """
+        data = (_encrypted("memory_entries.provenance", "m"), _encrypted("memory_entries", "m"))
+        for values in (
+            (blank, "shared", None, None),
+            ("alice", "agent", blank, None),
+            ("alice", "thread", None, blank),
+        ):
+            with pytest.raises(CheckViolation):
+                db.execute(insert, (*values, *data))
+        db.execute(insert, ("alice", "shared", None, None, *data))
+
+
 def test_limit_lock_precedes_first_reservation() -> None:
     """Сериализует конкурентные резервы и отклоняет повтор одного ключа."""
     with closing(postgres.open_postgres(require_core=True)) as db, closing(postgres.open_postgres()) as other:
@@ -147,17 +170,22 @@ def test_reservation_is_final_and_bound_to_original_request(terminal: str) -> No
         insert = """
             INSERT INTO limit_reservations
                 (client_id, grant_id, bucket_id, reservation_id, idempotency_key, status, payload)
-            VALUES ('alice', 'g', 'day', %s, 'once', %s, %s)
+            VALUES ('alice', 'g', 'day', %s, %s, %s, %s)
         """
         payload = _encrypted("limit_reservations", "r")
+        for blank in ("\t", "\n"):
+            with pytest.raises(CheckViolation):
+                db.execute(insert, ("r", blank, "reserved", payload))
+            with pytest.raises(CheckViolation):
+                db.execute("UPDATE authority_grants SET agent_id=%s", (blank,))
         for key, status in (("r", terminal), (" ", "reserved"), ("\t", "reserved")):
             with pytest.raises(postgres.IntegrityError):
-                db.execute(insert, (key, status, payload))
+                db.execute(insert, (key, "once", status, payload))
         with pytest.raises(RuntimeError, match="откат"), db:
             db.lock_limit_bucket("alice", "g", "day")
-            db.execute(insert, ("r", "reserved", payload))
+            db.execute(insert, ("r", "once", "reserved", payload))
             raise RuntimeError("откат")
-        db.execute(insert, ("r", "reserved", payload))
+        db.execute(insert, ("r", "once", "reserved", payload))
         for mutation in ("reservation_id='other'", "idempotency_key='new'", "created_at=now() + interval '1 day'"):
             with pytest.raises(postgres.IntegrityError):
                 db.execute(f"UPDATE limit_reservations SET status=%s, {mutation}", (terminal,))
@@ -168,7 +196,7 @@ def test_reservation_is_final_and_bound_to_original_request(terminal: str) -> No
             with pytest.raises(postgres.IntegrityError):
                 db.execute("UPDATE limit_reservations SET status=%s", (status,))
         with pytest.raises(postgres.IntegrityError):
-            db.execute(insert, ("r2", "reserved", _encrypted("limit_reservations", "r2")))
+            db.execute(insert, ("r2", "once", "reserved", _encrypted("limit_reservations", "r2")))
         assert db.execute("SELECT status FROM limit_reservations").fetchone()[0] == terminal
 
 
@@ -187,6 +215,14 @@ def test_task_lease_and_outbox() -> None:
         """
         with pytest.raises(postgres.IntegrityError):
             db.execute(acquire, (0,))
+        for blank in ("\t", "\n"):
+            with pytest.raises(CheckViolation):
+                db.execute("UPDATE scheduled_tasks SET dedup_key=%s", (blank,))
+            with pytest.raises(CheckViolation):
+                db.execute(
+                    "UPDATE scheduled_tasks SET status='running', lease_owner=%s, lease_until=now(), fence=1",
+                    (blank,),
+                )
         db.execute(acquire, (1,))
         db.execute(
             """INSERT INTO task_events (client_id, event_id, task_id, fence, payload)
@@ -197,6 +233,9 @@ def test_task_lease_and_outbox() -> None:
         with pytest.raises(postgres.IntegrityError):
             db.execute(send, ("bob", _encrypted("outbox", "key", "bob")))
         db.execute(send, ("alice", _encrypted("outbox", "key")))
+        for blank in ("\t", "\n"):
+            with pytest.raises(CheckViolation):
+                db.execute("UPDATE outbox SET dedup_key=%s", (blank,))
         with pytest.raises(postgres.IntegrityError):
             db.execute(send, ("alice", _encrypted("outbox", "key")))
 
