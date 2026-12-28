@@ -6,6 +6,7 @@ from base64 import urlsafe_b64encode
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+import hmac
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -232,15 +233,27 @@ class ClaimedJobContext:
 
 
 def verify_claimed_job(db: Connection, context: ClaimedJobContext) -> None:
-    """Проверяет действующую аренду, владельца и поколение задачи в PostgreSQL."""
+    """Проверяет действующую аренду, владельца, поколение и отпечаток задачи в PostgreSQL."""
     if not db.core_available:
         raise OperationalError("Для проверки аренды задачи требуется схема версии 3.")
     row = db.execute(
-        """SELECT status, fence, lease_until, dedup_key FROM scheduled_tasks
-           WHERE client_id=%s AND task_id=%s""",
+        """SELECT st.status, st.fence, st.lease_until, st.dedup_key,
+                  jt.status AS job_status, jt.fingerprint AS job_fingerprint, jt.request_id AS job_request_id
+           FROM scheduled_tasks AS st
+           JOIN job_tasks AS jt ON jt.task_id = st.task_id
+           WHERE st.client_id=%s AND st.task_id=%s""",
         (context.owner, context.task_id),
     ).fetchone()
-    if row is None or row["dedup_key"] != context.request_digest or row["fence"] != context.fencing_generation:
+    if (
+        row is None
+        or row["dedup_key"] != context.request_digest
+        or row["fence"] != context.fencing_generation
+        or row["job_status"] != "running"
+    ):
+        raise EntitlementError("Контекст задачи не подтверждён в хранилище.")
+    if not hmac.compare_digest(bytes(row["job_request_id"]).hex(), context.request_digest):
+        raise EntitlementError("Контекст задачи не подтверждён в хранилище.")
+    if not hmac.compare_digest(bytes(row["job_fingerprint"]), bytes.fromhex(context.fingerprint)):
         raise EntitlementError("Контекст задачи не подтверждён в хранилище.")
     _require_lease(db, row)
 

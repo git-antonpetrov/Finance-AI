@@ -31,11 +31,23 @@ class StubModel:
         """Сохраняет ответ или сбой для тестового вызова."""
         self.reply = reply
         self.calls: list[tuple[str, str]] = []
+        self.structured_calls: list[tuple[str, str, dict[str, object]]] = []
         self.tracing: list[bool] = []
 
     def generate(self, instruction: str, message: str) -> str:
         """Регистрирует вход и возвращает или вызывает заданный объект."""
         self.calls.append((instruction, message))
+        self.tracing.append(tracing_is_enabled())
+        if isinstance(self.reply, ModelCallError):
+            raise self.reply
+        return self.reply
+
+    def generate_structured(
+        self, instruction: str, message: str, *, response_schema: dict[str, object]
+    ) -> str:
+        """Регистрирует структурированный вызов модели и возвращает заданный объект."""
+        self.calls.append((instruction, message))
+        self.structured_calls.append((instruction, message, response_schema))
         self.tracing.append(tracing_is_enabled())
         if isinstance(self.reply, ModelCallError):
             raise self.reply
@@ -405,6 +417,11 @@ def _seed_entitlement_and_job(
             save_trusted_entitlements(db, cipher, client_id, settings)
         payload = cipher.encrypt_bytes(b"{}", table="scheduled_tasks", row_key=tid, client_id=client_id)
         db.execute(
+            """INSERT INTO job_tasks (task_id, thread_id, owner, request_id, fingerprint, status, payload)
+               VALUES (%s, %s, %s, %s, %s, 'running', NULL)""",
+            (tid, f"seed-{tid}", client_id.encode("utf-8"), bytes.fromhex(req), bytes.fromhex(fp)),
+        )
+        db.execute(
             """INSERT INTO scheduled_tasks
                (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
                VALUES (%s, %s, %s, clock_timestamp(), 'running', 'test-worker',
@@ -580,11 +597,12 @@ def test_executor_denies_missing_and_spoofed_job_context(
             client_id="alice", thread_id="t1", message="Дай совет",
             approved=None, operation_id=None, draft_hash=None,
         )
-    # Подмена поколения, владельца или несуществующей задачи запрещена.
+    # Подмена поколения, владельца, отпечатка или несуществующей задачи запрещена.
     for bad_ctx in (
         {**valid_ctx, "fencing_generation": 2},
         {**valid_ctx, "owner": "bob"},
         {**valid_ctx, "task_id": "missing-task"},
+        {**valid_ctx, "fingerprint": (b"\x22" * 32).hex()},
         {"owner": "alice"},
     ):
         with pytest.raises(PermissionError):
@@ -608,6 +626,7 @@ def test_executor_denies_missing_and_spoofed_job_context(
     monkeypatch.setattr(cli, "_read_message", lambda: "Дай совет")
     assert cli.main() == 2
     assert len(model.calls) == 0
+    assert model.structured_calls == []
 
 
 def test_missing_migration_004_disables_consultations_and_keeps_basic_analytics(
@@ -653,6 +672,7 @@ def test_missing_migration_004_disables_consultations_and_keeps_basic_analytics(
     assert analytics["route"] == "analytics"
     assert analytics["analytics_data"]["totals_by_currency"]["RUB"]["total"] == "120.00"
     assert len(model.calls) == 0
+    assert model.structured_calls == []
 
 
 def test_exhausted_free_user_gets_basic_analytics_and_zero_sixth_model_call(
@@ -701,3 +721,139 @@ def test_exhausted_free_user_gets_basic_analytics_and_zero_sixth_model_call(
     assert analytics["status"] == "analytics_read"
     assert analytics["analytics_data"]["totals_by_currency"]["RUB"]["total"] == "75.00"
     assert len(model.calls) == 5
+    assert model.structured_calls == []
+
+
+def test_granular_write_action_authorization_and_post_draft_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет пооперационные права на запись, запрет неизвестных действий и отзыв после черновика."""
+    from src.common.wire.connector import ExternalTool, WireResult
+
+    def _write_tool(tool_id: str, domain: str = "bank") -> ExternalTool:
+        schema = {
+            "type": "object",
+            "properties": {"amount": {"type": "string", "minLength": 1, "maxLength": 32}},
+            "required": ["amount"],
+            "additionalProperties": False,
+        }
+        return ExternalTool(
+            tool_id=tool_id,
+            domain=domain,
+            version=1,
+            description=f"Write {tool_id}",
+            effect="write",
+            input_schema=schema,
+            output_schema=schema,
+            connection_id="conn-1",
+            provider_id="prov-1",
+            supports_status=True,
+            supports_cancel=False,
+            enabled=True,
+            owners=["alice"],
+            kind="api",
+            digest="a" * 64,
+        )
+
+    class _RecordingGateway:
+        def __init__(self, tools: dict[str, ExternalTool]) -> None:
+            self._tools = tools
+            self.calls: list[tuple[str, str]] = []
+
+        def available(self, client_id: str) -> dict[str, ExternalTool]:
+            return dict(self._tools)
+
+        def call(self, tool: ExternalTool, **kwargs: object) -> WireResult:
+            self.calls.append((tool.tool_id, str(kwargs.get("method", "execute"))))
+            return WireResult(
+                operation_id=str(kwargs["operation_id"]),
+                status="succeeded",
+                data={"amount": "100"},
+            )
+
+    db_path = tmp_path / "granular.db"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
+    monkeypatch.setenv("VERTEX_PROJECT", "unit-test")
+    monkeypatch.setattr(execution.RagReportingClient, "from_env", lambda: None)
+
+    tools = {
+        "bank.transfer_self": _write_tool("bank.transfer_self", "bank"),
+        "bank.payment": _write_tool("bank.payment", "bank"),
+        "bank.custom_write": _write_tool("bank.custom_write", "bank"),
+    }
+    gateway = _RecordingGateway(tools)
+    monkeypatch.setattr(execution.ExternalGateway, "from_env", lambda: gateway)
+
+    # (a) Смешанные права: transfer_self разрешён, payment запрещён в том же домене.
+    ctx_pay = _seed_entitlement_and_job(
+        db_path, "alice", tier="Pro", version=1, modes={"transfer_self": "manual", "payment": "disabled"}
+    )
+    model_pay = StubModel(json.dumps({
+        "route": "external", "tool_id": "bank.payment", "arguments": {"amount": "100"},
+    }))
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model_pay)
+    denied_pay = execution.execute(
+        client_id="alice", thread_id="t-pay", message="Оплати 100",
+        approved=None, operation_id=None, draft_hash=None, job_context=ctx_pay,
+    )
+    assert denied_pay["status"] == "branch_unavailable"
+    assert gateway.calls == []
+
+    # (b) Незарегистрированное действие записи отклоняется fail-closed даже при включённых прочих действиях.
+    ctx_unmapped = _seed_entitlement_and_job(db_path, "alice", tier="Pro", version=0)
+    model_unmapped = StubModel(json.dumps({
+        "route": "external", "tool_id": "bank.custom_write", "arguments": {"amount": "100"},
+    }))
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model_unmapped)
+    denied_unmapped = execution.execute(
+        client_id="alice", thread_id="t-unmapped", message="Выполни особое действие",
+        approved=None, operation_id=None, draft_hash=None, job_context=ctx_unmapped,
+    )
+    assert denied_unmapped["status"] == "branch_unavailable"
+    assert gateway.calls == []
+
+    # (c) Отзыв права после создания черновика: черновик transfer_self создан, затем transfer_self отключён,
+    # а payment включён — подтверждение transfer_self обязано отклониться без вызова шлюза.
+    ctx_draft = _seed_entitlement_and_job(db_path, "alice", tier="Pro", version=0)
+    model_draft = StubModel(json.dumps({
+        "route": "external", "tool_id": "bank.transfer_self", "arguments": {"amount": "100"},
+    }))
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model_draft)
+    drafted = execution.execute(
+        client_id="alice", thread_id="t-revoke", message="Переведи себе 100",
+        approved=None, operation_id=None, draft_hash=None, job_context=ctx_draft,
+    )
+    assert drafted["status"] == "awaiting_confirmation"
+    op_id = drafted["confirmation"]["operation_id"]
+    draft_hash = drafted["confirmation"]["draft_hash"]
+    assert gateway.calls == []
+
+    ctx_revoked = _seed_entitlement_and_job(
+        db_path, "alice", tier="Pro", version=2, modes={"transfer_self": "disabled", "payment": "manual"}
+    )
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t-revoke", message=None,
+            approved=True, operation_id=op_id, draft_hash=draft_hash, job_context=ctx_revoked,
+        )
+    assert gateway.calls == []
+
+    # Подделка отпечатка при resume также блокирует исполнение до вызова шлюза.
+    ctx_enabled = _seed_entitlement_and_job(
+        db_path, "alice", tier="Pro", version=3, modes={"transfer_self": "manual", "payment": "disabled"}
+    )
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t-revoke", message=None,
+            approved=True, operation_id=op_id, draft_hash=draft_hash,
+            job_context={**ctx_enabled, "fingerprint": (b"\x99" * 32).hex()},
+        )
+    assert gateway.calls == []
+
+    # Повторное подтверждение с действующим правом и валидным контекстом исполняется.
+    completed = execution.execute(
+        client_id="alice", thread_id="t-revoke", message=None,
+        approved=True, operation_id=op_id, draft_hash=draft_hash, job_context=ctx_enabled,
+    )
+    assert completed["status"] == "operation_completed"
+    assert gateway.calls == [("bank.transfer_self", "execute")]

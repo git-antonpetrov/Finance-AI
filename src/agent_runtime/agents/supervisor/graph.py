@@ -126,17 +126,31 @@ _BRANCH_NAMES: dict[Route, str] = {
 
 _MODEL_ERROR_MESSAGE = "Не удалось обработать запрос с помощью модели."
 
-_DOMAIN_ACTIONS: dict[str, tuple[str, ...]] = {
-    "bank": ("transfer_self", "transfer_third_party", "payment", "balance_distribution"),
-    "digital": ("transfer_self", "transfer_third_party", "payment", "balance_distribution"),
-    "invest": ("investment",),
+_DOMAIN_ACTIONS: dict[str, frozenset[str]] = {
+    "bank": frozenset({"transfer_self", "transfer_third_party", "payment", "balance_distribution"}),
+    "digital": frozenset({"transfer_self", "transfer_third_party", "payment", "balance_distribution"}),
+    "invest": frozenset({"investment"}),
 }
 
 
-def _allows_write(settings: Entitlements, domain: str | None = None) -> bool:
-    """Проверяет, разрешено ли финансовое исполнение для домена в действующем снимке тарифа."""
-    candidates = _DOMAIN_ACTIONS.get(domain, tuple(ACTIONS.actions)) if domain else tuple(ACTIONS.actions)
-    return any(execution_mode(settings, action) != "disabled" for action in candidates)
+def _resolve_write_action(tool_id: str | None, domain: str | None) -> str | None:
+    """Связывает инструмент записи с каноническим действием реестра и его доменом."""
+    if not isinstance(tool_id, str) or not isinstance(domain, str):
+        return None
+    allowed_for_domain = _DOMAIN_ACTIONS.get(domain)
+    if not allowed_for_domain:
+        return None
+    candidate = tool_id.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+    if candidate in ACTIONS.actions and candidate in allowed_for_domain:
+        return candidate
+    return None
+
+
+def _allows_write_action(settings: Entitlements, action: str | None) -> bool:
+    """Проверяет разрешение конкретного канонического действия в действующем снимке тарифа."""
+    if action is None:
+        return False
+    return execution_mode(settings, action) != "disabled"
 
 
 class EntitlementGuard:
@@ -322,6 +336,7 @@ class Supervisor:
         *,
         suggest_topic: Callable[[str], None] | None = None,
         analytics_runtime: AnalyticsRuntime | None = None,
+        local_analytics_runtime: AnalyticsRuntime | None = None,
         dynamic_runtime: DynamicRuntime | None = None,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         thread_owner_store: ThreadOwnerStore | None = None,
@@ -374,6 +389,24 @@ class Supervisor:
             binder_fn = getattr(self._analytics, "bind_privacy_engine", None)
             if callable(binder_fn):
                 binder_fn(self._privacy_engine)
+
+        self._local_analytics: AnalyticsRuntime | None = None
+        if local_analytics_runtime is not None:
+            self._local_analytics = local_analytics_runtime
+            if getattr(self._local_analytics, "_privacy_engine", None) is None:
+                binder_fn = getattr(self._local_analytics, "bind_privacy_engine", None)
+                if callable(binder_fn):
+                    binder_fn(self._privacy_engine)
+        elif self._analytics is not None:
+            if getattr(self._analytics, "_model", None) is None:
+                self._local_analytics = self._analytics
+            elif isinstance(self._analytics, AnalyticsRuntime):
+                self._local_analytics = AnalyticsRuntime(
+                    self._analytics._store,
+                    None,
+                    clock=self._analytics._clock,
+                    privacy_engine=self._privacy_engine,
+                )
 
         self._thread_locks_guard = threading.Lock()
         self._thread_locks: dict[str, tuple[threading.RLock, int]] = {}
@@ -587,7 +620,9 @@ class Supervisor:
                     if self._analytics is not None and client_id is not None and self._analytics.can_continue(
                         safe_message, client_id=client_id, thread_id=thread_id,
                     ):
-                        result = self._run_analytics(safe_message, client_id=client_id, thread_id=thread_id)
+                        result = self._run_analytics(
+                            safe_message, client_id=client_id, thread_id=thread_id, local_only=True
+                        )
                         return replace(result, knowledge_data=session.evidence) if session else result
 
                     catalog = self._dynamic.available(client_id) if client_id and self._dynamic else {}
@@ -597,7 +632,9 @@ class Supervisor:
                         else AnalyticsRuntime.matches_multidomain_summary(safe_message)
                     )
                     if summary and not any(tool.domain == "analytics" for tool in catalog.values()):
-                        result = self._run_analytics(safe_message, client_id=client_id, thread_id=thread_id)
+                        result = self._run_analytics(
+                            safe_message, client_id=client_id, thread_id=thread_id, local_only=True
+                        )
                         return replace(result, knowledge_data=session.evidence) if session else result
 
                     entitlements: Entitlements | None = None
@@ -615,7 +652,9 @@ class Supervisor:
                         if is_basic_analytics and (
                             entitlements is None or not permits_activity(entitlements, "requested_planning")
                         ):
-                            result = self._run_analytics(safe_message, client_id=client_id, thread_id=thread_id)
+                            result = self._run_analytics(
+                                safe_message, client_id=client_id, thread_id=thread_id, local_only=True
+                            )
                             return replace(result, knowledge_data=session.evidence) if session else result
                         if not schema_v4:
                             return SupervisorResult(
@@ -707,17 +746,15 @@ class Supervisor:
                                 thread_id=thread_id,
                                 message="Внешний инструмент недоступен.",
                             )
-                        if (
-                            tool.effect == "write"
-                            and entitlements is not None
-                            and not _allows_write(entitlements, tool.domain)
-                        ):
-                            return SupervisorResult(
-                                status="branch_unavailable",
-                                route="external",
-                                thread_id=thread_id,
-                                message="Финансовое исполнение недоступно на текущем тарифе.",
-                            )
+                        if tool.effect == "write" and entitlements is not None:
+                            action = _resolve_write_action(tool.tool_id, tool.domain)
+                            if not _allows_write_action(entitlements, action):
+                                return SupervisorResult(
+                                    status="branch_unavailable",
+                                    route="external",
+                                    thread_id=thread_id,
+                                    message="Финансовое исполнение недоступно на текущем тарифе.",
+                                )
                         outcome = self._dynamic.run(
                             tool,
                             principal=dialog_principal,
@@ -801,10 +838,11 @@ class Supervisor:
         )
 
     def _run_analytics(
-        self, message: str, *, client_id: str | None, thread_id: str
+        self, message: str, *, client_id: str | None, thread_id: str, local_only: bool = False
     ) -> SupervisorResult:
         """Выполняет чтение аналитики и сохраняет итог в checkpointer."""
-        if self._analytics is None:
+        runtime = self._local_analytics if local_only else self._analytics
+        if runtime is None:
             result_payload = _branch_unavailable_output("analytics")["result_payload"]
             if isinstance(result_payload, dict):
                 self._sync_branch_checkpoint(
@@ -838,7 +876,7 @@ class Supervisor:
                 message="Для аналитики нужен доверенный идентификатор клиента.",
                 thread_id=thread_id,
             )
-        outcome = self._analytics.run(message, client_id=client_id, thread_id=thread_id)
+        outcome = runtime.run(message, client_id=client_id, thread_id=thread_id)
         result_payload = _analytics_payload(outcome)
         self._sync_branch_checkpoint(
             thread_id=thread_id,
@@ -881,11 +919,11 @@ class Supervisor:
         clean_op_id = validate_identifier(operation_id, field_name="operation_id") if operation_id is not None else None
         clean_hash = _validate_optional_hash(draft_hash)
 
+        entitlements: Entitlements | None = None
         if self._entitlement_guard is not None:
             schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
-            if approved:
-                if not schema_v4 or entitlements is None or not _allows_write(entitlements):
-                    raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            if approved and (not schema_v4 or entitlements is None):
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
             if schema_v4:
                 self._entitlement_guard.verify_context(clean_client_id, job_context)
 
@@ -893,6 +931,22 @@ class Supervisor:
         with self._acquire_thread_lock(clean_thread_id):
             if self._dynamic is not None and clean_op_id is not None:
                 principal = self._dialog_principal(clean_client_id, clean_thread_id)
+                if approved and self._entitlement_guard is not None:
+                    reader = getattr(self._dynamic, "_read", None)
+                    if not callable(reader):
+                        raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+                    saved = reader(clean_op_id, principal)
+                    if saved is not None:
+                        draft = saved[0].get("draft") if isinstance(saved[0], Mapping) else None
+                        tool_id = draft.get("tool_id") if isinstance(draft, Mapping) else None
+                        domain = draft.get("domain") if isinstance(draft, Mapping) else None
+                        action = _resolve_write_action(tool_id, domain)
+                        if entitlements is None or not _allows_write_action(entitlements, action):
+                            raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+                    elif entitlements is None or not any(
+                        _allows_write_action(entitlements, act) for act in ACTIONS.actions
+                    ):
+                        raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
                 outcome = self._dynamic.resume(
                     clean_op_id,
                     principal=principal,
@@ -901,6 +955,11 @@ class Supervisor:
                 )
                 if outcome is not None:
                     return SupervisorResult(route="external", thread_id=clean_thread_id, **outcome)
+            elif approved and self._entitlement_guard is not None:
+                if entitlements is None or not any(
+                    _allows_write_action(entitlements, act) for act in ACTIONS.actions
+                ):
+                    raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
 
             snapshot = self._graph.get_state(config)
             if not snapshot.values and snapshot.created_at is None:

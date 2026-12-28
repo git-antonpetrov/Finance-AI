@@ -119,6 +119,12 @@ def _seed_claimed_pro(client_id: str, *, tier: str = "Pro") -> dict[str, Any]:
             save_trusted_entitlements(db, cipher, client_id, settings)
         payload = cipher.encrypt_bytes(b"{}", table="scheduled_tasks", row_key=task_id, client_id=client_id)
         db.execute(
+            """INSERT INTO job_tasks (task_id, thread_id, owner, request_id, fingerprint, status, payload)
+               VALUES (%s, %s, %s, %s, %s, 'running', NULL)""",
+            (task_id, f"plan-{task_id}", client_id.encode("utf-8"), bytes.fromhex(request_digest),
+             bytes.fromhex(fingerprint)),
+        )
+        db.execute(
             """INSERT INTO scheduled_tasks
                (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
                VALUES (%s, %s, %s, clock_timestamp(), 'running', 'plan-test',

@@ -268,13 +268,23 @@ def _open_supervisor(
     checkpointer, thread_owner_store = _open_state_stores(stores, state_cipher=state_cipher)
     analytics_store = None if decision else _open_analytics_store(stores, state_cipher=state_cipher)
     bounded = _BoundedModel(model) if isinstance(model, AnalyticsModel) else model
+    has_snapshots = analytics_store is not None and analytics_store.has_any_snapshot()
     analytics_runtime = (
         AnalyticsRuntime(
             analytics_store,
             bounded if isinstance(bounded, AnalyticsModel) else None,
             privacy_engine=privacy_engine,
         )
-        if analytics_store is not None and analytics_store.has_any_snapshot()
+        if has_snapshots
+        else None
+    )
+    local_analytics_runtime = (
+        AnalyticsRuntime(
+            analytics_store,
+            None,
+            privacy_engine=privacy_engine,
+        )
+        if has_snapshots
         else None
     )
     entitlement_guard = EntitlementGuard(raw_path, state_cipher, job_context=job_context)
@@ -284,6 +294,7 @@ def _open_supervisor(
         dynamic_runtime=dynamic,
         suggest_topic=reporting.suggest_topic if reporting else None,
         analytics_runtime=analytics_runtime,
+        local_analytics_runtime=local_analytics_runtime,
         checkpointer=checkpointer,
         thread_owner_store=thread_owner_store,
         privacy_engine=privacy_engine,

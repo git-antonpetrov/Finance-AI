@@ -176,12 +176,18 @@ class Jobs:
             self._fence_running_tasks()
 
     def _fence_running_tasks(self) -> None:
-        """Повышает поколение прерванных задач и освобождает резервы в исходных сутках."""
+        """Повышает поколение только прерванных задач очереди и освобождает резервы в исходных сутках."""
         fenced = self._db.execute(
-            """UPDATE scheduled_tasks
+            """UPDATE scheduled_tasks AS st
                SET status='failed', lease_owner=NULL, lease_until=NULL, fence=fence + 1
-               WHERE status='running'
-               RETURNING client_id, task_id, fence"""
+               WHERE st.status='running'
+                 AND EXISTS (
+                     SELECT 1 FROM job_tasks AS jt
+                     WHERE jt.task_id = st.task_id
+                       AND jt.status = 'interrupted'
+                       AND st.dedup_key = encode(jt.request_id, 'hex')
+                 )
+               RETURNING st.client_id, st.task_id, st.fence"""
         ).fetchall()
         if not self._db.entitlements_available:
             return
@@ -506,6 +512,36 @@ class Jobs:
                     status != "interrupted"
                     and task_row["lease_until"] <= self._db.execute("SELECT clock_timestamp()").fetchone()[0]
                 ):
+                    updated = self._db.execute(
+                        """UPDATE job_tasks SET status='interrupted', error='lease_expired', payload=NULL
+                           WHERE task_id=%s AND owner=%s AND status='running'""",
+                        (row["task_id"], row["owner"]),
+                    )
+                    if updated.rowcount != 1:
+                        return False
+                    has_reservation = (
+                        self._db.entitlements_available
+                        and self._db.execute(
+                            """SELECT 1 FROM consultation_reservations
+                               WHERE client_id=%s AND request_id=%s AND status='reserved'""",
+                            (job_context.owner, job_context.request_digest),
+                        ).fetchone()
+                        is not None
+                    )
+                    fenced = self._db.execute(
+                        """UPDATE scheduled_tasks
+                           SET status='failed', lease_owner=NULL, lease_until=NULL, fence=fence + 1
+                           WHERE client_id=%s AND task_id=%s AND status='running' AND fence=%s
+                           RETURNING fence""",
+                        (job_context.owner, job_context.task_id, job_context.fencing_generation),
+                    ).fetchone()
+                    if has_reservation and fenced is not None:
+                        finalize_consultation(
+                            self._db,
+                            replace(job_context.to_consultation(), fence=int(fenced["fence"])),
+                            delivered=False,
+                        )
+                    self._total.record("interrupted", duration)
                     return False
                 updated = self._db.execute(
                     """UPDATE job_tasks SET status=%s, error=%s, payload=%s

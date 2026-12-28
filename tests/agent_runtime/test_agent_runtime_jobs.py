@@ -284,6 +284,11 @@ def test_jobs_atomic_commit_rollover_crash_and_stale_fencing(
         old_fp = b"\x33" * 32
         sched_payload = cipher.encrypt_bytes(b"{}", table="scheduled_tasks", row_key=old_tid, client_id="client")
         db.execute(
+            """INSERT INTO job_tasks (task_id, thread_id, owner, request_id, fingerprint, status, payload)
+               VALUES (%s, %s, %s, %s, %s, 'running', NULL)""",
+            (old_tid, thread, b"\x44" * 32, bytes.fromhex(old_req), old_fp),
+        )
+        db.execute(
             """INSERT INTO scheduled_tasks
                (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
                VALUES ('client', %s, %s, clock_timestamp(), 'running', 'crashed',
@@ -325,3 +330,144 @@ def test_jobs_atomic_commit_rollover_crash_and_stale_fencing(
                 (yesterday, 0, 0),
                 (day, 0, 1),
             ]
+
+
+def _reserve_then_sleep_and_reply(**params: Any) -> dict[str, Any]:
+    """Резервирует квоту, ждёт истечения аренды и пытается вернуть ответ."""
+    from contextlib import closing
+
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.entitlements import ClaimedJobContext, reserve_free_consultation
+
+    pg_support.use_worker_state()
+    ctx = ClaimedJobContext.from_wire(params["job_context"])
+    cipher = postgres.resolve_state_cipher(postgres.state_locator())
+    with closing(postgres.open_postgres(postgres.state_locator(), require_entitlements=True)) as db, db:
+        res = reserve_free_consultation(db, cipher, ctx.to_consultation())
+        assert res.acquired
+    if params["message"] == "expire-lease":
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with closing(postgres.open_postgres(postgres.state_locator(), require_entitlements=True)) as db:
+                expired = db.execute(
+                    "SELECT lease_until <= clock_timestamp() FROM scheduled_tasks WHERE task_id=%s",
+                    (ctx.task_id,),
+                ).fetchone()
+                if expired and expired[0]:
+                    break
+            time.sleep(0.05)
+    return {"status": "answer", "route": "answer", "message": "Устаревший ответ."}
+
+
+def test_jobs_live_lease_expiry_reconciles_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Живое истечение аренды отклоняет устаревший результат, разблокирует диалог и освобождает резерв."""
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.entitlements import (
+        ClaimedJobContext,
+        Entitlements,
+        save_trusted_entitlements,
+    )
+
+    path = tmp_path / "live_expiry"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(path))
+    cipher = postgres.resolve_state_cipher(path)
+    with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+        save_trusted_entitlements(
+            db, cipher, "client", Entitlements("s1", 1, datetime(2099, 1, 1, tzinfo=UTC), "Free", {})
+        )
+
+    with closing(Jobs(str(path), _reserve_then_sleep_and_reply, workers=1, timeout=15)) as jobs:
+        jobs.start()
+        thread = jobs.create("client", "t-exp")["thread_id"]
+        task_id = jobs.submit("client", "r-exp", thread, message="expire-lease")["task_id"]
+        _wait(jobs, task_id, "running")
+
+        # Ждём появления резерва, затем принудительно истекаем аренду в PostgreSQL без рестарта очереди.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with closing(pg_support.connect(path)) as db:
+                reserved = db.execute(
+                    "SELECT status FROM consultation_reservations WHERE task_id=%s", (task_id,)
+                ).fetchone()
+                if reserved and reserved["status"] == "reserved":
+                    break
+            time.sleep(0.02)
+        with closing(pg_support.connect(path)) as db, db:
+            db.execute(
+                "UPDATE scheduled_tasks SET lease_until = clock_timestamp() - interval '1 second' WHERE task_id=%s",
+                (task_id,),
+            )
+
+        reconciled = _wait(jobs, task_id, "interrupted")
+        assert reconciled["error"] == "lease_expired"
+        assert reconciled["result"] is None
+        with closing(pg_support.connect(path)) as db:
+            sched = db.execute("SELECT status, fence FROM scheduled_tasks WHERE task_id=%s", (task_id,)).fetchone()
+            assert sched["status"] == "failed" and sched["fence"] == 2
+            res_row = db.execute(
+                "SELECT status FROM consultation_reservations WHERE task_id=%s", (task_id,)
+            ).fetchone()
+            assert res_row["status"] == "released"
+            assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 0)
+
+        # Диалог разблокирован: новое сообщение в том же потоке принимается и успешно завершается.
+        follow_up = jobs.submit("client", "r-after", thread, message="fresh")["task_id"]
+        done = _wait(jobs, follow_up, "succeeded")
+        assert done["result"]["status"] == "answer"
+        with closing(pg_support.connect(path)) as db:
+            assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 1)
+
+        # Более новое поколение задачи не затрагивается устаревшим вызовом _commit_outcome.
+        with closing(pg_support.connect(path)) as db, db:
+            db.execute(
+                """UPDATE scheduled_tasks
+                   SET status='running', lease_owner='newer', lease_until=clock_timestamp() + interval '1 hour',
+                       fence=3
+                   WHERE task_id=%s""",
+                (task_id,),
+            )
+        stale_row = {"task_id": task_id, "owner": jobs._digest("owner", "client")}
+        stale_ctx = ClaimedJobContext("client", task_id, "bb" * 32, (b"\x11" * 32).hex(), 1)
+        with jobs._condition:
+            assert jobs._commit_outcome(
+                stale_row, stale_ctx, "succeeded", None, None, {"status": "answer"}, 0.1, "answer"
+            ) is False
+        with closing(pg_support.connect(path)) as db:
+            sched = db.execute("SELECT status, fence FROM scheduled_tasks WHERE task_id=%s", (task_id,)).fetchone()
+            assert sched["status"] == "running" and sched["fence"] == 3
+
+
+def test_jobs_startup_recovery_preserves_unrelated_scheduled_tasks(tmp_path: Path) -> None:
+    """Восстановление очереди при старте не затрагивает чужие строки scheduled_tasks без job_tasks."""
+    from contextlib import closing
+
+    from src.agent_runtime.storage import postgres
+
+    path = tmp_path / "unrelated_sched"
+    cipher = postgres.resolve_state_cipher(path)
+    with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+        payload = cipher.encrypt_bytes(
+            b'{"kind":"monitor"}', table="scheduled_tasks", row_key="ext-monitor-1", client_id="alice"
+        )
+        db.execute(
+            """INSERT INTO scheduled_tasks
+               (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
+               VALUES ('alice', 'ext-monitor-1', 'ext-dedup-1', clock_timestamp(), 'running', 'monitor-worker',
+                       clock_timestamp() + interval '1 hour', 1, %s)""",
+            (payload,),
+        )
+    with _running(path) as jobs:
+        assert jobs.healthy()
+        with closing(pg_support.connect(path)) as db:
+            row = db.execute(
+                "SELECT status, lease_owner, lease_until, fence FROM scheduled_tasks WHERE task_id='ext-monitor-1'"
+            ).fetchone()
+            assert row["status"] == "running"
+            assert row["lease_owner"] == "monitor-worker"
+            assert row["lease_until"] is not None
+            assert row["fence"] == 1

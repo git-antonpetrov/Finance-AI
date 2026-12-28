@@ -289,8 +289,10 @@ def test_concurrent_sync_and_request_binding() -> None:
 
 
 def test_claimed_job_context_validation_and_verification() -> None:
-    """Проверяет строгий разбор контекста задачи и сверку аренды и поколения в PostgreSQL."""
-    valid = ClaimedJobContext("alice", "task", "request", bytes(32).hex(), 1)
+    """Проверяет строгий разбор контекста задачи и сверку аренды, поколения и отпечатка в PostgreSQL."""
+    req_hex = (b"\x22" * 32).hex()
+    fp_hex = (b"\x11" * 32).hex()
+    valid = ClaimedJobContext("alice", "task", req_hex, fp_hex, 1)
     assert ClaimedJobContext.from_wire(valid.to_wire()) == valid
     for broken in (
         {"owner": "alice"},
@@ -303,12 +305,23 @@ def test_claimed_job_context_validation_and_verification() -> None:
         with pytest.raises(EntitlementError):
             ClaimedJobContext.from_wire(broken)
     with closing(postgres.open_postgres(require_entitlements=True)) as db, db:
-        _seed(db)
+        _seed(db, replace(REQUEST, request_id=req_hex, fingerprint=bytes.fromhex(fp_hex)))
+        db.execute(
+            """INSERT INTO job_tasks (task_id, thread_id, owner, request_id, fingerprint, status, payload)
+               VALUES (%s, 'thread-1', %s, %s, %s, 'running', NULL)""",
+            ("task", b"\xaa" * 32, bytes.fromhex(req_hex), bytes.fromhex(fp_hex)),
+        )
         verify_claimed_job(db, valid)
         with pytest.raises(EntitlementError):
             verify_claimed_job(db, replace(valid, fencing_generation=2))
         with pytest.raises(EntitlementError):
-            verify_claimed_job(db, replace(valid, request_digest="other"))
+            verify_claimed_job(db, replace(valid, request_digest=(b"\x33" * 32).hex()))
+        with pytest.raises(EntitlementError):
+            verify_claimed_job(db, replace(valid, fingerprint=(b"\x99" * 32).hex()))
+        db.execute("UPDATE job_tasks SET status='queued' WHERE task_id='task'")
+        with pytest.raises(EntitlementError):
+            verify_claimed_job(db, valid)
+        db.execute("UPDATE job_tasks SET status='running' WHERE task_id='task'")
         db.execute("UPDATE scheduled_tasks SET lease_until=clock_timestamp()-interval '1 minute'")
         with pytest.raises(EntitlementError):
             verify_claimed_job(db, valid)
