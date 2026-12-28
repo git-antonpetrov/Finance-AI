@@ -118,7 +118,7 @@ ALTER ROLE runtime_app IN DATABASE runtime_db SET search_path TO
 CREATE TABLE IF NOT EXISTS security.schema_migrations (version int PRIMARY KEY);
 DO $$
 BEGIN
-    IF EXISTS (SELECT FROM security.schema_migrations WHERE version NOT IN (1, 2, 3))
+    IF EXISTS (SELECT FROM security.schema_migrations WHERE version NOT IN (1, 2, 3, 4))
        OR (SELECT count(*) <> coalesce(max(version), 0) FROM security.schema_migrations) THEN
         RAISE EXCEPTION 'Несовместимая версия схемы runtime_db';
     END IF;
@@ -138,6 +138,11 @@ SELECT NOT EXISTS (SELECT FROM security.schema_migrations WHERE version = 3) AS 
 \if :apply_core
 \i /runtime-migrations/003_core.sql
 INSERT INTO security.schema_migrations(version) VALUES (3);
+\endif
+SELECT NOT EXISTS (SELECT FROM security.schema_migrations WHERE version = 4) AS apply_entitlements \gset
+\if :apply_entitlements
+\i /runtime-migrations/004_entitlements.sql
+INSERT INTO security.schema_migrations(version) VALUES (4);
 \endif
 
 REVOKE ALL ON SCHEMA
@@ -162,6 +167,10 @@ REVOKE UPDATE ON operations.limit_reservations FROM runtime_app;
 GRANT UPDATE (status) ON operations.limit_reservations TO runtime_app;
 REVOKE UPDATE, DELETE ON conversations.plan_versions, operations.decision_records,
     jobs.task_events, analytics.usage_records FROM runtime_app;
+REVOKE UPDATE, DELETE ON operations.entitlement_versions, analytics.consultation_counters,
+    analytics.consultation_reservations FROM runtime_app;
+GRANT UPDATE (reserved, consumed) ON analytics.consultation_counters TO runtime_app;
+GRANT UPDATE (fence, status) ON analytics.consultation_reservations TO runtime_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA
     conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
     TO runtime_app;

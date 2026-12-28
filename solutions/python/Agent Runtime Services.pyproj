@@ -235,6 +235,9 @@
     <Compile Include="..\..\src\agent_runtime\storage\checkpointer.py">
       <Link>Storage\checkpointer.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\entitlements.py">
+      <Link>Storage\entitlements.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\storage\postgres.py">
       <Link>Storage\postgres.py</Link>
     </Compile>

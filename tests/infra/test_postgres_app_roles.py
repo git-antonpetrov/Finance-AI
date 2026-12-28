@@ -59,11 +59,12 @@ def test_migration_privileges_and_password_handling() -> None:
     assert "REVOKE INSERT, UPDATE, DELETE ON security.schema_migrations FROM runtime_app" in sql
     assert "REVOKE UPDATE, DELETE ON security.sqlite_imports FROM runtime_app" in sql
     runtime = sql.split("\\connect runtime_db", 1)[1]
-    assert "version NOT IN (1, 2, 3)" in runtime
+    assert "version NOT IN (1, 2, 3, 4)" in runtime
     assert "count(*) <> coalesce(max(version), 0)" in runtime
     assert runtime.count("COMMIT;") == 1
     previous = runtime.index("BEGIN;")
-    for version, filename in enumerate(("001_initial.sql", "002_domains.sql", "003_core.sql"), 1):
+    files = ("001_initial.sql", "002_domains.sql", "003_core.sql", "004_entitlements.sql")
+    for version, filename in enumerate(files, 1):
         guard = runtime.index(f"WHERE version = {version}) AS apply_")
         migration = runtime.index(f"\\i /runtime-migrations/{filename}")
         marker = runtime.index(f"INSERT INTO security.schema_migrations(version) VALUES ({version});")
@@ -74,7 +75,10 @@ def test_migration_privileges_and_password_handling() -> None:
         "REVOKE UPDATE, DELETE ON conversations.plan_versions, operations.decision_records,\n"
         "    jobs.task_events, analytics.usage_records FROM runtime_app;"
     )
-    assert previous < grant < revoke < runtime.index("COMMIT;")
+    restrictions = runtime.index("REVOKE UPDATE, DELETE ON operations.entitlement_versions")
+    counters = runtime.index("GRANT UPDATE (reserved, consumed) ON analytics.consultation_counters TO runtime_app")
+    reservations = runtime.index("GRANT UPDATE (fence, status) ON analytics.consultation_reservations TO runtime_app")
+    assert previous < grant < revoke < restrictions < counters < reservations < runtime.index("COMMIT;")
     assert "ALTER ROLE %I NOLOGIN" in sql
     assert "ALTER TABLE public.%I OWNER TO admin_app" in sql
     assert "relname IN ('agent_requests','audit_logs','system_settings')" in sql

@@ -58,8 +58,10 @@ class Connection:
     """Сессия с автокоммитом отдельных запросов и явными границами транзакций."""
 
     def __init__(self, raw: psycopg2.extensions.connection) -> None:
+        """Подготавливает сеанс до проверки доступных миграций."""
         self._raw = raw
         self.core_available = False
+        self.entitlements_available = False
         raw.autocommit = True
         binary = new_type(
             (17,), "BYTES", lambda value, cur: bytes(psycopg2.BINARY(value, cur)) if value is not None else None
@@ -172,17 +174,24 @@ def _check_legacy(db: Connection) -> None:
 
 
 def open_postgres(
-    state: str | Path = "runtime", *, for_import: bool = False, require_core: bool = False
+    state: str | Path = "runtime",
+    *,
+    for_import: bool = False,
+    require_core: bool = False,
+    require_entitlements: bool = False,
 ) -> Connection:
-    """Разрешает прежние операции на версиях 2 и 3, а доступ к новым таблицам только на версии 3."""
+    """Поддерживает схемы 2–4, открывает функции ядра с версии 3 и настройки с версии 4."""
     db = Connection(_connect(state))
     try:
         versions = tuple(row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version"))
-        if versions not in ((1, 2), (1, 2, 3)):
+        if versions not in ((1, 2), (1, 2, 3), (1, 2, 3, 4)):
             raise OperationalError("Несовместимая версия схемы PostgreSQL рантайма.")
-        db.core_available = versions == (1, 2, 3)
+        db.core_available = 3 in versions
+        db.entitlements_available = 4 in versions
         if require_core and not db.core_available:
             raise OperationalError("Для новых функций ядра требуется версия схемы 3.")
+        if require_entitlements and not db.entitlements_available:
+            raise OperationalError("Для настроек и квот требуется версия схемы 4.")
         if not for_import:
             _check_legacy(db)
         return db
