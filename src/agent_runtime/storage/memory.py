@@ -128,6 +128,16 @@ def _require_non_empty_id(value: str, field_name: str) -> str:
     return value
 
 
+def _format_validation_error(exc: ValidationError) -> str:
+    """Формирует безопасное описание ошибки валидации без раскрытия переданных значений."""
+    parts: list[str] = []
+    for err in exc.errors(include_url=False, include_context=False, include_input=False):
+        loc = ".".join(str(item) for item in err.get("loc", ())) or "<root>"
+        err_type = str(err.get("type", "validation_error"))
+        parts.append(f"{loc} ({err_type})")
+    return "; ".join(parts) if parts else "validation_error"
+
+
 def _validate_scope_args(
     scope: MemoryScope | str,
     agent_id: str | None,
@@ -148,8 +158,8 @@ def _validate_scope_args(
     """
     try:
         resolved_scope = scope if isinstance(scope, MemoryScope) else MemoryScope(scope)
-    except ValueError as exc:
-        raise MemoryValidationError(f"Недопустимая область памяти: {scope!r}.") from exc
+    except ValueError:
+        raise MemoryValidationError("Недопустимая область памяти.") from None
 
     if resolved_scope is MemoryScope.SHARED:
         if agent_id is not None or thread_id is not None:
@@ -401,7 +411,10 @@ def _coerce_payload(kind: MemoryKind, content: MemoryPayload | Mapping[str, Any]
         try:
             return expected_cls.model_validate(dict(content))  # type: ignore[return-value]
         except ValidationError as exc:
-            raise MemoryValidationError(f"Некорректное содержимое памяти вида {kind.value}: {exc}") from exc
+            details = _format_validation_error(exc)
+            raise MemoryValidationError(
+                f"Некорректное содержимое памяти вида {kind.value}: {details}."
+            ) from None
     raise MemoryValidationError(f"Неподдерживаемый тип содержимого памяти: {type(content).__name__}.")
 
 
@@ -413,7 +426,8 @@ def _coerce_provenance(provenance: MemoryProvenance | Mapping[str, Any]) -> Memo
         try:
             return MemoryProvenance.model_validate(dict(provenance))
         except ValidationError as exc:
-            raise MemoryValidationError(f"Некорректные метаданные происхождения памяти: {exc}") from exc
+            details = _format_validation_error(exc)
+            raise MemoryValidationError(f"Некорректные метаданные происхождения памяти: {details}.") from None
     raise MemoryValidationError(f"Неподдерживаемый тип provenance: {type(provenance).__name__}.")
 
 
@@ -486,18 +500,31 @@ class MemoryAccessPolicy(_BaseMemoryModel):
         """Нормализует набор разрешённых областей видимости."""
         if value is None:
             return frozenset({MemoryScope.SHARED, MemoryScope.AGENT, MemoryScope.THREAD})
+        if isinstance(value, (bytes, bytearray, Mapping)):
+            raise ValueError("Поле scopes должно быть областью MemoryScope или коллекцией областей.")
         if isinstance(value, (str, MemoryScope)):
-            return frozenset({MemoryScope(value)})
-        return frozenset(item if isinstance(item, MemoryScope) else MemoryScope(item) for item in value)
+            return frozenset({value if isinstance(value, MemoryScope) else MemoryScope(value)})
+        if not isinstance(value, Iterable):
+            raise ValueError("Поле scopes должно быть коллекцией областей MemoryScope.")
+        resolved: list[MemoryScope] = []
+        for item in value:
+            if not isinstance(item, (str, MemoryScope)):
+                raise ValueError("Элементы scopes должны быть строками или MemoryScope.")
+            resolved.append(item if isinstance(item, MemoryScope) else MemoryScope(item))
+        return frozenset(resolved)
 
     @field_validator("allowed_agent_ids", "allowed_thread_ids", mode="before")
     @classmethod
     def _validate_optional_id_set(cls, value: Any) -> frozenset[str] | None:
-        """Проверяет, что все идентификаторы в списке ограничений непусты."""
+        """Проверяет, что ограничение задано коллекцией непустых строк, а не скаляром или словарём."""
         if value is None:
             return None
-        result = frozenset(_require_non_empty_id(item, "policy_id") for item in value)
-        return result
+        if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+            raise ValueError(
+                "Список разрешённых идентификаторов политики должен быть коллекцией строк, "
+                "а не скаляром, байтами или словарём."
+            )
+        return frozenset(_require_non_empty_id(item, "policy_id") for item in value)
 
 
 class MemorySummaryItem(_BaseMemoryModel):
@@ -601,20 +628,36 @@ class PostgresMemoryStore:
 
     @contextmanager
     def _client_write_tx(self, client_id: str) -> Iterator[postgres.Connection]:
-        """Открывает транзакцию с клиентской advisory-блокировкой для записи памяти."""
+        """Открывает транзакцию или точку сохранения с клиентской advisory-блокировкой для записи памяти."""
         with self._lock:
             self._ensure_open()
-            self._conn.execute("BEGIN")
-            try:
-                self._conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':memory:' || %s, 0))",
-                    (client_id,),
-                )
-                yield self._conn
-                self._conn.commit()
-            except BaseException:
-                postgres._rollback_if_active(self._conn)
-                raise
+            if self._conn.in_transaction:
+                sp_name = f"sp_mem_{uuid4().hex}"
+                self._conn.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    self._conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':memory:' || %s, 0))",
+                        (client_id,),
+                    )
+                    yield self._conn
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+            else:
+                self._conn.execute("BEGIN")
+                try:
+                    self._conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':memory:' || %s, 0))",
+                        (client_id,),
+                    )
+                    yield self._conn
+                    self._conn.commit()
+                except BaseException:
+                    postgres._rollback_if_active(self._conn)
+                    raise
 
     def _ensure_thread_owner(self, client_id: str, thread_id: str) -> None:
         """Проверяет в ``operations.thread_owners``, что поток ``thread_id`` принадлежит ``client_id``.
@@ -800,8 +843,8 @@ class PostgresMemoryStore:
         resolved_scope, resolved_agent_id, resolved_thread_id = _validate_scope_args(scope, agent_id, thread_id)
         try:
             resolved_kind = kind if isinstance(kind, MemoryKind) else MemoryKind(kind)
-        except ValueError as exc:
-            raise MemoryValidationError(f"Недопустимый вид памяти: {kind!r}.") from exc
+        except ValueError:
+            raise MemoryValidationError("Недопустимый вид памяти.") from None
 
         resolved_content = _coerce_payload(resolved_kind, content)
         resolved_provenance = _coerce_provenance(provenance)
@@ -1232,43 +1275,48 @@ class PostgresMemoryStore:
         scope: MemoryScope,
         agent_id: str | None = None,
         thread_id: str | None = None,
+        allowed_agent_ids: frozenset[str] | None = None,
+        allowed_thread_ids: frozenset[str] | None = None,
         now: datetime,
     ) -> list[tuple[MemoryRecord, dict[str, Any] | None]]:
-        """Загружает и расшифровывает неистёкшие записи клиента в заданной области видимости."""
-        clauses = ["client_id = %s", "scope = %s", "(expires_at IS NULL OR expires_at > %s)"]
+        """Загружает и расшифровывает неистёкшие записи клиента в заданной области с SQL-фильтрацией политики."""
+        clauses = ["m.client_id = %s", "m.scope = %s", "(m.expires_at IS NULL OR m.expires_at > %s)"]
         params: list[Any] = [client_id, scope.value, now]
         if agent_id is not None:
-            clauses.append("agent_id = %s")
+            clauses.append("m.agent_id = %s")
             params.append(agent_id)
+        elif scope is MemoryScope.AGENT and allowed_agent_ids is not None:
+            if not allowed_agent_ids:
+                return []
+            clauses.append("m.agent_id = ANY(%s)")
+            params.append(sorted(allowed_agent_ids))
+
         if thread_id is not None:
-            clauses.append("thread_id = %s")
+            clauses.append("m.thread_id = %s")
             params.append(thread_id)
+        elif scope is MemoryScope.THREAD:
+            if allowed_thread_ids is not None:
+                if not allowed_thread_ids:
+                    return []
+                clauses.append("m.thread_id = ANY(%s)")
+                params.append(sorted(allowed_thread_ids))
+            clauses.append(
+                "EXISTS (SELECT 1 FROM thread_owners AS t "
+                "WHERE t.client_id = m.client_id AND t.thread_id = m.thread_id)"
+            )
 
         rows = self._conn.execute(
             f"""
-            SELECT client_id, memory_id, scope, agent_id, thread_id,
-                   provenance, payload, created_at, expires_at
-            FROM memory_entries
+            SELECT m.client_id, m.memory_id, m.scope, m.agent_id, m.thread_id,
+                   m.provenance, m.payload, m.created_at, m.expires_at
+            FROM memory_entries AS m
             WHERE {' AND '.join(clauses)}
-            ORDER BY created_at DESC, memory_id ASC
+            ORDER BY m.created_at DESC, m.memory_id ASC
             """,
             params,
         ).fetchall()
 
-        results: list[tuple[MemoryRecord, dict[str, Any] | None]] = []
-        for row in rows:
-            if scope is MemoryScope.THREAD and thread_id is None:
-                row_tid = row["thread_id"]
-                if row_tid is None:
-                    continue
-                owner_row = self._conn.execute(
-                    "SELECT client_id FROM thread_owners WHERE thread_id = %s",
-                    (row_tid,),
-                ).fetchone()
-                if owner_row is None or owner_row["client_id"] != client_id:
-                    continue
-            results.append(self._decrypt_row(row, now=now))
-        return results
+        return [self._decrypt_row(row, now=now) for row in rows]
 
     def list_memories(
         self,
@@ -1315,8 +1363,8 @@ class PostgresMemoryStore:
         if kinds is not None:
             try:
                 allowed_kinds = {item if isinstance(item, MemoryKind) else MemoryKind(item) for item in kinds}
-            except ValueError as exc:
-                raise MemoryValidationError(f"Недопустимый вид памяти в фильтре kinds: {exc}") from exc
+            except ValueError:
+                raise MemoryValidationError("Недопустимый вид памяти в фильтре kinds.") from None
 
         with self._lock:
             self._ensure_open()
@@ -1480,8 +1528,8 @@ class PostgresMemoryStore:
         if kinds is not None:
             try:
                 allowed_kinds = {item if isinstance(item, MemoryKind) else MemoryKind(item) for item in kinds}
-            except ValueError as exc:
-                raise MemoryValidationError(f"Недопустимый вид памяти в фильтре kinds: {exc}") from exc
+            except ValueError:
+                raise MemoryValidationError("Недопустимый вид памяти в фильтре kinds.") from None
 
         with self._lock:
             self._ensure_open()
@@ -1676,7 +1724,7 @@ class LangGraphMemoryStore(BaseStore):
                 raise MemoryAccessError("Пространство имён области thread должно содержать thread_id вторым сегментом.")
             scope, agent_id, thread_id = MemoryScope.THREAD, None, namespace[1]
         else:
-            raise MemoryAccessError(f"Недопустимое корневое пространство имён памяти: {root!r}.")
+            raise MemoryAccessError("Недопустимое корневое пространство имён памяти.")
 
         if scope not in self._policy.scopes:
             raise MemoryAccessError(f"Область памяти {scope.value} запрещена политикой доступа.")
@@ -1699,7 +1747,7 @@ class LangGraphMemoryStore(BaseStore):
         *,
         namespace_prefix: tuple[str, ...] = (),
         now: datetime,
-    ) -> list[tuple[MemoryRecord, tuple[str, ...], str]]:
+    ) -> list[tuple[MemoryRecord, tuple[str, ...], str, float | None]]:
         """Загружает неистёкшие записи ``LangGraphMemoryStore``, доступные по политике и префиксу."""
         client_id = self._policy.client_id
         targets: list[tuple[MemoryScope, str | None, str | None]] = []
@@ -1723,7 +1771,7 @@ class LangGraphMemoryStore(BaseStore):
             scope, agent_id, thread_id = self._resolve_namespace(namespace_prefix)
             targets.append((scope, agent_id, thread_id))
 
-        collected: list[tuple[MemoryRecord, tuple[str, ...], str]] = []
+        collected: list[tuple[MemoryRecord, tuple[str, ...], str, float | None]] = []
         with self._store._lock:
             self._store._ensure_open()
             for scope, agent_id, thread_id in targets:
@@ -1734,6 +1782,8 @@ class LangGraphMemoryStore(BaseStore):
                     scope=scope,
                     agent_id=agent_id,
                     thread_id=thread_id,
+                    allowed_agent_ids=self._policy.allowed_agent_ids,
+                    allowed_thread_ids=self._policy.allowed_thread_ids,
                     now=now,
                 )
                 for record, lg_meta in entries:
@@ -1741,30 +1791,106 @@ class LangGraphMemoryStore(BaseStore):
                         continue
                     ns_tuple = tuple(str(seg) for seg in lg_meta["namespace"])
                     item_key = str(lg_meta["key"])
-                    if (
-                        scope is MemoryScope.AGENT
-                        and self._policy.allowed_agent_ids is not None
-                        and record.agent_id not in self._policy.allowed_agent_ids
-                    ):
-                        continue
-                    if (
-                        scope is MemoryScope.THREAD
-                        and self._policy.allowed_thread_ids is not None
-                        and record.thread_id not in self._policy.allowed_thread_ids
-                    ):
-                        continue
                     if len(ns_tuple) < len(namespace_prefix) or ns_tuple[: len(namespace_prefix)] != namespace_prefix:
                         continue
-                    collected.append((record, ns_tuple, item_key))
+                    raw_ttl = lg_meta.get("ttl_seconds")
+                    ttl_sec: float | None = None
+                    if (
+                        isinstance(raw_ttl, (int, float))
+                        and not isinstance(raw_ttl, bool)
+                        and math.isfinite(raw_ttl)
+                        and raw_ttl > 0
+                    ):
+                        ttl_sec = float(raw_ttl)
+                    collected.append((record, ns_tuple, item_key, ttl_sec))
         return collected
 
+    def _refresh_ttl_in_tx(
+        self,
+        db: postgres.Connection,
+        *,
+        client_id: str,
+        record: MemoryRecord,
+        ttl_seconds: float | None,
+        now: datetime,
+    ) -> None:
+        """Атомарно продлевает ``expires_at`` неистёкшей записи внутри открытой клиентской транзакции."""
+        if ttl_seconds is None or record.expires_at is None:
+            return
+        new_expires_at = now + timedelta(seconds=ttl_seconds)
+        if new_expires_at <= record.created_at:
+            return
+        db.execute(
+            """
+            UPDATE memory_entries
+            SET expires_at = GREATEST(expires_at, %s)
+            WHERE client_id = %s
+              AND memory_id = %s
+              AND expires_at IS NOT NULL
+              AND expires_at > %s
+            """,
+            (new_expires_at, client_id, record.memory_id, now),
+        )
+
     def _exec_get(self, op: GetOp, *, now: datetime) -> Item | None:
-        """Выполняет операцию ``GetOp`` с проверкой политики, владельца потока и TTL."""
-        scope, agent_id, thread_id = self._resolve_namespace(tuple(op.namespace))
+        """Выполняет операцию ``GetOp`` с проверкой политики, владельца потока и атомарным продлением TTL."""
+        namespace = tuple(op.namespace)
+        scope, agent_id, thread_id = self._resolve_namespace(namespace)
         key = _require_non_empty_id(op.key, "key")
-        memory_id = _lg_memory_id(tuple(op.namespace), key)
+        memory_id = _lg_memory_id(namespace, key)
+        client_id = self._policy.client_id
+
+        if op.refresh_ttl:
+            with self._store._client_write_tx(client_id) as db:
+                if scope is MemoryScope.THREAD:
+                    assert thread_id is not None
+                    self._store._ensure_thread_owner(client_id, thread_id)
+                row = db.execute(
+                    """
+                    SELECT client_id, memory_id, scope, agent_id, thread_id,
+                           provenance, payload, created_at, expires_at
+                    FROM memory_entries
+                    WHERE client_id = %s AND memory_id = %s
+                    """,
+                    (client_id, memory_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                row_scope = MemoryScope(str(row["scope"]))
+                if row_scope is not scope or row["agent_id"] != agent_id or row["thread_id"] != thread_id:
+                    return None
+                expires_at = _normalize_utc(row["expires_at"], field_name="expires_at")
+                if expires_at is not None and expires_at <= now:
+                    return None
+                record, lg_meta = self._store._decrypt_row(row, now=now)
+                if not isinstance(record.content, GeneralMemoryPayload):
+                    return None
+                raw_ttl = lg_meta.get("ttl_seconds") if lg_meta else None
+                ttl_sec = (
+                    float(raw_ttl)
+                    if isinstance(raw_ttl, (int, float))
+                    and not isinstance(raw_ttl, bool)
+                    and math.isfinite(raw_ttl)
+                    and raw_ttl > 0
+                    else None
+                )
+                self._refresh_ttl_in_tx(
+                    db,
+                    client_id=client_id,
+                    record=record,
+                    ttl_seconds=ttl_sec,
+                    now=now,
+                )
+                return Item(
+                    value=dict(record.content.data),
+                    key=key,
+                    namespace=namespace,
+                    created_at=record.created_at,
+                    updated_at=record.updated_at,
+                )
+
         record = self._store.get_memory(
-            self._policy.client_id,
+            client_id,
             memory_id,
             scope=scope,
             agent_id=agent_id,
@@ -1776,7 +1902,7 @@ class LangGraphMemoryStore(BaseStore):
         return Item(
             value=dict(record.content.data),
             key=key,
-            namespace=tuple(op.namespace),
+            namespace=namespace,
             created_at=record.created_at,
             updated_at=record.updated_at,
         )
@@ -1810,6 +1936,10 @@ class LangGraphMemoryStore(BaseStore):
                 raise MemoryValidationError("Параметр PutOp.ttl должен быть строго больше нуля.")
             ttl_seconds = float(op.ttl) * 60.0
 
+        lg_meta: dict[str, Any] = {"namespace": list(namespace), "key": key}
+        if ttl_seconds is not None:
+            lg_meta["ttl_seconds"] = ttl_seconds
+
         self._store.put_memory(
             self._policy.client_id,
             memory_id=memory_id,
@@ -1826,43 +1956,68 @@ class LangGraphMemoryStore(BaseStore):
             ),
             ttl_seconds=ttl_seconds,
             now=now,
-            _lg_meta={"namespace": list(namespace), "key": key},
+            _lg_meta=lg_meta,
         )
         return None
 
     def _exec_search(self, op: SearchOp, *, now: datetime) -> list[SearchItem]:
-        """Выполняет операцию ``SearchOp`` по расшифрованным неистёкшим записям с фильтром и подстрокой."""
+        """Выполняет операцию ``SearchOp`` с фильтрацией, пагинацией и опциональным продлением TTL."""
         if op.limit < 0 or op.offset < 0:
             raise MemoryValidationError("Параметры limit и offset в SearchOp должны быть >= 0.")
-        entries = self._collect_accessible_lg_entries(namespace_prefix=tuple(op.namespace_prefix), now=now)
         query_lower = op.query.strip().lower() if isinstance(op.query, str) and op.query.strip() else None
 
-        matched: list[SearchItem] = []
-        for record, ns_tuple, item_key in entries:
-            if not isinstance(record.content, GeneralMemoryPayload):
-                continue
-            value_dict = dict(record.content.data)
-            if not _matches_filter(value_dict, op.filter):
-                continue
-            score: float | None = None
-            if query_lower is not None:
-                haystack = json.dumps(value_dict, ensure_ascii=False, sort_keys=True).lower()
-                if query_lower not in haystack:
-                    continue
-                score = 1.0
-            matched.append(
-                SearchItem(
-                    namespace=ns_tuple,
-                    key=item_key,
-                    value=value_dict,
-                    created_at=record.created_at,
-                    updated_at=record.updated_at,
-                    score=score,
-                )
+        def _search_and_slice() -> list[tuple[SearchItem, MemoryRecord, float | None]]:
+            entries = self._collect_accessible_lg_entries(
+                namespace_prefix=tuple(op.namespace_prefix),
+                now=now,
             )
+            matched: list[tuple[SearchItem, MemoryRecord, float | None]] = []
+            for record, ns_tuple, item_key, ttl_sec in entries:
+                if not isinstance(record.content, GeneralMemoryPayload):
+                    continue
+                value_dict = dict(record.content.data)
+                if not _matches_filter(value_dict, op.filter):
+                    continue
+                score: float | None = None
+                if query_lower is not None:
+                    haystack = json.dumps(value_dict, ensure_ascii=False, sort_keys=True).lower()
+                    if query_lower not in haystack:
+                        continue
+                    score = 1.0
+                matched.append(
+                    (
+                        SearchItem(
+                            namespace=ns_tuple,
+                            key=item_key,
+                            value=value_dict,
+                            created_at=record.created_at,
+                            updated_at=record.updated_at,
+                            score=score,
+                        ),
+                        record,
+                        ttl_sec,
+                    )
+                )
 
-        matched.sort(key=lambda item: (-item.updated_at.timestamp(), item.namespace, item.key))
-        return matched[op.offset : op.offset + op.limit]
+            matched.sort(key=lambda pair: (-pair[0].updated_at.timestamp(), pair[0].namespace, pair[0].key))
+            return matched[op.offset : op.offset + op.limit]
+
+        if op.refresh_ttl:
+            client_id = self._policy.client_id
+            with self._store._client_write_tx(client_id) as db:
+                page = _search_and_slice()
+                for _, record, ttl_sec in page:
+                    self._refresh_ttl_in_tx(
+                        db,
+                        client_id=client_id,
+                        record=record,
+                        ttl_seconds=ttl_sec,
+                        now=now,
+                    )
+                return [item for item, _, _ in page]
+
+        page = _search_and_slice()
+        return [item for item, _, _ in page]
 
     def _exec_list_namespaces(self, op: ListNamespacesOp, *, now: datetime) -> list[tuple[str, ...]]:
         """Выполняет операцию ``ListNamespacesOp`` по доступным неистёкшим пространствам имён."""
@@ -1875,7 +2030,7 @@ class LangGraphMemoryStore(BaseStore):
         namespaces: set[tuple[str, ...]] = set()
         conditions = op.match_conditions or ()
 
-        for _, ns_tuple, _ in entries:
+        for _, ns_tuple, _, _ in entries:
             if conditions and not all(_matches_namespace_condition(ns_tuple, cond) for cond in conditions):
                 continue
             truncated_ns = ns_tuple[: op.max_depth] if op.max_depth is not None else ns_tuple

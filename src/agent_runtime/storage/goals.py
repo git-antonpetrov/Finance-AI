@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 import hashlib
 import json
@@ -14,6 +14,7 @@ from pathlib import Path
 import threading
 from types import TracebackType
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -46,6 +47,10 @@ class GoalCycleError(GoalStorageError):
 
 class GoalConflictError(GoalStorageError):
     """Сигнализирует о конфликте состояния цели (дубликат либо наличие дочерних целей/планов при удалении)."""
+
+
+class GoalRevisionConflictError(GoalConflictError):
+    """Сигнализирует о конфликте оптимистичной ревизии при конкурентном обновлении цели."""
 
 
 class PlanVersionConflictError(GoalStorageError):
@@ -90,13 +95,48 @@ def _require_non_empty_id(value: str, field_name: str) -> str:
     return value
 
 
-def _validate_finite_decimal(value: Decimal | None, *, field_name: str) -> Decimal | None:
-    """Проверяет, что ``Decimal`` представляет конечное число."""
+def _format_validation_error(exc: ValidationError) -> str:
+    """Формирует безопасное описание ошибки валидации без раскрытия переданных значений."""
+    parts: list[str] = []
+    for err in exc.errors(include_url=False, include_context=False, include_input=False):
+        loc = ".".join(str(item) for item in err.get("loc", ())) or "<root>"
+        err_type = str(err.get("type", "validation_error"))
+        parts.append(f"{loc} ({err_type})")
+    return "; ".join(parts) if parts else "validation_error"
+
+
+def _parse_exact_decimal(
+    value: Any,
+    *,
+    field_name: str,
+    allow_none: bool = True,
+) -> Decimal | None:
+    """Строго валидирует денежное или числовое значение до приведения Pydantic, отклоняя ``float`` и ``bool``."""
     if value is None:
-        return None
-    if not value.is_finite():
+        if allow_none:
+            return None
+        raise ValueError(f"Поле {field_name} обязательно и должно быть точным числом Decimal.")
+    if isinstance(value, bool):
+        raise ValueError(f"Поле {field_name} не допускает логические значения.")
+    if isinstance(value, float):
+        raise ValueError(f"Поле {field_name} не допускает значения float; используйте Decimal, int или строку.")
+    if isinstance(value, Decimal):
+        parsed = value
+    elif isinstance(value, int):
+        parsed = Decimal(value)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(f"Поле {field_name} должно быть корректной десятичной строкой.")
+        try:
+            parsed = Decimal(stripped)
+        except InvalidOperation:
+            raise ValueError(f"Поле {field_name} должно быть корректной десятичной строкой.") from None
+    else:
+        raise ValueError(f"Поле {field_name} должно быть Decimal, int или десятичной строкой.")
+    if not parsed.is_finite():
         raise ValueError(f"Поле {field_name} должно быть конечным числом Decimal.")
-    return value
+    return parsed
 
 
 def _aad_row_key(*components: Any) -> str:
@@ -155,17 +195,17 @@ class GoalRiskConstraints(_BaseGoalModel):
     currency: str | None = None
     constraints: tuple[str, ...] = ()
 
-    @field_validator("max_drawdown_pct")
+    @field_validator("max_drawdown_pct", mode="before")
     @classmethod
-    def _validate_drawdown(cls, value: Decimal | None) -> Decimal | None:
-        """Проверяет конечность допустимой просадки."""
-        return _validate_finite_decimal(value, field_name="risk_constraints.max_drawdown_pct")
+    def _validate_drawdown(cls, value: Any) -> Decimal | None:
+        """Строго проверяет допустимую просадку без преобразования из ``float`` или ``bool``."""
+        return _parse_exact_decimal(value, field_name="risk_constraints.max_drawdown_pct")
 
-    @field_validator("liquidity_floor")
+    @field_validator("liquidity_floor", mode="before")
     @classmethod
-    def _validate_liquidity(cls, value: Decimal | None) -> Decimal | None:
-        """Проверяет конечность порога ликвидности."""
-        return _validate_finite_decimal(value, field_name="risk_constraints.liquidity_floor")
+    def _validate_liquidity(cls, value: Any) -> Decimal | None:
+        """Строго проверяет порог ликвидности без преобразования из ``float`` или ``bool``."""
+        return _parse_exact_decimal(value, field_name="risk_constraints.liquidity_floor")
 
 
 class GoalProgress(_BaseGoalModel):
@@ -179,25 +219,25 @@ class GoalProgress(_BaseGoalModel):
     notes: str | None = None
     updated_at: datetime = Field(default_factory=_utc_now)
 
-    @field_validator("completion_pct")
+    @field_validator("completion_pct", mode="before")
     @classmethod
-    def _validate_completion_pct(cls, value: Decimal) -> Decimal:
-        """Проверяет конечность процента выполнения."""
-        checked = _validate_finite_decimal(value, field_name="progress.completion_pct")
+    def _validate_completion_pct(cls, value: Any) -> Decimal:
+        """Строго проверяет процент выполнения без преобразования из ``float`` или ``bool``."""
+        checked = _parse_exact_decimal(value, field_name="progress.completion_pct", allow_none=False)
         assert checked is not None
         return checked
 
-    @field_validator("current_amount")
+    @field_validator("current_amount", mode="before")
     @classmethod
-    def _validate_current_amount(cls, value: Decimal | None) -> Decimal | None:
-        """Проверяет конечность текущей суммы."""
-        return _validate_finite_decimal(value, field_name="progress.current_amount")
+    def _validate_current_amount(cls, value: Any) -> Decimal | None:
+        """Строго проверяет текущую сумму без преобразования из ``float`` или ``bool``."""
+        return _parse_exact_decimal(value, field_name="progress.current_amount")
 
-    @field_validator("target_amount")
+    @field_validator("target_amount", mode="before")
     @classmethod
-    def _validate_target_amount(cls, value: Decimal | None) -> Decimal | None:
-        """Проверяет конечность целевой суммы."""
-        return _validate_finite_decimal(value, field_name="progress.target_amount")
+    def _validate_target_amount(cls, value: Any) -> Decimal | None:
+        """Строго проверяет целевую сумму без преобразования из ``float`` или ``bool``."""
+        return _parse_exact_decimal(value, field_name="progress.target_amount")
 
     @field_validator("updated_at")
     @classmethod
@@ -217,11 +257,11 @@ class GoalFeasibility(_BaseGoalModel):
     assumptions: tuple[str, ...] = ()
     evaluated_at: datetime | None = None
 
-    @field_validator("score")
+    @field_validator("score", mode="before")
     @classmethod
-    def _validate_score(cls, value: Decimal | None) -> Decimal | None:
-        """Проверяет конечность оценки достижимости."""
-        return _validate_finite_decimal(value, field_name="feasibility.score")
+    def _validate_score(cls, value: Any) -> Decimal | None:
+        """Строго проверяет оценку достижимости без преобразования из ``float`` или ``bool``."""
+        return _parse_exact_decimal(value, field_name="feasibility.score")
 
     @field_validator("evaluated_at")
     @classmethod
@@ -327,13 +367,14 @@ class GoalPayload(_BaseGoalModel):
 
 
 class GoalRecord(_BaseGoalModel):
-    """Представляет сохранённую цель клиента с привязкой к родительской цели."""
+    """Представляет сохранённую цель клиента с привязкой к родительской цели и ревизией."""
 
     client_id: str
     goal_id: str
     parent_id: str | None = None
     payload: GoalPayload
     created_at: datetime
+    revision: int = Field(default=1, ge=1)
 
 
 class PlanVersionPayload(_BaseGoalModel):
@@ -366,27 +407,504 @@ class PlanVersionRecord(_BaseGoalModel):
 
 
 def _coerce_goal_payload(payload: GoalPayload | Mapping[str, Any]) -> GoalPayload:
-    """Валидирует и преобразует входные данные в ``GoalPayload``."""
+    """Валидирует и преобразует входные данные в ``GoalPayload`` без раскрытия значений в ошибках."""
     if isinstance(payload, GoalPayload):
         return payload
     if isinstance(payload, Mapping):
         try:
             return GoalPayload.model_validate(dict(payload))
         except ValidationError as exc:
-            raise GoalValidationError(f"Некорректная полезная нагрузка цели: {exc}") from exc
+            details = _format_validation_error(exc)
+            raise GoalValidationError(f"Некорректная полезная нагрузка цели: {details}.") from None
     raise GoalValidationError(f"Неподдерживаемый тип payload цели: {type(payload).__name__}.")
 
 
 def _coerce_plan_payload(payload: PlanVersionPayload | Mapping[str, Any]) -> PlanVersionPayload:
-    """Валидирует и преобразует входные данные в ``PlanVersionPayload``."""
+    """Валидирует и преобразует входные данные в ``PlanVersionPayload`` без раскрытия значений в ошибках."""
     if isinstance(payload, PlanVersionPayload):
         return payload
     if isinstance(payload, Mapping):
         try:
             return PlanVersionPayload.model_validate(dict(payload))
         except ValidationError as exc:
-            raise GoalValidationError(f"Некорректная полезная нагрузка версии плана: {exc}") from exc
+            details = _format_validation_error(exc)
+            raise GoalValidationError(f"Некорректная полезная нагрузка версии плана: {details}.") from None
     raise GoalValidationError(f"Неподдерживаемый тип payload версии плана: {type(payload).__name__}.")
+
+
+_RISK_ORDER: dict[str, int] = {
+    "conservative": 0,
+    "moderate": 1,
+    "aggressive": 2,
+}
+_SECONDS_PER_MONTH = Decimal("2592000")
+
+
+def _effective_goal_deadline(payload: GoalPayload) -> datetime | None:
+    """Возвращает нормализованный UTC-дедлайн цели из ``horizon.deadline`` либо ``horizon.target_date``."""
+    if payload.horizon is None:
+        return None
+    if payload.horizon.deadline is not None:
+        return payload.horizon.deadline
+    if payload.horizon.target_date is not None:
+        return datetime(
+            payload.horizon.target_date.year,
+            payload.horizon.target_date.month,
+            payload.horizon.target_date.day,
+            23,
+            59,
+            59,
+            tzinfo=UTC,
+        )
+    return None
+
+
+def _horizons_overlap(left: GoalPayload, right: GoalPayload) -> bool:
+    """Проверяет пересечение временных горизонтов двух целей."""
+    left_end = _effective_goal_deadline(left)
+    right_end = _effective_goal_deadline(right)
+    left_start = (
+        datetime(left.horizon.start_date.year, left.horizon.start_date.month, left.horizon.start_date.day, tzinfo=UTC)
+        if left.horizon is not None and left.horizon.start_date is not None
+        else None
+    )
+    right_start = (
+        datetime(
+            right.horizon.start_date.year,
+            right.horizon.start_date.month,
+            right.horizon.start_date.day,
+            tzinfo=UTC,
+        )
+        if right.horizon is not None and right.horizon.start_date is not None
+        else None
+    )
+    if left_end is not None and right_start is not None and left_end < right_start:
+        return False
+    if right_end is not None and left_start is not None and right_end < left_start:
+        return False
+    return True
+
+
+def calculate_goal_progress(
+    current_amount: Decimal | int | str,
+    target_amount: Decimal | int | str,
+    *,
+    status: GoalStatus | None = None,
+    currency: str | None = None,
+    notes: str | None = None,
+    updated_at: datetime | None = None,
+) -> GoalProgress:
+    """Детерминированно вычисляет ``GoalProgress`` в точной арифметике ``Decimal``.
+
+    Аргументы:
+        current_amount: Текущая накопленная сумма (``Decimal``, ``int`` или десятичная строка).
+        target_amount: Целевая сумма (``>= 0``, ``Decimal``, ``int`` или десятичная строка).
+        status: Необязательный явный статус цели; если не задан, выводится из прогресса.
+        currency: Необязательный код валюты.
+        notes: Необязательное примечание.
+        updated_at: Необязательная временная метка UTC.
+
+    Возвращает:
+        Нормализованный объект ``GoalProgress`` с ``completion_pct`` в диапазоне ``[0.00, 100.00]``.
+
+    Вызывает:
+        GoalValidationError: Переданы ``float``, ``bool``, нечисловые значения или ``target_amount < 0``.
+    """
+    try:
+        current = _parse_exact_decimal(current_amount, field_name="current_amount", allow_none=False)
+        target = _parse_exact_decimal(target_amount, field_name="target_amount", allow_none=False)
+    except ValueError as exc:
+        raise GoalValidationError(str(exc)) from None
+    assert current is not None and target is not None
+    if target < Decimal("0"):
+        raise GoalValidationError("Целевая сумма target_amount не может быть отрицательной.")
+
+    if target == Decimal("0"):
+        pct = Decimal("100.00") if current >= Decimal("0") else Decimal("0.00")
+    elif current <= Decimal("0"):
+        pct = Decimal("0.00")
+    elif current >= target:
+        pct = Decimal("100.00")
+    else:
+        pct = ((current * Decimal("100")) / target).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if pct < Decimal("0.00"):
+            pct = Decimal("0.00")
+        elif pct > Decimal("100.00"):
+            pct = Decimal("100.00")
+
+    if status is not None:
+        resolved_status = status
+    elif pct >= Decimal("100.00"):
+        resolved_status = GoalStatus.COMPLETED
+    elif current > Decimal("0"):
+        resolved_status = GoalStatus.ACTIVE
+    else:
+        resolved_status = GoalStatus.DRAFT
+
+    resolved_updated = _normalize_utc(updated_at, field_name="updated_at") or _utc_now()
+    return GoalProgress(
+        status=resolved_status,
+        completion_pct=pct,
+        current_amount=current,
+        target_amount=target,
+        currency=currency,
+        notes=notes,
+        updated_at=resolved_updated,
+    )
+
+
+def assess_goal_feasibility(
+    payload: GoalPayload,
+    *,
+    monthly_contribution_capacity: Decimal | int | str | None = None,
+    available_liquidity: Decimal | int | str | None = None,
+    as_of: datetime | None = None,
+) -> GoalFeasibility:
+    """Детерминированно оценивает достижимость цели на основе остатка, срока, взносов и ограничений.
+
+    Аргументы:
+        payload: Полезная нагрузка цели ``GoalPayload``.
+        monthly_contribution_capacity: Доступный ежемесячный взнос (``>= 0``) или ``None``.
+        available_liquidity: Доступная ликвидность клиента (``>= 0``) для проверки ``liquidity_floor``.
+        as_of: Момент оценки в UTC (по умолчанию текущее время UTC).
+
+    Возвращает:
+        Детерминированный объект ``GoalFeasibility``.
+
+    Вызывает:
+        GoalValidationError: Переданы некорректные числовые параметры или отрицательные суммы.
+    """
+    effective_now = _normalize_utc(as_of, field_name="as_of") or _utc_now()
+    try:
+        capacity = _parse_exact_decimal(
+            monthly_contribution_capacity,
+            field_name="monthly_contribution_capacity",
+            allow_none=True,
+        )
+        liquidity = _parse_exact_decimal(
+            available_liquidity,
+            field_name="available_liquidity",
+            allow_none=True,
+        )
+    except ValueError as exc:
+        raise GoalValidationError(str(exc)) from None
+
+    if capacity is not None and capacity < Decimal("0"):
+        raise GoalValidationError("Параметр monthly_contribution_capacity не может быть отрицательным.")
+    if liquidity is not None and liquidity < Decimal("0"):
+        raise GoalValidationError("Параметр available_liquidity не может быть отрицательным.")
+
+    if (
+        payload.risk_constraints is not None
+        and payload.risk_constraints.liquidity_floor is not None
+        and liquidity is not None
+        and liquidity < payload.risk_constraints.liquidity_floor
+    ):
+        return GoalFeasibility(
+            status="infeasible",
+            score=Decimal("0.0000"),
+            summary="Доступная ликвидность ниже установленного порога liquidity_floor.",
+            assumptions=(
+                f"available_liquidity={liquidity}",
+                f"liquidity_floor={payload.risk_constraints.liquidity_floor}",
+            ),
+            evaluated_at=effective_now,
+        )
+
+    target = payload.progress.target_amount
+    if target is None:
+        return GoalFeasibility(
+            status="unknown",
+            score=None,
+            summary="Не задана целевая сумма для оценки достижимости.",
+            assumptions=(),
+            evaluated_at=effective_now,
+        )
+    if target < Decimal("0"):
+        raise GoalValidationError("Целевая сумма target_amount не может быть отрицательной.")
+
+    current = payload.progress.current_amount if payload.progress.current_amount is not None else Decimal("0")
+    remaining = max(Decimal("0"), target - current)
+    if remaining == Decimal("0"):
+        return GoalFeasibility(
+            status="feasible",
+            score=Decimal("1.0000"),
+            summary="Целевая сумма уже достигнута.",
+            assumptions=("remaining=0",),
+            evaluated_at=effective_now,
+        )
+
+    deadline_dt = _effective_goal_deadline(payload)
+    if deadline_dt is None:
+        if capacity is not None and capacity > Decimal("0"):
+            return GoalFeasibility(
+                status="feasible",
+                score=Decimal("0.7500"),
+                summary="Срок не ограничен; цель достижима при регулярных взносах.",
+                assumptions=(f"remaining={remaining}", f"monthly_capacity={capacity}"),
+                evaluated_at=effective_now,
+            )
+        return GoalFeasibility(
+            status="unknown",
+            score=None,
+            summary="Не заданы срок достижения цели и доступный регулярный взнос.",
+            assumptions=(f"remaining={remaining}",),
+            evaluated_at=effective_now,
+        )
+
+    delta_seconds = Decimal(str((deadline_dt - effective_now).total_seconds()))
+    if delta_seconds <= Decimal("0"):
+        return GoalFeasibility(
+            status="infeasible",
+            score=Decimal("0.0000"),
+            summary="Срок достижения цели истёк при ненулевом остатке.",
+            assumptions=(f"remaining={remaining}", "months_remaining=0"),
+            evaluated_at=effective_now,
+        )
+
+    months_remaining = delta_seconds / _SECONDS_PER_MONTH
+    required_monthly = (remaining / months_remaining).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    if capacity is None:
+        return GoalFeasibility(
+            status="unknown",
+            score=None,
+            summary=f"Требуемый ежемесячный взнос: {required_monthly}; доступная способность не задана.",
+            assumptions=(f"remaining={remaining}", f"required_monthly={required_monthly}"),
+            evaluated_at=effective_now,
+        )
+    if capacity == Decimal("0"):
+        return GoalFeasibility(
+            status="infeasible",
+            score=Decimal("0.0000"),
+            summary=f"Требуется {required_monthly} в месяц при нулевой способности к взносам.",
+            assumptions=(
+                f"remaining={remaining}",
+                f"required_monthly={required_monthly}",
+                "monthly_capacity=0",
+            ),
+            evaluated_at=effective_now,
+        )
+
+    ratio = capacity / required_monthly
+    if ratio >= Decimal("1"):
+        status_val: Literal["feasible", "at_risk", "infeasible", "unknown"] = "feasible"
+        score = Decimal("1.0000")
+        summary = f"Цель достижима: доступно {capacity}/мес при потребности {required_monthly}/мес."
+    elif ratio >= Decimal("0.75"):
+        status_val = "at_risk"
+        score = ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        summary = f"Цель в зоне риска: доступно {capacity}/мес при потребности {required_monthly}/мес."
+    else:
+        status_val = "infeasible"
+        score = ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        summary = f"Цель недостижима в срок: доступно {capacity}/мес при потребности {required_monthly}/мес."
+
+    return GoalFeasibility(
+        status=status_val,
+        score=score,
+        summary=summary,
+        assumptions=(
+            f"remaining={remaining}",
+            f"required_monthly={required_monthly}",
+            f"monthly_capacity={capacity}",
+        ),
+        evaluated_at=effective_now,
+    )
+
+
+def detect_goal_conflicts(
+    goals: Sequence[GoalRecord],
+    *,
+    monthly_budget: Decimal | int | str | None = None,
+    as_of: datetime | None = None,
+) -> dict[str, tuple[GoalConflict, ...]]:
+    """Детерминированно выявляет конфликты горизонта, рисков, дедлайнов и бюджета между активными целями.
+
+    Аргументы:
+        goals: Последовательность целей клиента ``GoalRecord``.
+        monthly_budget: Необщий доступный ежемесячный бюджет (``>= 0``) для проверки суммарной нагрузки.
+        as_of: Момент оценки в UTC (по умолчанию текущее время UTC).
+
+    Возвращает:
+        Словарь ``goal_id -> tuple[GoalConflict, ...]`` в детерминированном порядке.
+    """
+    effective_now = _normalize_utc(as_of, field_name="as_of") or _utc_now()
+    try:
+        budget = _parse_exact_decimal(monthly_budget, field_name="monthly_budget", allow_none=True)
+    except ValueError as exc:
+        raise GoalValidationError(str(exc)) from None
+    if budget is not None and budget < Decimal("0"):
+        raise GoalValidationError("Параметр monthly_budget не может быть отрицательным.")
+
+    active_goals = sorted(
+        (
+            g
+            for g in goals
+            if g.payload.progress.status not in {GoalStatus.COMPLETED, GoalStatus.CANCELLED}
+        ),
+        key=lambda item: item.goal_id,
+    )
+    by_id: dict[str, GoalRecord] = {g.goal_id: g for g in active_goals}
+    found: dict[str, list[GoalConflict]] = {g.goal_id: [] for g in active_goals}
+
+    def _add_pair(
+        left_id: str,
+        right_id: str,
+        *,
+        kind: Literal["budget", "deadline", "risk", "resource", "dependency", "other"],
+        severity: Literal["low", "medium", "high", "blocking"],
+        desc_left: str,
+        desc_right: str,
+    ) -> None:
+        a, b = sorted((left_id, right_id))
+        base_id = f"{kind}:{a}:{b}"
+        found[left_id].append(
+            GoalConflict(
+                conflict_id=f"{base_id}:{left_id}",
+                conflicting_goal_id=right_id,
+                kind=kind,
+                severity=severity,
+                description=desc_left,
+            )
+        )
+        found[right_id].append(
+            GoalConflict(
+                conflict_id=f"{base_id}:{right_id}",
+                conflicting_goal_id=left_id,
+                kind=kind,
+                severity=severity,
+                description=desc_right,
+            )
+        )
+
+    # 1. Конфликты между дочерней и родительской целью (горизонт и профиль риска).
+    for child in active_goals:
+        if child.parent_id is None or child.parent_id not in by_id:
+            continue
+        parent = by_id[child.parent_id]
+        child_dl = _effective_goal_deadline(child.payload)
+        parent_dl = _effective_goal_deadline(parent.payload)
+        if child_dl is not None and parent_dl is not None and child_dl > parent_dl:
+            _add_pair(
+                child.goal_id,
+                parent.goal_id,
+                kind="deadline",
+                severity="high",
+                desc_left="Срок дочерней цели выходит за пределы срока родительской цели.",
+                desc_right="Дочерняя цель имеет более поздний срок, чем родительская цель.",
+            )
+
+        child_rc = child.payload.risk_constraints
+        parent_rc = parent.payload.risk_constraints
+        if child_rc is not None and parent_rc is not None:
+            child_rank = _RISK_ORDER.get(child_rc.risk_tolerance)
+            parent_rank = _RISK_ORDER.get(parent_rc.risk_tolerance)
+            risk_mismatch = child_rank is not None and parent_rank is not None and child_rank > parent_rank
+            drawdown_mismatch = (
+                child_rc.max_drawdown_pct is not None
+                and parent_rc.max_drawdown_pct is not None
+                and child_rc.max_drawdown_pct > parent_rc.max_drawdown_pct
+            )
+            if risk_mismatch or drawdown_mismatch:
+                _add_pair(
+                    child.goal_id,
+                    parent.goal_id,
+                    kind="risk",
+                    severity="high",
+                    desc_left="Ограничения риска дочерней цели мягче ограничений родительской цели.",
+                    desc_right="Дочерняя цель допускает более высокий риск, чем родительская цель.",
+                )
+
+    # 2. Попарные конфликты противоречивого риска и коллизии жёстких высокоприоритетных дедлайнов.
+    for idx, left in enumerate(active_goals):
+        for right in active_goals[idx + 1 :]:
+            if left.parent_id == right.goal_id or right.parent_id == left.goal_id:
+                continue
+            if _horizons_overlap(left.payload, right.payload):
+                left_rc = left.payload.risk_constraints
+                right_rc = right.payload.risk_constraints
+                if left_rc is not None and right_rc is not None:
+                    pair_risks = {left_rc.risk_tolerance, right_rc.risk_tolerance}
+                    if pair_risks == {"conservative", "aggressive"}:
+                        risk_desc = (
+                            "Противоречивый профиль риска (conservative против aggressive) "
+                            "на пересекающемся горизонте."
+                        )
+                        _add_pair(
+                            left.goal_id,
+                            right.goal_id,
+                            kind="risk",
+                            severity="medium",
+                            desc_left=risk_desc,
+                            desc_right=risk_desc,
+                        )
+
+            left_high = left.payload.priority is not None and left.payload.priority.label in {"critical", "high"}
+            right_high = right.payload.priority is not None and right.payload.priority.label in {"critical", "high"}
+            if left_high and right_high:
+                left_dates = {d.due_at.date() for d in left.payload.deadlines if d.hard}
+                right_dates = {d.due_at.date() for d in right.payload.deadlines if d.hard}
+                left_dl = _effective_goal_deadline(left.payload)
+                right_dl = _effective_goal_deadline(right.payload)
+                if left_dl is not None:
+                    left_dates.add(left_dl.date())
+                if right_dl is not None:
+                    right_dates.add(right_dl.date())
+                if left_dates & right_dates:
+                    _add_pair(
+                        left.goal_id,
+                        right.goal_id,
+                        kind="deadline",
+                        severity="medium",
+                        desc_left="Совпадающая дата жёсткого дедлайна у высокоприоритетных целей.",
+                        desc_right="Совпадающая дата жёсткого дедлайна у высокоприоритетных целей.",
+                    )
+
+    # 3. Бюджетный конфликт по суммарному требуемому ежемесячному взносу.
+    if budget is not None:
+        demands: list[tuple[GoalRecord, Decimal]] = []
+        for g in active_goals:
+            target = g.payload.progress.target_amount
+            if target is None or target <= Decimal("0"):
+                continue
+            raw_current = g.payload.progress.current_amount
+            current = raw_current if raw_current is not None else Decimal("0")
+            remaining = max(Decimal("0"), target - current)
+            if remaining == Decimal("0"):
+                continue
+            dl = _effective_goal_deadline(g.payload)
+            if dl is None:
+                continue
+            delta_sec = Decimal(str((dl - effective_now).total_seconds()))
+            if delta_sec <= Decimal("0"):
+                continue
+            req = (remaining / (delta_sec / _SECONDS_PER_MONTH)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if req > Decimal("0"):
+                demands.append((g, req))
+
+        total_required = sum((req for _, req in demands), Decimal("0"))
+        if len(demands) >= 2 and total_required > budget:
+            severity: Literal["high", "blocking"] = (
+                "blocking" if (budget == Decimal("0") or total_required > budget * Decimal("1.5")) else "high"
+            )
+            desc = f"Суммарный требуемый взнос ({total_required}/мес) превышает бюджет ({budget}/мес)."
+            for idx, (left, _) in enumerate(demands):
+                for right, _ in demands[idx + 1 :]:
+                    _add_pair(
+                        left.goal_id,
+                        right.goal_id,
+                        kind="budget",
+                        severity=severity,
+                        desc_left=desc,
+                        desc_right=desc,
+                    )
+
+    return {
+        goal_id: tuple(sorted(items, key=lambda item: (item.conflict_id, item.conflicting_goal_id)))
+        for goal_id, items in found.items()
+        if items
+    }
 
 
 class PostgresGoalStore:
@@ -464,41 +982,82 @@ class PostgresGoalStore:
 
     @contextmanager
     def _goal_write_tx(self, client_id: str) -> Iterator[postgres.Connection]:
-        """Открывает транзакцию с клиентской advisory-блокировкой для мутаций иерархии целей."""
+        """Открывает транзакцию или точку сохранения с клиентской advisory-блокировкой для мутаций целей."""
         with self._lock:
             self._ensure_open()
-            self._conn.execute("BEGIN")
-            try:
-                self._conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':goals:' || %s, 0))",
-                    (client_id,),
-                )
-                yield self._conn
-                self._conn.commit()
-            except BaseException:
-                postgres._rollback_if_active(self._conn)
-                raise
+            if self._conn.in_transaction:
+                sp_name = f"sp_goal_{uuid4().hex}"
+                self._conn.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    self._conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':goals:' || %s, 0))",
+                        (client_id,),
+                    )
+                    yield self._conn
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+            else:
+                self._conn.execute("BEGIN")
+                try:
+                    self._conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':goals:' || %s, 0))",
+                        (client_id,),
+                    )
+                    yield self._conn
+                    self._conn.commit()
+                except BaseException:
+                    postgres._rollback_if_active(self._conn)
+                    raise
 
     @contextmanager
     def _plan_write_tx(self, client_id: str, plan_id: str) -> Iterator[postgres.Connection]:
-        """Открывает транзакцию с advisory-блокировкой пары ``(client_id, plan_id)`` для версий плана."""
+        """Открывает транзакцию или точку сохранения с advisory-блокировкой пары ``(client_id, plan_id)``."""
+        plan_lock_sql = (
+            "SELECT pg_advisory_xact_lock("
+            "hashtextextended(current_schema() || ':plan_versions:' || %s, 0))"
+        )
         with self._lock:
             self._ensure_open()
-            self._conn.execute("BEGIN")
-            try:
-                self._conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':plan_versions:' || %s, 0))",
-                    (_plan_lock_key(client_id, plan_id),),
-                )
-                yield self._conn
-                self._conn.commit()
-            except BaseException:
-                postgres._rollback_if_active(self._conn)
-                raise
+            if self._conn.in_transaction:
+                sp_name = f"sp_plan_{uuid4().hex}"
+                self._conn.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    self._conn.execute(plan_lock_sql, (_plan_lock_key(client_id, plan_id),))
+                    yield self._conn
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+            else:
+                self._conn.execute("BEGIN")
+                try:
+                    self._conn.execute(plan_lock_sql, (_plan_lock_key(client_id, plan_id),))
+                    yield self._conn
+                    self._conn.commit()
+                except BaseException:
+                    postgres._rollback_if_active(self._conn)
+                    raise
 
-    def _encrypt_goal_payload(self, client_id: str, goal_id: str, payload: GoalPayload) -> bytes:
-        """Шифрует ``GoalPayload`` с таблицей ``conversations.goals.payload`` и хэш-ключом ``[goal_id]``."""
-        envelope = {"v": _ENVELOPE_VERSION, "payload": payload.model_dump(mode="json")}
+    def _encrypt_goal_payload(
+        self,
+        client_id: str,
+        goal_id: str,
+        payload: GoalPayload,
+        *,
+        revision: int = 1,
+    ) -> bytes:
+        """Шифрует ``GoalPayload`` и ревизию с таблицей ``conversations.goals.payload`` и ключом ``[goal_id]``."""
+        envelope = {
+            "v": _ENVELOPE_VERSION,
+            "revision": revision,
+            "payload": payload.model_dump(mode="json"),
+        }
         raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return self._state_cipher.encrypt_bytes(
             raw,
@@ -522,6 +1081,9 @@ class PostgresGoalStore:
             envelope = json.loads(raw.decode("utf-8"))
             if not isinstance(envelope, dict) or "payload" not in envelope:
                 raise PrivacyStorageError("Некорректная структура конверта цели.")
+            raw_revision = envelope.get("revision", 1)
+            if not isinstance(raw_revision, int) or isinstance(raw_revision, bool) or raw_revision < 1:
+                raise PrivacyStorageError("Некорректное значение ревизии в конверте цели.")
             payload = GoalPayload.model_validate(envelope["payload"])
             created_at = _normalize_utc(row["created_at"], field_name="created_at")
             assert created_at is not None
@@ -534,6 +1096,7 @@ class PostgresGoalStore:
             parent_id=parent_id,
             payload=payload,
             created_at=created_at,
+            revision=raw_revision,
         )
 
     def _encrypt_plan_payload(
@@ -585,14 +1148,48 @@ class PostgresGoalStore:
             created_at=created_at,
         )
 
+    def _subtree_height_locked(
+        self,
+        db: postgres.Connection,
+        client_id: str,
+        goal_id: str,
+    ) -> int:
+        """Вычисляет высоту поддерева (число рёбер до самого глубокого потомка) под клиентской блокировкой."""
+        visited: set[str] = {goal_id}
+        frontier: list[str] = [goal_id]
+        height = 0
+
+        while frontier:
+            rows = db.execute(
+                "SELECT goal_id FROM goals WHERE client_id = %s AND parent_id = ANY(%s)",
+                (client_id, frontier),
+            ).fetchall()
+            next_frontier: list[str] = []
+            for row in rows:
+                child_id = str(row["goal_id"])
+                if child_id in visited:
+                    raise GoalCycleError("В поддереве целей обнаружен цикл.")
+                visited.add(child_id)
+                next_frontier.append(child_id)
+            if not next_frontier:
+                break
+            height += 1
+            if height >= _MAX_GOAL_DEPTH:
+                raise GoalCycleError(f"Превышена максимальная глубина иерархии целей ({_MAX_GOAL_DEPTH}).")
+            frontier = next_frontier
+
+        return height
+
     def _validate_parent_locked(
         self,
         db: postgres.Connection,
         client_id: str,
         goal_id: str,
         parent_id: str | None,
+        *,
+        include_subtree_height: bool = True,
     ) -> None:
-        """Проверяет существование родителя и отсутствие циклов/превышения глубины под клиентской блокировкой.
+        """Проверяет существование родителя, отсутствие циклов и суммарную глубину под клиентской блокировкой.
 
         Вызывает:
             GoalCycleError: Обнаружена самоссылка, цикл в цепочке предков или превышена глубина 64.
@@ -605,7 +1202,7 @@ class PostgresGoalStore:
 
         current: str | None = parent_id
         visited: set[str] = {goal_id}
-        depth = 0
+        ancestor_depth = 0
 
         while current is not None:
             row = db.execute(
@@ -613,19 +1210,25 @@ class PostgresGoalStore:
                 (client_id, current),
             ).fetchone()
             if row is None:
-                if depth == 0:
+                if ancestor_depth == 0:
                     raise GoalNotFoundError(f"Родительская цель {parent_id!r} не найдена.")
                 break
             if current in visited:
                 raise GoalCycleError("Обнаружен цикл в иерархии целей.")
             visited.add(current)
-            depth += 1
-            if depth >= _MAX_GOAL_DEPTH:
+            ancestor_depth += 1
+            if ancestor_depth >= _MAX_GOAL_DEPTH:
                 raise GoalCycleError(f"Превышена максимальная глубина иерархии целей ({_MAX_GOAL_DEPTH}).")
             next_parent = row["parent_id"]
             if next_parent == goal_id:
                 raise GoalCycleError("Изменение родителя создаёт цикл в иерархии целей.")
             current = str(next_parent) if next_parent is not None else None
+
+        subtree_height = (
+            self._subtree_height_locked(db, client_id, goal_id) if include_subtree_height else 0
+        )
+        if ancestor_depth + 1 + subtree_height > _MAX_GOAL_DEPTH:
+            raise GoalCycleError(f"Превышена максимальная глубина иерархии целей ({_MAX_GOAL_DEPTH}).")
 
     def create_goal(
         self,
@@ -668,8 +1271,19 @@ class PostgresGoalStore:
             if exists is not None:
                 raise GoalConflictError(f"Цель {validated_goal_id!r} уже существует.")
 
-            self._validate_parent_locked(db, validated_client_id, validated_goal_id, validated_parent_id)
-            encrypted = self._encrypt_goal_payload(validated_client_id, validated_goal_id, resolved_payload)
+            self._validate_parent_locked(
+                db,
+                validated_client_id,
+                validated_goal_id,
+                validated_parent_id,
+                include_subtree_height=False,
+            )
+            encrypted = self._encrypt_goal_payload(
+                validated_client_id,
+                validated_goal_id,
+                resolved_payload,
+                revision=1,
+            )
             try:
                 db.execute(
                     """
@@ -687,6 +1301,7 @@ class PostgresGoalStore:
             parent_id=validated_parent_id,
             payload=resolved_payload,
             created_at=created_at,
+            revision=1,
         )
 
     def get_goal(self, client_id: str, goal_id: str) -> GoalRecord | None:
@@ -714,86 +1329,36 @@ class PostgresGoalStore:
         payload: GoalPayload | Mapping[str, Any],
         *,
         parent_id: str | None = _UNSET,
+        expected_revision: int | None = None,
     ) -> GoalRecord:
-        """Обновляет содержимое существующей цели и при необходимости меняет её родителя.
+        """Обновляет содержимое существующей цели с оптимистичной проверкой ревизии и защитой иерархии.
 
         Аргументы:
             client_id: Идентификатор клиента-владельца.
             goal_id: Идентификатор обновляемой цели.
             payload: Новая полезная нагрузка ``GoalPayload`` или словарь.
             parent_id: Новый ``parent_id`` (или ``None`` для переноса в корень); если не задан, не меняется.
+            expected_revision: Необязательная ожидаемая ревизия цели для защиты от потерянных обновлений.
 
         Возвращает:
-            Обновлённую запись ``GoalRecord``.
+            Обновлённую запись ``GoalRecord`` с увеличенной ревизией.
 
         Вызывает:
+            GoalValidationError: Некорректные идентификаторы, ``expected_revision < 1`` или ``payload``.
             GoalNotFoundError: Цель или новый родитель не найдены.
-            GoalCycleError: Новый родитель создаёт цикл или превышает глубину.
+            GoalRevisionConflictError: Текущая ревизия цели не совпала с ``expected_revision``.
+            GoalCycleError: Новый родитель создаёт цикл или превышает глубину 64.
         """
         validated_client_id = _require_non_empty_id(client_id, "client_id")
         validated_goal_id = _require_non_empty_id(goal_id, "goal_id")
+        if expected_revision is not None:
+            if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 1:
+                raise GoalValidationError("Параметр expected_revision должен быть целым числом >= 1.")
         resolved_payload = _coerce_goal_payload(payload)
         change_parent = parent_id is not _UNSET
         validated_parent_id: str | None = None
         if change_parent and parent_id is not None:
             validated_parent_id = _require_non_empty_id(parent_id, "parent_id")
-
-        with self._goal_write_tx(validated_client_id) as db:
-            existing = db.execute(
-                "SELECT parent_id, created_at FROM goals WHERE client_id = %s AND goal_id = %s",
-                (validated_client_id, validated_goal_id),
-            ).fetchone()
-            if existing is None:
-                raise GoalNotFoundError(f"Цель {validated_goal_id!r} не найдена.")
-
-            target_parent = (
-                validated_parent_id
-                if change_parent
-                else (str(existing["parent_id"]) if existing["parent_id"] is not None else None)
-            )
-            if change_parent:
-                self._validate_parent_locked(db, validated_client_id, validated_goal_id, target_parent)
-
-            encrypted = self._encrypt_goal_payload(validated_client_id, validated_goal_id, resolved_payload)
-            db.execute(
-                """
-                UPDATE goals
-                SET parent_id = %s, payload = %s
-                WHERE client_id = %s AND goal_id = %s
-                """,
-                (target_parent, encrypted, validated_client_id, validated_goal_id),
-            )
-            created_at = _normalize_utc(existing["created_at"], field_name="created_at")
-            assert created_at is not None
-
-        return GoalRecord(
-            client_id=validated_client_id,
-            goal_id=validated_goal_id,
-            parent_id=target_parent,
-            payload=resolved_payload,
-            created_at=created_at,
-        )
-
-    def reparent_goal(self, client_id: str, goal_id: str, new_parent_id: str | None) -> GoalRecord:
-        """Переносит цель к новому родителю (или в корень) под клиентской блокировкой с защитой от циклов.
-
-        Аргументы:
-            client_id: Идентификатор клиента-владельца.
-            goal_id: Идентификатор переносимой цели.
-            new_parent_id: Идентификатор нового родителя либо ``None`` для корня.
-
-        Возвращает:
-            Обновлённую запись ``GoalRecord``.
-
-        Вызывает:
-            GoalNotFoundError: Переносимая цель или новый родитель не найдены.
-            GoalCycleError: Перенос создаёт цикл или превышает глубину 64.
-        """
-        validated_client_id = _require_non_empty_id(client_id, "client_id")
-        validated_goal_id = _require_non_empty_id(goal_id, "goal_id")
-        validated_parent_id = (
-            _require_non_empty_id(new_parent_id, "new_parent_id") if new_parent_id is not None else None
-        )
 
         with self._goal_write_tx(validated_client_id) as db:
             existing = db.execute(
@@ -807,12 +1372,107 @@ class PostgresGoalStore:
             if existing is None:
                 raise GoalNotFoundError(f"Цель {validated_goal_id!r} не найдена.")
 
-            self._validate_parent_locked(db, validated_client_id, validated_goal_id, validated_parent_id)
-            db.execute(
-                "UPDATE goals SET parent_id = %s WHERE client_id = %s AND goal_id = %s",
-                (validated_parent_id, validated_client_id, validated_goal_id),
+            current_record = self._decrypt_goal_row(existing)
+            if expected_revision is not None and current_record.revision != expected_revision:
+                raise GoalRevisionConflictError(
+                    f"Конфликт ревизии цели {validated_goal_id!r}: ожидалась {expected_revision}, "
+                    f"фактическая {current_record.revision}."
+                )
+
+            target_parent = validated_parent_id if change_parent else current_record.parent_id
+            if change_parent:
+                self._validate_parent_locked(db, validated_client_id, validated_goal_id, target_parent)
+
+            next_revision = current_record.revision + 1
+            encrypted = self._encrypt_goal_payload(
+                validated_client_id,
+                validated_goal_id,
+                resolved_payload,
+                revision=next_revision,
             )
+            db.execute(
+                """
+                UPDATE goals
+                SET parent_id = %s, payload = %s
+                WHERE client_id = %s AND goal_id = %s
+                """,
+                (target_parent, encrypted, validated_client_id, validated_goal_id),
+            )
+
+        return GoalRecord(
+            client_id=validated_client_id,
+            goal_id=validated_goal_id,
+            parent_id=target_parent,
+            payload=resolved_payload,
+            created_at=current_record.created_at,
+            revision=next_revision,
+        )
+
+    def reparent_goal(
+        self,
+        client_id: str,
+        goal_id: str,
+        new_parent_id: str | None,
+        *,
+        expected_revision: int | None = None,
+    ) -> GoalRecord:
+        """Переносит цель к новому родителю (или в корень) под клиентской блокировкой с защитой от циклов.
+
+        Аргументы:
+            client_id: Идентификатор клиента-владельца.
+            goal_id: Идентификатор переносимой цели.
+            new_parent_id: Идентификатор нового родителя либо ``None`` для корня.
+            expected_revision: Необязательная ожидаемая ревизия цели для оптимистичной блокировки.
+
+        Возвращает:
+            Обновлённую запись ``GoalRecord`` с увеличенной ревизией.
+
+        Вызывает:
+            GoalValidationError: Некорректные идентификаторы или ``expected_revision < 1``.
+            GoalNotFoundError: Переносимая цель или новый родитель не найдены.
+            GoalRevisionConflictError: Текущая ревизия цели не совпала с ``expected_revision``.
+            GoalCycleError: Перенос создаёт цикл или превышает суммарную глубину 64.
+        """
+        validated_client_id = _require_non_empty_id(client_id, "client_id")
+        validated_goal_id = _require_non_empty_id(goal_id, "goal_id")
+        validated_parent_id = (
+            _require_non_empty_id(new_parent_id, "new_parent_id") if new_parent_id is not None else None
+        )
+        if expected_revision is not None:
+            if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 1:
+                raise GoalValidationError("Параметр expected_revision должен быть целым числом >= 1.")
+
+        with self._goal_write_tx(validated_client_id) as db:
+            existing = db.execute(
+                """
+                SELECT client_id, goal_id, parent_id, payload, created_at
+                FROM goals
+                WHERE client_id = %s AND goal_id = %s
+                """,
+                (validated_client_id, validated_goal_id),
+            ).fetchone()
+            if existing is None:
+                raise GoalNotFoundError(f"Цель {validated_goal_id!r} не найдена.")
+
             record = self._decrypt_goal_row(existing)
+            if expected_revision is not None and record.revision != expected_revision:
+                raise GoalRevisionConflictError(
+                    f"Конфликт ревизии цели {validated_goal_id!r}: ожидалась {expected_revision}, "
+                    f"фактическая {record.revision}."
+                )
+
+            self._validate_parent_locked(db, validated_client_id, validated_goal_id, validated_parent_id)
+            next_revision = record.revision + 1
+            encrypted = self._encrypt_goal_payload(
+                validated_client_id,
+                validated_goal_id,
+                record.payload,
+                revision=next_revision,
+            )
+            db.execute(
+                "UPDATE goals SET parent_id = %s, payload = %s WHERE client_id = %s AND goal_id = %s",
+                (validated_parent_id, encrypted, validated_client_id, validated_goal_id),
+            )
 
         return GoalRecord(
             client_id=record.client_id,
@@ -820,6 +1480,7 @@ class PostgresGoalStore:
             parent_id=validated_parent_id,
             payload=record.payload,
             created_at=record.created_at,
+            revision=next_revision,
         )
 
     def delete_goal(self, client_id: str, goal_id: str) -> bool:
@@ -889,8 +1550,8 @@ class PostgresGoalStore:
         if status is not None:
             try:
                 resolved_status = status if isinstance(status, GoalStatus) else GoalStatus(status)
-            except ValueError as exc:
-                raise GoalValidationError(f"Недопустимый статус цели: {status!r}.") from exc
+            except ValueError:
+                raise GoalValidationError("Недопустимый статус цели.") from None
 
         clauses = ["client_id = %s"]
         params: list[Any] = [validated_client_id]
@@ -1219,6 +1880,18 @@ class PostgresGoalStore:
                 ).fetchall()
             return [self._decrypt_plan_row(row) for row in rows]
 
+    def analyze_client_conflicts(
+        self,
+        client_id: str,
+        *,
+        monthly_budget: Decimal | int | str | None = None,
+        as_of: datetime | None = None,
+    ) -> dict[str, tuple[GoalConflict, ...]]:
+        """Загружает цели клиента и детерминированно выявляет конфликты между активными целями."""
+        validated_client_id = _require_non_empty_id(client_id, "client_id")
+        goals = self.list_goals(validated_client_id, limit=10000, offset=0)
+        return detect_goal_conflicts(goals, monthly_budget=monthly_budget, as_of=as_of)
+
     def replay_plan_history(self, client_id: str, plan_id: str) -> list[PlanVersionRecord]:
         """Воспроизводит полную историю плана ``1..N`` с проверкой непрерывности версий и подлинности AEAD.
 
@@ -1276,6 +1949,7 @@ __all__ = [
     "GoalPriority",
     "GoalProgress",
     "GoalRecord",
+    "GoalRevisionConflictError",
     "GoalRiskConstraints",
     "GoalStatus",
     "GoalStorageError",
@@ -1286,4 +1960,7 @@ __all__ = [
     "PlanVersionRecord",
     "PostgresGoalStore",
     "ProposedSubgoal",
+    "assess_goal_feasibility",
+    "calculate_goal_progress",
+    "detect_goal_conflicts",
 ]

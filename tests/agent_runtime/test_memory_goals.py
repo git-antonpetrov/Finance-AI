@@ -12,6 +12,7 @@ from pathlib import Path
 import threading
 
 from langgraph.store.base import GetOp, ListNamespacesOp, MatchCondition, PutOp, SearchOp
+from pydantic import ValidationError
 import pytest
 
 from src.agent_runtime.privacy.errors import PrivacyStorageError
@@ -28,6 +29,7 @@ from src.agent_runtime.storage.goals import (
     GoalPayload,
     GoalPriority,
     GoalProgress,
+    GoalRevisionConflictError,
     GoalRiskConstraints,
     GoalStatus,
     GoalValidationError,
@@ -36,6 +38,9 @@ from src.agent_runtime.storage.goals import (
     PlanVersionPayload,
     PostgresGoalStore,
     ProposedSubgoal,
+    assess_goal_feasibility,
+    calculate_goal_progress,
+    detect_goal_conflicts,
 )
 from src.agent_runtime.storage.memory import (
     ActionMemoryPayload,
@@ -765,3 +770,630 @@ def test_legacy_state_check_and_thread_owners_preserved(monkeypatch: pytest.Monk
             thread_id="legacy-thread",
         )
         assert rec.thread_id == "legacy-thread"
+
+
+def test_access_policy_rejects_scalar_and_malformed_allowlists() -> None:
+    """Проверяет отклонение скалярных строк, байтов, словарей и пустых элементов в ``MemoryAccessPolicy`` (B1)."""
+    malformed_values: list[object] = [
+        "planner",
+        b"planner",
+        bytearray(b"planner"),
+        {"planner": True},
+        123,
+        ["planner", ""],
+        ["planner", "   "],
+        ["planner", 42],
+    ]
+    for bad in malformed_values:
+        with pytest.raises(ValidationError):
+            MemoryAccessPolicy(client_id="alice", allowed_agent_ids=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            MemoryAccessPolicy(client_id="alice", allowed_thread_ids=bad)  # type: ignore[arg-type]
+
+    for bad_scopes in (b"shared", {"shared": True}, 123, [123]):
+        with pytest.raises(ValidationError):
+            MemoryAccessPolicy(client_id="alice", scopes=bad_scopes)  # type: ignore[arg-type]
+
+    cipher = _make_cipher()
+    with PostgresMemoryStore(state_cipher=cipher) as raw_store:
+        policy = MemoryAccessPolicy(
+            client_id="alice",
+            scopes={MemoryScope.AGENT},
+            allowed_agent_ids={"planner"},
+        )
+        lg = LangGraphMemoryStore(raw_store, policy)
+        lg.put(("agent", "planner"), "ok", {"v": 1})
+        with pytest.raises(MemoryAccessError):
+            lg.put(("agent", "p"), "bad", {"v": 2})
+        with pytest.raises(MemoryAccessError):
+            lg.get(("agent", "p"), "bad")
+
+
+def test_langgraph_ttl_refresh_sync_async_pagination_and_concurrency() -> None:
+    """Проверяет атомарное продление TTL в ``GetOp``/``SearchOp``, пагинацию, async и конкурентность (B2)."""
+    cipher = _make_cipher()
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+
+    with PostgresMemoryStore(state_cipher=cipher) as raw_store:
+        policy = MemoryAccessPolicy(client_id="alice", scopes={MemoryScope.SHARED})
+        lg = LangGraphMemoryStore(raw_store, policy)
+
+        # Записываем запись с TTL = 1 минута (60 секунд).
+        lg._exec_put(PutOp(("shared", "ttl"), "k-refresh", {"v": 1}, ttl=1.0), now=t0)
+        lg._exec_put(PutOp(("shared", "ttl"), "k-norefresh", {"v": 2}, ttl=1.0), now=t0)
+
+        # Чтение с refresh_ttl=False не продлевает срок действия.
+        got_no_refresh = lg._exec_get(
+            GetOp(("shared", "ttl"), "k-norefresh", refresh_ttl=False),
+            now=t0 + timedelta(seconds=40),
+        )
+        assert got_no_refresh is not None
+        assert (
+            lg._exec_get(
+                GetOp(("shared", "ttl"), "k-norefresh", refresh_ttl=True),
+                now=t0 + timedelta(seconds=61),
+            )
+            is None
+        )
+
+        # Чтение с refresh_ttl=True (по умолчанию) продлевает срок действия до t0 + 100s.
+        got_refreshed = lg._exec_get(
+            GetOp(("shared", "ttl"), "k-refresh", refresh_ttl=True),
+            now=t0 + timedelta(seconds=40),
+        )
+        assert got_refreshed is not None
+        still_alive = lg._exec_get(
+            GetOp(("shared", "ttl"), "k-refresh", refresh_ttl=False),
+            now=t0 + timedelta(seconds=80),
+        )
+        assert still_alive is not None and still_alive.value == {"v": 1}
+
+        # После истечения запись не воскрешается повторным чтением с refresh_ttl=True.
+        assert (
+            lg._exec_get(
+                GetOp(("shared", "ttl"), "k-refresh", refresh_ttl=True),
+                now=t0 + timedelta(seconds=101),
+            )
+            is None
+        )
+        assert (
+            lg._exec_get(
+                GetOp(("shared", "ttl"), "k-refresh", refresh_ttl=False),
+                now=t0 + timedelta(seconds=105),
+            )
+            is None
+        )
+
+        # Пагинация SearchOp: продлеваются ТОЛЬКО элементы возвращённой страницы.
+        lg._exec_put(PutOp(("shared", "page"), "p1", {"order": 1}, ttl=1.0), now=t0)
+        lg._exec_put(PutOp(("shared", "page"), "p2", {"order": 2}, ttl=1.0), now=t0 + timedelta(seconds=1))
+        lg._exec_put(PutOp(("shared", "page"), "p3", {"order": 3}, ttl=1.0), now=t0 + timedelta(seconds=2))
+
+        # Сортировка по updated_at DESC: [p3, p2, p1]. Страница offset=1, limit=1 возвращает только p2.
+        page = lg._exec_search(
+            SearchOp(("shared", "page"), limit=1, offset=1, refresh_ttl=True),
+            now=t0 + timedelta(seconds=40),
+        )
+        assert [item.key for item in page] == ["p2"]
+
+        # В момент t0 + 70s p1 и p3 уже истекли, а p2 продлён до t0 + 100s.
+        after_page = lg._exec_search(
+            SearchOp(("shared", "page"), limit=10, offset=0, refresh_ttl=False),
+            now=t0 + timedelta(seconds=70),
+        )
+        assert [item.key for item in after_page] == ["p2"]
+
+        # Проверка sync/async публичных методов BaseStore с refresh_ttl=False и refresh_ttl=True.
+        lg.put(("shared", "pub"), "live", {"ok": True}, ttl=1.0)
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            orig_exp = db.execute(
+                "SELECT expires_at FROM memory_entries WHERE client_id = 'alice' AND memory_id = %s",
+                (
+                    "lg:"
+                    + sha256(b'[["shared","pub"],"live"]').hexdigest(),
+                ),
+            ).fetchone()[0]
+        assert lg.get(("shared", "pub"), "live", refresh_ttl=False) is not None
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            same_exp = db.execute(
+                "SELECT expires_at FROM memory_entries WHERE client_id = 'alice' AND memory_id = %s",
+                ("lg:" + sha256(b'[["shared","pub"],"live"]').hexdigest(),),
+            ).fetchone()[0]
+        assert same_exp == orig_exp
+
+        async def _check_async_refresh() -> None:
+            got = await lg.aget(("shared", "pub"), "live", refresh_ttl=True)
+            assert got is not None
+            searched = await lg.asearch(("shared", "pub"), refresh_ttl=True)
+            assert len(searched) == 1
+
+        asyncio.run(_check_async_refresh())
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            new_exp = db.execute(
+                "SELECT expires_at FROM memory_entries WHERE client_id = 'alice' AND memory_id = %s",
+                ("lg:" + sha256(b'[["shared","pub"],"live"]').hexdigest(),),
+            ).fetchone()[0]
+        assert new_exp >= orig_exp
+
+    # Конкурентный refresh_ttl и put на разных соединениях корректно сериализуются.
+    barrier = threading.Barrier(2)
+
+    def _worker_get() -> bool:
+        with PostgresMemoryStore(state_cipher=cipher) as s:
+            lg_w = LangGraphMemoryStore(s, MemoryAccessPolicy(client_id="alice", scopes={MemoryScope.SHARED}))
+            barrier.wait(timeout=5.0)
+            item = lg_w.get(("shared", "pub"), "live", refresh_ttl=True)
+            return item is not None
+
+    def _worker_put() -> bool:
+        with PostgresMemoryStore(state_cipher=cipher) as s:
+            lg_w = LangGraphMemoryStore(s, MemoryAccessPolicy(client_id="alice", scopes={MemoryScope.SHARED}))
+            barrier.wait(timeout=5.0)
+            lg_w.put(("shared", "pub"), "live", {"ok": True, "updated": 2}, ttl=2.0)
+            return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_worker_get)
+        f2 = pool.submit(_worker_put)
+        assert f1.result(timeout=10.0) is True
+        assert f2.result(timeout=10.0) is True
+
+
+def test_injected_connection_preserves_outer_transaction_on_success_and_failure() -> None:
+    """Проверяет, что переданное соединение не коммитит и не откатывает внешнюю транзакцию вызывающего кода (B3)."""
+    cipher = _make_cipher()
+    state = postgres.state_locator()
+
+    # 1. PostgresMemoryStore: успешная запись внутри внешней транзакции подчиняется внешнему ROLLBACK.
+    with closing(postgres.open_postgres(state, require_core=True)) as conn:
+        mem = PostgresMemoryStore(conn=conn, state_cipher=cipher)
+        conn.execute("BEGIN")
+        conn.execute(
+            "INSERT INTO thread_owners (thread_id, client_id, created_at) "
+            "VALUES ('outer-t1', 'alice', '2026-06-01T00:00:00+00:00')"
+        )
+        mem.put_preference("alice", {"key": "k", "value": "v"}, provenance=_prov(), memory_id="m-outer-rb")
+        assert conn.in_transaction is True
+        conn.rollback()
+
+    with PostgresMemoryStore(state_cipher=cipher) as check_mem:
+        assert check_mem.get_memory("alice", "m-outer-rb") is None
+
+    # 2. PostgresMemoryStore: ошибка внутри store откатывает только SAVEPOINT, сохраняя внешнюю транзакцию.
+    with closing(postgres.open_postgres(state, require_core=True)) as conn:
+        mem = PostgresMemoryStore(conn=conn, state_cipher=cipher)
+        conn.execute("BEGIN")
+        conn.execute(
+            "INSERT INTO thread_owners (thread_id, client_id, created_at) "
+            "VALUES ('outer-t2', 'alice', '2026-06-01T00:00:00+00:00')"
+        )
+        with pytest.raises(MemoryAccessError):
+            mem.put_episode(
+                "alice",
+                EpisodeMemoryPayload(summary="Запрещённый поток"),
+                provenance=_prov(),
+                scope=MemoryScope.THREAD,
+                thread_id="missing-thread",
+            )
+        assert conn.in_transaction is True
+        conn.commit()
+
+    with closing(postgres.open_postgres(state, require_core=True)) as check_db:
+        row = check_db.execute("SELECT client_id FROM thread_owners WHERE thread_id = 'outer-t2'").fetchone()
+        assert row is not None and row["client_id"] == "alice"
+
+    # 3. PostgresGoalStore: успех и ошибка внутри внешней транзакции не ломают внешний контроль транзакции.
+    with closing(postgres.open_postgres(state, require_core=True)) as conn:
+        goals = PostgresGoalStore(conn=conn, state_cipher=cipher)
+        conn.execute("BEGIN")
+        goals.create_goal("alice", "g-outer-rb", GoalPayload(title="Откатится"))
+        assert conn.in_transaction is True
+        conn.rollback()
+
+    with PostgresGoalStore(state_cipher=cipher) as check_goals:
+        assert check_goals.get_goal("alice", "g-outer-rb") is None
+
+    with closing(postgres.open_postgres(state, require_core=True)) as conn:
+        goals = PostgresGoalStore(conn=conn, state_cipher=cipher)
+        conn.execute("BEGIN")
+        goals.create_goal("alice", "g-outer-keep", GoalPayload(title="Сохранится"))
+        with pytest.raises(GoalConflictError):
+            goals.create_goal("alice", "g-outer-keep", GoalPayload(title="Дубликат"))
+        with pytest.raises(GoalCycleError):
+            goals.reparent_goal("alice", "g-outer-keep", "g-outer-keep")
+        with pytest.raises(GoalNotFoundError):
+            goals.create_plan_version("alice", "p-fail", "g-missing", PlanVersionPayload(summary="Нет цели"))
+        assert conn.in_transaction is True
+        goals.create_plan_version("alice", "p-ok", "g-outer-keep", PlanVersionPayload(summary="План в транзакции"))
+        assert conn.in_transaction is True
+        conn.commit()
+
+    with PostgresGoalStore(state_cipher=cipher) as check_goals:
+        assert check_goals.get_goal("alice", "g-outer-keep") is not None
+        assert check_goals.get_latest_plan_version("alice", "p-ok") is not None
+
+
+def test_goal_update_optimistic_revision_prevents_lost_updates() -> None:
+    """Проверяет монотонную ревизию цели и отклонение устаревшей записи двумя соединениями (B4)."""
+    cipher = _make_cipher()
+    with PostgresGoalStore(state_cipher=cipher) as s1, PostgresGoalStore(state_cipher=cipher) as s2:
+        created = s1.create_goal("alice", "g-rev", GoalPayload(title="Начальная цель"))
+        assert created.revision == 1
+
+        read_by_1 = s1.get_goal("alice", "g-rev")
+        read_by_2 = s2.get_goal("alice", "g-rev")
+        assert read_by_1 is not None and read_by_1.revision == 1
+        assert read_by_2 is not None and read_by_2.revision == 1
+
+        # Первое соединение успешно обновляет цель с expected_revision=1 -> revision=2.
+        updated = s1.update_goal(
+            "alice",
+            "g-rev",
+            GoalPayload(title="Обновление 1"),
+            expected_revision=read_by_1.revision,
+        )
+        assert updated.revision == 2
+
+        # Второе соединение пытается записать поверх устаревшей ревизии 1 -> GoalRevisionConflictError.
+        with pytest.raises(GoalRevisionConflictError):
+            s2.update_goal(
+                "alice",
+                "g-rev",
+                GoalPayload(title="Устаревшее обновление 2"),
+                expected_revision=read_by_2.revision,
+            )
+
+        # Первое обновление полностью сохранено.
+        persisted = s2.get_goal("alice", "g-rev")
+        assert persisted is not None
+        assert persisted.revision == 2
+        assert persisted.payload.title == "Обновление 1"
+
+        # Некорректный expected_revision отклоняется.
+        for bad_rev in (0, -1, True):
+            with pytest.raises(GoalValidationError):
+                s1.update_goal("alice", "g-rev", GoalPayload(title="x"), expected_revision=bad_rev)
+
+    # Конкурентное обновление с одинаковым expected_revision=2: ровно один успех и один конфликт.
+    barrier = threading.Barrier(2)
+
+    def _race_update(title: str) -> str:
+        with PostgresGoalStore(state_cipher=cipher) as worker:
+            barrier.wait(timeout=5.0)
+            try:
+                worker.update_goal("alice", "g-rev", GoalPayload(title=title), expected_revision=2)
+                return "ok"
+            except GoalRevisionConflictError:
+                return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race_update, "Гонка A")
+        f2 = pool.submit(_race_update, "Гонка B")
+        assert sorted([f1.result(timeout=10.0), f2.result(timeout=10.0)]) == ["conflict", "ok"]
+
+
+def test_goal_monetary_fields_reject_float_bool_and_non_finite() -> None:
+    """Проверяет отклонение ``float`` (включая ``0.1 + 0.2``), ``bool``, ``NaN`` и ``Infinity`` до приведения (B5)."""
+    bad_values: list[object] = [
+        0.1 + 0.2,
+        100.5,
+        True,
+        False,
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        "NaN",
+        "Infinity",
+        "",
+    ]
+    for bad in bad_values:
+        with pytest.raises(ValidationError):
+            GoalProgress(current_amount=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            GoalProgress(target_amount=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            GoalProgress(completion_pct=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            GoalRiskConstraints(risk_tolerance="moderate", liquidity_floor=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            GoalRiskConstraints(risk_tolerance="moderate", max_drawdown_pct=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            GoalFeasibility(score=bad)  # type: ignore[arg-type]
+
+    # Точные Decimal, int и десятичные строки принимаются без дрейфа.
+    progress = GoalProgress(
+        current_amount="0.30",
+        target_amount=100,
+        completion_pct=Decimal("0.30"),
+    )
+    assert progress.current_amount == Decimal("0.30")
+    assert progress.target_amount == Decimal("100")
+    assert progress.completion_pct == Decimal("0.30")
+
+
+def test_deterministic_progress_feasibility_and_conflict_detection() -> None:
+    """Проверяет детерминированный расчёт прогресса, достижимости и выявления конфликтов целей (B6)."""
+    now = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+
+    # 1. Прогресс: обычное отношение, переполнение, нулевая цель и отрицательный остаток.
+    p_third = calculate_goal_progress(Decimal("100"), Decimal("300"), updated_at=now)
+    assert p_third.completion_pct == Decimal("33.33")
+    assert p_third.status is GoalStatus.ACTIVE
+
+    p_over = calculate_goal_progress("1500", "1000", updated_at=now)
+    assert p_over.completion_pct == Decimal("100.00")
+    assert p_over.status is GoalStatus.COMPLETED
+
+    p_zero_target_ok = calculate_goal_progress(0, 0, updated_at=now)
+    assert p_zero_target_ok.completion_pct == Decimal("100.00")
+    assert p_zero_target_ok.status is GoalStatus.COMPLETED
+
+    p_zero_target_neg = calculate_goal_progress(Decimal("-10"), Decimal("0"), updated_at=now)
+    assert p_zero_target_neg.completion_pct == Decimal("0.00")
+
+    with pytest.raises(GoalValidationError):
+        calculate_goal_progress(10, -1)
+    with pytest.raises(GoalValidationError):
+        calculate_goal_progress(0.1 + 0.2, 1)  # type: ignore[arg-type]
+
+    # 2. Достижимость: feasible, at_risk, infeasible, expired, liquidity_floor, unknown.
+    horizon_10m = GoalHorizon(horizon_type="short", deadline=now + timedelta(days=300))
+    payload_base = GoalPayload(
+        title="Подушка",
+        horizon=horizon_10m,
+        risk_constraints=GoalRiskConstraints(risk_tolerance="conservative", liquidity_floor=Decimal("50000")),
+        progress=calculate_goal_progress(Decimal("200000"), Decimal("1200000"), updated_at=now),
+    )
+    # Остаток 1_000_000 за 10 месяцев -> требуется 100_000/мес.
+    f_ok = assess_goal_feasibility(
+        payload_base,
+        monthly_contribution_capacity=Decimal("100000"),
+        available_liquidity=Decimal("60000"),
+        as_of=now,
+    )
+    assert f_ok.status == "feasible" and f_ok.score == Decimal("1.0000")
+
+    f_risk = assess_goal_feasibility(
+        payload_base,
+        monthly_contribution_capacity=Decimal("80000"),
+        available_liquidity=Decimal("60000"),
+        as_of=now,
+    )
+    assert f_risk.status == "at_risk" and f_risk.score == Decimal("0.8000")
+
+    f_infeasible = assess_goal_feasibility(
+        payload_base,
+        monthly_contribution_capacity=Decimal("50000"),
+        available_liquidity=Decimal("60000"),
+        as_of=now,
+    )
+    assert f_infeasible.status == "infeasible" and f_infeasible.score == Decimal("0.5000")
+
+    f_liq = assess_goal_feasibility(
+        payload_base,
+        monthly_contribution_capacity=Decimal("200000"),
+        available_liquidity=Decimal("10000"),
+        as_of=now,
+    )
+    assert f_liq.status == "infeasible" and f_liq.score == Decimal("0.0000")
+
+    f_expired = assess_goal_feasibility(
+        payload_base,
+        monthly_contribution_capacity=Decimal("200000"),
+        as_of=now + timedelta(days=301),
+    )
+    assert f_expired.status == "infeasible" and f_expired.score == Decimal("0.0000")
+
+    f_unknown = assess_goal_feasibility(GoalPayload(title="Без суммы"), as_of=now)
+    assert f_unknown.status == "unknown" and f_unknown.score is None
+
+    # 3. Выявление конфликтов через PostgresGoalStore.analyze_client_conflicts и detect_goal_conflicts.
+    cipher = _make_cipher()
+    with PostgresGoalStore(state_cipher=cipher) as goals:
+        g_parent = goals.create_goal(
+            "alice",
+            "g-parent",
+            GoalPayload(
+                title="Квартира",
+                horizon=GoalHorizon(horizon_type="medium", deadline=now + timedelta(days=300)),
+                priority=GoalPriority(rank=90, label="high"),
+                risk_constraints=GoalRiskConstraints(risk_tolerance="conservative", max_drawdown_pct=Decimal("5")),
+                progress=calculate_goal_progress(0, Decimal("600000"), updated_at=now),
+            ),
+        )
+        goals.create_goal(
+            "alice",
+            "g-child",
+            GoalPayload(
+                title="Подцель с более поздним сроком и высоким риском",
+                horizon=GoalHorizon(horizon_type="long", deadline=now + timedelta(days=400)),
+                risk_constraints=GoalRiskConstraints(risk_tolerance="aggressive", max_drawdown_pct=Decimal("25")),
+                progress=calculate_goal_progress(0, Decimal("300000"), updated_at=now),
+            ),
+            parent_id=g_parent.goal_id,
+        )
+        goals.create_goal(
+            "alice",
+            "g-peer",
+            GoalPayload(
+                title="Агрессивная параллельная цель с тем же дедлайном",
+                horizon=GoalHorizon(horizon_type="medium", deadline=now + timedelta(days=300)),
+                priority=GoalPriority(rank=85, label="critical"),
+                risk_constraints=GoalRiskConstraints(risk_tolerance="aggressive"),
+                progress=calculate_goal_progress(0, Decimal("600000"), updated_at=now),
+            ),
+        )
+        goals.create_goal(
+            "alice",
+            "g-done",
+            GoalPayload(
+                title="Завершённая цель не участвует в конфликтах",
+                horizon=GoalHorizon(horizon_type="medium", deadline=now + timedelta(days=300)),
+                risk_constraints=GoalRiskConstraints(risk_tolerance="aggressive"),
+                progress=calculate_goal_progress(Decimal("100"), Decimal("100"), updated_at=now),
+            ),
+        )
+
+        conflicts = goals.analyze_client_conflicts("alice", monthly_budget=Decimal("50000"), as_of=now)
+        assert "g-done" not in conflicts
+        child_kinds = {c.kind for c in conflicts["g-child"]}
+        assert {"deadline", "risk", "budget"}.issubset(child_kinds)
+        peer_kinds = {c.kind for c in conflicts["g-peer"]}
+        assert {"deadline", "risk", "budget"}.issubset(peer_kinds)
+
+        # Прямой вызов detect_goal_conflicts детерминирован и совпадает с результатом хранилища.
+        direct = detect_goal_conflicts(goals.list_goals("alice"), monthly_budget=Decimal("50000"), as_of=now)
+        assert direct == conflicts
+
+
+def test_validation_errors_do_not_leak_confidential_markers() -> None:
+    """Проверяет, что ошибки валидации памяти, provenance, целей и планов не раскрывают переданные значения (B7)."""
+    marker = "CONFIDENTIAL_MARKER_991122"
+    cipher = _make_cipher()
+
+    with PostgresMemoryStore(state_cipher=cipher) as mem, PostgresGoalStore(state_cipher=cipher) as goals:
+        with pytest.raises(MemoryValidationError) as mem_content_exc:
+            mem.put_memory(
+                "alice",
+                scope=MemoryScope.SHARED,
+                kind=MemoryKind.PREFERENCE,
+                content={"key": "k", "value": "v", "unexpected_secret": marker},
+                provenance=_prov(),
+            )
+        assert marker not in str(mem_content_exc.value)
+        assert marker not in repr(mem_content_exc.value)
+        assert mem_content_exc.value.__cause__ is None
+        assert "unexpected_secret" in str(mem_content_exc.value)
+
+        with pytest.raises(MemoryValidationError) as mem_prov_exc:
+            mem.put_memory(
+                "alice",
+                scope=MemoryScope.SHARED,
+                kind=MemoryKind.GENERAL,
+                content={"data": {}},
+                provenance={"source": "s", "confidence": marker},
+            )
+        assert marker not in str(mem_prov_exc.value)
+        assert mem_prov_exc.value.__cause__ is None
+        assert "confidence" in str(mem_prov_exc.value)
+
+        with pytest.raises(MemoryValidationError) as mem_scope_exc:
+            mem.put_memory("alice", scope=marker, kind=MemoryKind.GENERAL, content={"data": {}}, provenance=_prov())
+        assert marker not in str(mem_scope_exc.value)
+        assert mem_scope_exc.value.__cause__ is None
+
+        with pytest.raises(MemoryValidationError) as mem_kind_exc:
+            mem.list_memories("alice", scope=MemoryScope.SHARED, kinds=[marker])
+        assert marker not in str(mem_kind_exc.value)
+        assert mem_kind_exc.value.__cause__ is None
+
+        with pytest.raises(GoalValidationError) as goal_exc:
+            goals.create_goal(
+                "alice",
+                "g-bad",
+                {"title": "t", "progress": {"current_amount": marker}},
+            )
+        assert marker not in str(goal_exc.value)
+        assert marker not in repr(goal_exc.value)
+        assert goal_exc.value.__cause__ is None
+        assert "progress.current_amount" in str(goal_exc.value)
+
+        with pytest.raises(GoalValidationError) as plan_exc:
+            goals.create_plan_version("alice", "p-bad", "g-bad", {"summary": "s", "extra_secret": marker})
+        assert marker not in str(plan_exc.value)
+        assert plan_exc.value.__cause__ is None
+        assert "extra_secret" in str(plan_exc.value)
+
+        with pytest.raises(GoalValidationError) as status_exc:
+            goals.list_goals("alice", status=marker)
+        assert marker not in str(status_exc.value)
+        assert status_exc.value.__cause__ is None
+
+
+def test_reparenting_enforces_combined_ancestor_and_subtree_depth() -> None:
+    """Проверяет учёт высоты переносимого поддерева при проверке максимальной глубины 64 (N1)."""
+    cipher = _make_cipher()
+    with PostgresGoalStore(state_cipher=cipher) as goals:
+        # Цепочка A длиной 32 узла (a0..a31).
+        prev_a: str | None = None
+        for idx in range(32):
+            gid = f"a-{idx}"
+            goals.create_goal("alice", gid, GoalPayload(title=gid), parent_id=prev_a)
+            prev_a = gid
+
+        # Цепочка B длиной 32 узла (b0..b31).
+        prev_b: str | None = None
+        for idx in range(32):
+            gid = f"b-{idx}"
+            goals.create_goal("alice", gid, GoalPayload(title=gid), parent_id=prev_b)
+            prev_b = gid
+
+        # Перенос b-0 под a-31 даёт ровно 64 узла в цепочке (предел) -> разрешено.
+        moved = goals.reparent_goal("alice", "b-0", "a-31")
+        assert moved.parent_id == "a-31"
+        assert len(goals.get_ancestors("alice", "b-31")) == 63
+
+        # Возвращаем b-0 в корень и добавляем b-32 (цепочка B становится длиной 33).
+        goals.reparent_goal("alice", "b-0", None)
+        goals.create_goal("alice", "b-32", GoalPayload(title="b-32"), parent_id="b-31")
+
+        # Перенос b-0 (высота поддерева 32) под a-31 (32 предка) дал бы 65 > 64 -> GoalCycleError.
+        with pytest.raises(GoalCycleError):
+            goals.reparent_goal("alice", "b-0", "a-31")
+
+        b0 = goals.get_goal("alice", "b-0")
+        assert b0 is not None and b0.parent_id is None
+
+
+def test_restricted_search_pushes_allowlist_to_sql_without_decrypting_inaccessible_rows() -> None:
+    """Проверяет, что SQL-фильтрация allowlist не расшифровывает повреждённые недоступные записи (N2)."""
+    cipher = _make_cipher()
+    with PostgresThreadOwnerStore() as owners:
+        assert owners.claim_thread_owner("t-allowed", "alice")
+        assert owners.claim_thread_owner("t-forbidden", "alice")
+
+    with PostgresMemoryStore(state_cipher=cipher) as raw_store:
+        full_policy = MemoryAccessPolicy(
+            client_id="alice",
+            scopes={MemoryScope.SHARED, MemoryScope.AGENT, MemoryScope.THREAD},
+        )
+        full_lg = LangGraphMemoryStore(raw_store, full_policy)
+        full_lg.put(("agent", "allowed-agent"), "ok", {"msg": "allowed_agent_ok"})
+        full_lg.put(("agent", "forbidden-agent"), "bad", {"msg": "forbidden_agent_corrupt"})
+        full_lg.put(("thread", "t-allowed"), "ok", {"msg": "allowed_thread_ok"})
+        full_lg.put(("thread", "t-forbidden"), "bad", {"msg": "forbidden_thread_corrupt"})
+
+        # Портим шифротекст в запрещённых пространствах имён (сохраняя заголовок PENC1\0).
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            for col, val in (("agent_id", "forbidden-agent"), ("thread_id", "t-forbidden")):
+                row = db.execute(
+                    f"SELECT memory_id, payload FROM memory_entries WHERE client_id = 'alice' AND {col} = %s",
+                    (val,),
+                ).fetchone()
+                assert row is not None
+                corrupted = row["payload"][:-1] + bytes([row["payload"][-1] ^ 0xFF])
+                db.execute(
+                    "UPDATE memory_entries SET payload = %s WHERE client_id = 'alice' AND memory_id = %s",
+                    (corrupted, row["memory_id"]),
+                )
+
+        # Ограниченный поиск и перечисление не обращаются к повреждённым недоступным записям.
+        restricted_policy = MemoryAccessPolicy(
+            client_id="alice",
+            scopes={MemoryScope.AGENT, MemoryScope.THREAD},
+            allowed_agent_ids={"allowed-agent"},
+            allowed_thread_ids={"t-allowed"},
+        )
+        restricted_lg = LangGraphMemoryStore(raw_store, restricted_policy)
+
+        agent_hits = restricted_lg.search(("agent",))
+        assert [item.value["msg"] for item in agent_hits] == ["allowed_agent_ok"]
+
+        thread_hits = restricted_lg.search(("thread",))
+        assert [item.value["msg"] for item in thread_hits] == ["allowed_thread_ok"]
+
+        all_hits = restricted_lg.search(())
+        assert {item.value["msg"] for item in all_hits} == {"allowed_agent_ok", "allowed_thread_ok"}
+
+        namespaces = restricted_lg.list_namespaces()
+        assert namespaces == [("agent", "allowed-agent"), ("thread", "t-allowed")]
