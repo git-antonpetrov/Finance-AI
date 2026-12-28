@@ -295,6 +295,7 @@
     <File Path="../src/agent_runtime/storage/migrations/001_initial.sql" />
     <File Path="../src/agent_runtime/storage/migrations/002_domains.sql" />
     <File Path="../src/agent_runtime/storage/migrations/003_core.sql" />
+    <File Path="../src/agent_runtime/storage/migrations/004_entitlements.sql" />
   </Folder>
   <Folder Name="/Source Code/Common/">
     <Project Path="python/Shared Libraries.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="60cd0ace-7519-5d2e-ae32-c711e084e5d0">

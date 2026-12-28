@@ -39,7 +39,12 @@ def test_unfinished_journal_prevents_start(suffix, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "change", ["INSERT INTO schema_migrations VALUES (4)", "DELETE FROM schema_migrations WHERE version=2"]
+    "change",
+    [
+        "INSERT INTO schema_migrations VALUES (5)",
+        "DELETE FROM schema_migrations WHERE version=2",
+        "DELETE FROM schema_migrations WHERE version=3",
+    ],
 )
 def test_unsupported_schema_prevents_start(change: str) -> None:
     """Отклоняет неизвестную версию и пропуски в журнале миграций."""
@@ -53,6 +58,10 @@ def test_core_requires_migration_marker() -> None:
     """Отключает новые возможности до регистрации миграции даже при наличии таблиц."""
     with closing(postgres.open_postgres(require_core=True)) as db:
         assert db.core_available
+        assert db.entitlements_available
+        db.execute("DELETE FROM schema_migrations WHERE version=4")
+    with closing(postgres.open_postgres(require_core=True)) as db:
+        assert db.core_available and not db.entitlements_available
         db.execute("DELETE FROM schema_migrations WHERE version=3")
     with closing(postgres.open_postgres()) as db, db:
         assert not db.core_available
