@@ -59,6 +59,7 @@ class Connection:
 
     def __init__(self, raw: psycopg2.extensions.connection) -> None:
         self._raw = raw
+        self.core_available = False
         raw.autocommit = True
         binary = new_type(
             (17,), "BYTES", lambda value, cur: bytes(psycopg2.BINARY(value, cur)) if value is not None else None
@@ -89,6 +90,28 @@ class Connection:
         except BaseException:
             self.rollback()
             raise
+
+    def lock_limit_bucket(self, client_id: str, grant_id: str, bucket_id: str) -> Row:
+        """Блокирует полномочие и лимит до конца транзакции, в том числе до первого резерва.
+
+        Возвращает зашифрованные условия и лимит вместе со сроком и отметкой отзыва.
+        Вызывающий код проверяет их и читает резервы после блокировки в той же транзакции.
+        """
+        if not self.core_available or not self.in_transaction:
+            raise OperationalError("Блокировка лимита требует схему версии 3 и открытую транзакцию.")
+        row = self.execute(
+            """
+            SELECT g.payload AS grant_payload, g.valid_from, g.expires_at, g.revoked_at, b.payload AS bucket_payload
+            FROM authority_grants AS g
+            JOIN limit_buckets AS b USING (client_id, grant_id)
+            WHERE g.client_id = %s AND g.grant_id = %s AND b.bucket_id = %s
+            FOR UPDATE OF g, b
+            """,
+            (client_id, grant_id, bucket_id),
+        ).fetchone()
+        if row is None:
+            raise OperationalError("Лимит для указанного полномочия не найден.")
+        return row
 
     def commit(self) -> None:
         """Фиксирует явную транзакцию."""
@@ -146,12 +169,18 @@ def _check_legacy(db: Connection) -> None:
         raise OperationalError("Требуется перенос предыдущего состояния рантайма.")
 
 
-def open_postgres(state: str | Path = "runtime", *, for_import: bool = False) -> Connection:
-    """Проверяет версию схемы перед доступом к прикладным данным."""
+def open_postgres(
+    state: str | Path = "runtime", *, for_import: bool = False, require_core: bool = False
+) -> Connection:
+    """Разрешает прежние операции на версиях 2 и 3, а доступ к новым таблицам только на версии 3."""
     db = Connection(_connect(state))
     try:
-        if [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")] != [1, 2]:
+        versions = tuple(row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version"))
+        if versions not in ((1, 2), (1, 2, 3)):
             raise OperationalError("Несовместимая версия схемы PostgreSQL рантайма.")
+        db.core_available = versions == (1, 2, 3)
+        if require_core and not db.core_available:
+            raise OperationalError("Для новых функций ядра требуется версия схемы 3.")
         if not for_import:
             _check_legacy(db)
         return db

@@ -118,7 +118,7 @@ ALTER ROLE runtime_app IN DATABASE runtime_db SET search_path TO
 CREATE TABLE IF NOT EXISTS security.schema_migrations (version int PRIMARY KEY);
 DO $$
 BEGIN
-    IF EXISTS (SELECT FROM security.schema_migrations WHERE version NOT IN (1, 2))
+    IF EXISTS (SELECT FROM security.schema_migrations WHERE version NOT IN (1, 2, 3))
        OR (SELECT count(*) <> coalesce(max(version), 0) FROM security.schema_migrations) THEN
         RAISE EXCEPTION 'Несовместимая версия схемы runtime_db';
     END IF;
@@ -134,6 +134,11 @@ SELECT NOT EXISTS (SELECT FROM security.schema_migrations WHERE version = 2) AS 
 \i /runtime-migrations/002_domains.sql
 INSERT INTO security.schema_migrations(version) VALUES (2);
 \endif
+SELECT NOT EXISTS (SELECT FROM security.schema_migrations WHERE version = 3) AS apply_core \gset
+\if :apply_core
+\i /runtime-migrations/003_core.sql
+INSERT INTO security.schema_migrations(version) VALUES (3);
+\endif
 
 REVOKE ALL ON SCHEMA
     conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
@@ -146,6 +151,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA
     TO runtime_app;
 REVOKE INSERT, UPDATE, DELETE ON security.schema_migrations FROM runtime_app;
 REVOKE UPDATE, DELETE ON security.sqlite_imports FROM runtime_app;
+REVOKE UPDATE, DELETE ON conversations.plan_versions, operations.decision_records,
+    jobs.task_events, analytics.usage_records FROM runtime_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA
     conversations, checkpoints, jobs, privacy, operations, confirmations, connectors, analytics, security
     TO runtime_app;
