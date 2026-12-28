@@ -24,7 +24,7 @@ def build(read: Read) -> Read:
     return read_graph("digital", read)
 
 
-def _money(value: object, *, field_name: str) -> Decimal:
+def _money(value: object, *, field_name: str, allow_negative: bool = True) -> Decimal:
     """Преобразует точную денежную сумму в ``Decimal``, отклоняя ``float`` и ``bool``."""
     if isinstance(value, (bool, float)) or value is None:
         raise ValueError(f"Поле {field_name} требует Decimal, int или строки без float.")
@@ -41,6 +41,8 @@ def _money(value: object, *, field_name: str) -> Decimal:
         raise ValueError(f"Поле {field_name} имеет неподдерживаемый тип.")
     if not dec.is_finite():
         raise ValueError(f"Поле {field_name} должно быть конечным числом.")
+    if not allow_negative and dec < Decimal("0"):
+        raise ValueError(f"Поле {field_name} не может быть отрицательным.")
     return dec.quantize(_QUANT, rounding=ROUND_HALF_UP)
 
 
@@ -112,8 +114,22 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
     snapshot_dt = _parse_utc(dataset.get("snapshot_at"))
     freshness_status = "missing"
     if snapshot_dt is not None:
-        age_seconds = max(0, int((as_of - snapshot_dt).total_seconds()))
-        freshness_status = "fresh" if age_seconds <= state["max_freshness_hours"] * 3600 else "stale"
+        if snapshot_dt > as_of:
+            freshness_status = "future_dated"
+        else:
+            age_seconds = int((as_of - snapshot_dt).total_seconds())
+            freshness_status = "fresh" if age_seconds <= state["max_freshness_hours"] * 3600 else "stale"
+    if freshness_status == "future_dated":
+        return {
+            "outcome": {
+                "domain": "digital",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "future_dated",
+                "message": "Снимок кошелька цифрового рубля имеет метку времени в будущем.",
+                "freshness_status": freshness_status,
+            }
+        }
     if state["require_fresh"] and freshness_status != "fresh":
         return {
             "outcome": {
@@ -141,7 +157,11 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         }
 
     try:
-        proposed = _money(state["proposed_collateral"], field_name="proposed_collateral")
+        proposed = _money(
+            state["proposed_collateral"],
+            field_name="proposed_collateral",
+            allow_negative=False,
+        )
     except ValueError:
         return {
             "outcome": {
@@ -149,17 +169,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
                 "intent": intent,
                 "status": "abstained",
                 "reason": "invalid_monetary_data",
-                "message": "Предлагаемое обеспечение имеет некорректное денежное значение.",
-            }
-        }
-    if proposed < _ZERO:
-        return {
-            "outcome": {
-                "domain": "digital",
-                "intent": intent,
-                "status": "abstained",
-                "reason": "invalid_monetary_data",
-                "message": "Предлагаемое обеспечение не может быть отрицательным.",
+                "message": "Предлагаемое обеспечение имеет некорректное или отрицательное денежное значение.",
             }
         }
 
@@ -171,7 +181,11 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             continue
         wallet_id = str(wallet.get("wallet_id") or "default")
         try:
-            balance = _money(wallet.get("balance", "0.00"), field_name="wallet.balance")
+            balance = _money(
+                wallet.get("balance", "0.00"),
+                field_name="wallet.balance",
+                allow_negative=False,
+            )
         except ValueError:
             return {
                 "outcome": {
@@ -179,17 +193,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
                     "intent": intent,
                     "status": "abstained",
                     "reason": "invalid_monetary_data",
-                    "message": "Баланс кошелька цифрового рубля содержит некорректную сумму.",
-                }
-            }
-        if balance < _ZERO:
-            return {
-                "outcome": {
-                    "domain": "digital",
-                    "intent": intent,
-                    "status": "abstained",
-                    "reason": "invalid_monetary_data",
-                    "message": "Баланс кошелька цифрового рубля не может быть отрицательным.",
+                    "message": "Баланс кошелька цифрового рубля содержит некорректную или отрицательную сумму.",
                 }
             }
         source = str(wallet.get("source") or "platform")
@@ -233,7 +237,11 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         if status not in ("active", "locked", "pending"):
             continue
         try:
-            locked = _money(contract.get("locked_amount", "0.00"), field_name="smart_contract.locked_amount")
+            locked = _money(
+                contract.get("locked_amount", "0.00"),
+                field_name="smart_contract.locked_amount",
+                allow_negative=False,
+            )
         except ValueError:
             return {
                 "outcome": {
@@ -241,17 +249,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
                     "intent": intent,
                     "status": "abstained",
                     "reason": "invalid_monetary_data",
-                    "message": "Обеспечение смарт-контракта содержит некорректную сумму.",
-                }
-            }
-        if locked < _ZERO:
-            return {
-                "outcome": {
-                    "domain": "digital",
-                    "intent": intent,
-                    "status": "abstained",
-                    "reason": "invalid_monetary_data",
-                    "message": "Заблокированное обеспечение смарт-контракта не может быть отрицательным.",
+                    "message": "Обеспечение смарт-контракта содержит некорректную или отрицательную сумму.",
                 }
             }
         locked_collateral = (locked_collateral + locked).quantize(_QUANT, ROUND_HALF_UP)

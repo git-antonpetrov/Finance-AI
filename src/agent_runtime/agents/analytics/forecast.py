@@ -17,7 +17,7 @@ _SCORE_QUANT = Decimal("0.0001")
 _MAX_HORIZON = 60
 
 ForecastStatus = Literal["forecast_ready", "forecast_abstained"]
-FreshnessStatus = Literal["fresh", "stale", "missing"]
+FreshnessStatus = Literal["fresh", "stale", "missing", "future_dated"]
 CompletenessStatus = Literal["complete", "partial", "insufficient"]
 AnomalyDirection = Literal["surge", "drop"]
 
@@ -312,9 +312,10 @@ def _compute_freshness(
     if not observations:
         return None, "missing", None
     latest = max(item.recorded_at for item in observations)
+    if latest > as_of:
+        return latest, "future_dated", None
     delta_seconds = int((as_of - latest).total_seconds())
-    clamped_seconds = max(delta_seconds, 0)
-    age_fraction = Fraction(clamped_seconds, 3600)
+    age_fraction = Fraction(delta_seconds, 3600)
     age_hours = _fraction_to_decimal(age_fraction, quant=_MONEY_QUANT)
     status: FreshnessStatus = "fresh" if age_fraction <= Fraction(max_freshness_hours, 1) else "stale"
     return latest, status, age_hours
@@ -383,7 +384,7 @@ def _compute_confidence(
     anomaly_count: int,
 ) -> Decimal:
     """Рассчитывает детерминированную оценку уверенности прогноза в диапазоне ``[0, 1]``."""
-    if observed_periods <= 0 or freshness_status == "missing":
+    if observed_periods <= 0 or freshness_status in ("missing", "future_dated"):
         return Decimal("0.0000")
     depth_factor = min(Fraction(observed_periods, 6), Fraction(1, 1))
     freshness_factor = Fraction(1, 1) if freshness_status == "fresh" else Fraction(6, 10)
@@ -423,6 +424,36 @@ def build_cashflow_forecast(request: ForecastRequest) -> ForecastResult:
         as_of=as_of,
         max_freshness_hours=request.max_freshness_hours,
     )
+
+    if freshness_status == "future_dated":
+        completeness_status_future: CompletenessStatus = (
+            "insufficient"
+            if observed_count < request.min_observations
+            else ("complete" if completeness_frac == Fraction(1, 1) else "partial")
+        )
+        return ForecastResult(
+            status="forecast_abstained",
+            abstention_reason="Обнаружены наблюдения с меткой времени в будущем относительно as_of.",
+            currency=request.currency,
+            as_of=as_of.isoformat(),
+            latest_snapshot_at=latest_dt.isoformat() if latest_dt is not None else None,
+            freshness_status="future_dated",
+            age_hours=None,
+            completeness_status=completeness_status_future,
+            completeness_ratio=completeness_ratio,
+            observed_periods=observed_count,
+            expected_periods=expected_count,
+            confidence_score=Decimal("0.0000"),
+            baseline_income=_ZERO,
+            baseline_expense=_ZERO,
+            baseline_net_flow=_ZERO,
+            points=(),
+            shortfall_detected=request.current_balance < request.liquidity_floor,
+            first_shortfall_period=0 if request.current_balance < request.liquidity_floor else None,
+            max_shortfall_amount=max(_ZERO, request.liquidity_floor - request.current_balance),
+            anomalies=(),
+            assumptions=("Прогноз не построен из-за снимков с датой в будущем.",),
+        )
 
     if observed_count < request.min_observations:
         return ForecastResult(
@@ -606,13 +637,23 @@ def forecast_from_snapshots(
         Результат ``ForecastResult`` с явным отказом при нехватке данных.
     """
     target_currency = currency.strip().upper()
+    target_client_id = client_id.strip()
+    as_of_utc = _normalize_utc(as_of, field_name="as_of") if as_of is not None else datetime.now(UTC)
 
     # Нормализуем и сортируем снимки детерминированно для независимости от порядка входа.
     parsed_snaps: list[tuple[datetime, str, str, Mapping[str, Any], Mapping[str, Any]]] = []
     for snap in snapshots:
+        if not isinstance(snap, Mapping):
+            continue
+        snap_owner = snap.get("client_id")
+        if snap_owner is not None and str(snap_owner).strip() != target_client_id:
+            continue
         captured_at = _parse_iso_utc(snap.get("captured_at")) or _parse_iso_utc(snap.get("snapshot_at"))
         payload = snap.get("payload")
         if not isinstance(payload, Mapping) or captured_at is None:
+            continue
+        payload_owner = payload.get("client_id")
+        if payload_owner is not None and str(payload_owner).strip() != target_client_id:
             continue
         conn_id = str(snap.get("connection_id") or "").strip()
         period_hint = str(snap.get("period_label") or "").strip()
@@ -620,9 +661,37 @@ def forecast_from_snapshots(
 
     parsed_snaps.sort(key=lambda item: (item[0], item[1], item[2]))
 
+    future_snaps = [item[0] for item in parsed_snaps if item[0] > as_of_utc]
+    if future_snaps:
+        latest_future = max(future_snaps)
+        expected_count = expected_observations if expected_observations is not None else min_observations
+        return ForecastResult(
+            status="forecast_abstained",
+            abstention_reason="Обнаружены снимки с меткой времени в будущем относительно as_of.",
+            currency=target_currency,
+            as_of=as_of_utc.isoformat(),
+            latest_snapshot_at=latest_future.isoformat(),
+            freshness_status="future_dated",
+            age_hours=None,
+            completeness_status="insufficient",
+            completeness_ratio=Decimal("0.0000"),
+            observed_periods=0,
+            expected_periods=expected_count,
+            confidence_score=Decimal("0.0000"),
+            baseline_income=_ZERO,
+            baseline_expense=_ZERO,
+            baseline_net_flow=_ZERO,
+            points=(),
+            shortfall_detected=False,
+            first_shortfall_period=None,
+            max_shortfall_amount=_ZERO,
+            anomalies=(),
+            assumptions=("Прогноз не построен из-за снимков с датой в будущем.",),
+        )
+
     # 1. Агрегируем актуальные остатки независимо по каждому счёту и подключению.
-    latest_identified_accounts: dict[tuple[str, str], tuple[datetime, Decimal]] = {}
-    latest_anonymous_by_conn: dict[str, tuple[datetime, Decimal]] = {}
+    latest_identified_accounts: dict[tuple[str, str], tuple[datetime, set[Decimal]]] = {}
+    latest_anonymous_by_conn: dict[str, tuple[datetime, set[Decimal]]] = {}
 
     # 2. Собираем наблюдения cashflow_observations и дедуплицированные транзакции.
     seen_cashflow_keys: set[tuple[str, str, datetime, Decimal, Decimal]] = set()
@@ -631,7 +700,7 @@ def forecast_from_snapshots(
     seen_anonymous_tx_snaps: set[tuple[str, datetime, str]] = set()
     tx_period_totals: dict[str, tuple[Decimal, Decimal, datetime]] = {}
 
-    for snap_idx, (captured_at, conn_id, period_hint, _snap, payload) in enumerate(parsed_snaps):
+    for captured_at, conn_id, period_hint, _snap, payload in parsed_snaps:
         accounts = payload.get("accounts")
         if isinstance(accounts, Sequence) and not isinstance(accounts, (str, bytes)):
             anon_sum = _ZERO
@@ -639,7 +708,8 @@ def forecast_from_snapshots(
             for account in accounts:
                 if not isinstance(account, Mapping):
                     continue
-                if account.get("client_id") not in (None, client_id):
+                acc_owner = account.get("client_id")
+                if acc_owner is not None and str(acc_owner).strip() != target_client_id:
                     continue
                 if str(account.get("currency") or "").strip().upper() != target_currency:
                     continue
@@ -649,25 +719,37 @@ def forecast_from_snapshots(
                     acc_key = (conn_id, str(raw_acc_id).strip())
                     prev_acc = latest_identified_accounts.get(acc_key)
                     if prev_acc is None or captured_at > prev_acc[0]:
-                        latest_identified_accounts[acc_key] = (captured_at, bal)
+                        latest_identified_accounts[acc_key] = (captured_at, {bal})
+                    elif captured_at == prev_acc[0]:
+                        prev_acc[1].add(bal)
                 else:
                     anon_sum = (anon_sum + bal).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
                     has_anon = True
             if has_anon:
                 prev_conn = latest_anonymous_by_conn.get(conn_id)
                 if prev_conn is None or captured_at > prev_conn[0]:
-                    latest_anonymous_by_conn[conn_id] = (captured_at, anon_sum)
+                    latest_anonymous_by_conn[conn_id] = (captured_at, {anon_sum})
+                elif captured_at == prev_conn[0]:
+                    prev_conn[1].add(anon_sum)
 
         cashflow_rows = payload.get("cashflow_observations")
         if isinstance(cashflow_rows, Sequence) and not isinstance(cashflow_rows, (str, bytes)):
-            for row_idx, row in enumerate(cashflow_rows):
+            for row in cashflow_rows:
                 if not isinstance(row, Mapping):
+                    continue
+                row_owner = row.get("client_id")
+                if row_owner is not None and str(row_owner).strip() != target_client_id:
                     continue
                 row_currency = str(row.get("currency") or target_currency).strip().upper()
                 if row_currency != target_currency:
                     continue
                 row_dt = _parse_iso_utc(row.get("recorded_at")) or captured_at
-                label = str(row.get("period_label") or f"snapshot-{snap_idx + 1}-{row_idx + 1}")
+                raw_label = row.get("period_label")
+                label = (
+                    raw_label.strip()
+                    if isinstance(raw_label, str) and raw_label.strip()
+                    else (period_hint or row_dt.isoformat())
+                )
                 row_income = _parse_decimal(row.get("income", "0.00"), field_name="cashflow.income")
                 row_expense = _parse_decimal(row.get("expense", "0.00"), field_name="cashflow.expense")
                 source = conn_id or "snapshot"
@@ -697,7 +779,8 @@ def forecast_from_snapshots(
             for tx in txs:
                 if not isinstance(tx, Mapping):
                     continue
-                if tx.get("client_id") not in (None, client_id):
+                tx_owner = tx.get("client_id")
+                if tx_owner is not None and str(tx_owner).strip() != target_client_id:
                     continue
                 if str(tx.get("currency") or "").strip().upper() != target_currency:
                     continue
@@ -731,14 +814,9 @@ def forecast_from_snapshots(
                     max(prev_dt, captured_at),
                 )
 
-    current_balance = (
-        sum((bal for _, bal in latest_identified_accounts.values()), _ZERO)
-        + sum((bal for _, bal in latest_anonymous_by_conn.values()), _ZERO)
-    ).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
-
     observations: list[CashFlowObservation] = sorted(
         explicit_observations,
-        key=lambda obs: (obs.period_label, obs.recorded_at, obs.source),
+        key=lambda obs: (obs.period_label, obs.recorded_at, obs.source, obs.income, obs.expense),
     )
     for period_label, (inc, exp, rec_dt) in sorted(tx_period_totals.items()):
         observations.append(
@@ -752,8 +830,71 @@ def forecast_from_snapshots(
             )
         )
 
+    balance_conflicts: list[str] = []
+    for (c_id, acc_id), (_ts, balances) in sorted(latest_identified_accounts.items()):
+        if len(balances) > 1:
+            formatted = ", ".join(format_money(val) for val in sorted(balances))
+            balance_conflicts.append(f"{c_id or 'default'}/{acc_id}: [{formatted}]")
+    for c_id, (_ts, balances) in sorted(latest_anonymous_by_conn.items()):
+        if len(balances) > 1:
+            formatted = ", ".join(format_money(val) for val in sorted(balances))
+            balance_conflicts.append(f"{c_id or 'default'}/anonymous: [{formatted}]")
+
+    if balance_conflicts:
+        observed_count = len(observations)
+        expected_count = (
+            expected_observations
+            if expected_observations is not None
+            else max(observed_count, min_observations)
+        )
+        completeness_frac = (
+            min(Fraction(observed_count, expected_count), Fraction(1, 1)) if expected_count > 0 else Fraction(0, 1)
+        )
+        completeness_ratio = _fraction_to_decimal(completeness_frac, quant=_SCORE_QUANT)
+        completeness_status: CompletenessStatus = (
+            "insufficient"
+            if observed_count < min_observations
+            else ("complete" if completeness_frac == Fraction(1, 1) else "partial")
+        )
+        latest_dt, freshness_status, age_hours = _compute_freshness(
+            observations,
+            as_of=as_of_utc,
+            max_freshness_hours=max_freshness_hours,
+        )
+        return ForecastResult(
+            status="forecast_abstained",
+            abstention_reason=(
+                "Обнаружен конфликт остатков в снимках с одинаковой меткой времени: "
+                + "; ".join(balance_conflicts)
+            ),
+            currency=target_currency,
+            as_of=as_of_utc.isoformat(),
+            latest_snapshot_at=latest_dt.isoformat() if latest_dt is not None else None,
+            freshness_status=freshness_status,
+            age_hours=age_hours,
+            completeness_status=completeness_status,
+            completeness_ratio=completeness_ratio,
+            observed_periods=observed_count,
+            expected_periods=expected_count,
+            confidence_score=Decimal("0.0000"),
+            baseline_income=_ZERO,
+            baseline_expense=_ZERO,
+            baseline_net_flow=_ZERO,
+            points=(),
+            shortfall_detected=False,
+            first_shortfall_period=None,
+            max_shortfall_amount=_ZERO,
+            anomalies=(),
+            assumptions=("Прогноз не построен из-за конфликта остатков в снимках с одинаковой меткой времени.",),
+        )
+
+    current_balance = (
+        sum((next(iter(bals)) for _, bals in latest_identified_accounts.values()), _ZERO)
+        + sum((next(iter(bals)) for _, bals in latest_anonymous_by_conn.values()), _ZERO)
+    ).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+
     request = ForecastRequest(
-        client_id=client_id,
+        client_id=target_client_id,
         currency=target_currency,
         current_balance=current_balance,
         observations=observations,
@@ -761,7 +902,7 @@ def forecast_from_snapshots(
         expected_observations=expected_observations,
         liquidity_floor=liquidity_floor,
         planned_obligations=planned_obligations or {},
-        as_of=as_of,
+        as_of=as_of_utc,
         max_freshness_hours=max_freshness_hours,
         min_observations=min_observations,
     )

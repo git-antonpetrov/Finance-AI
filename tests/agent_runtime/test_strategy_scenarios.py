@@ -1151,3 +1151,333 @@ def test_supervisor_knowledge_records_encrypted_deduplicated_gaps_by_default(tmp
         assert forbidden not in token
         assert forbidden not in serialized
     reset_default_gap_store()
+
+
+# ---------------------------------------------------------------------------
+# 6. QA2 Rework Regression Tests (QA1-4..7 & Extra-1..3)
+# ---------------------------------------------------------------------------
+
+
+def test_forecast_deduplicates_unlabeled_observations_and_rejects_equal_ts_balance_conflict() -> None:
+    """Проверяет дедупликацию безымянных наблюдений и детерминированный конфликт остатков (QA1-4)."""
+    t1 = (_AS_OF - timedelta(hours=2)).isoformat()
+    repeated_snap = {
+        "captured_at": t1,
+        "connection_id": "bank-1",
+        "payload": {
+            "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "100.00"}],
+            "cashflow_observations": [{"income": "50.00", "expense": "20.00"}],
+        },
+    }
+    dedup_res = forecast_from_snapshots(
+        [repeated_snap, repeated_snap],
+        client_id="alice",
+        currency="RUB",
+        as_of=_AS_OF,
+        min_observations=2,
+    )
+    assert dedup_res.observed_periods == 1
+    assert dedup_res.status == "forecast_abstained"
+
+    snap_bal_10 = {
+        "captured_at": t1,
+        "connection_id": "bank-1",
+        "payload": {
+            "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "10.00"}],
+            "cashflow_observations": [
+                {"period_label": "2026-11", "income": "100.00", "expense": "50.00"},
+                {"period_label": "2026-12", "income": "100.00", "expense": "50.00"},
+            ],
+        },
+    }
+    snap_bal_20 = {
+        "captured_at": t1,
+        "connection_id": "bank-1",
+        "payload": {
+            "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "20.00"}],
+            "cashflow_observations": [
+                {"period_label": "2026-11", "income": "100.00", "expense": "50.00"},
+                {"period_label": "2026-12", "income": "100.00", "expense": "50.00"},
+            ],
+        },
+    }
+    res_ab = forecast_from_snapshots([snap_bal_10, snap_bal_20], client_id="alice", currency="RUB", as_of=_AS_OF)
+    res_ba = forecast_from_snapshots([snap_bal_20, snap_bal_10], client_id="alice", currency="RUB", as_of=_AS_OF)
+    assert res_ab == res_ba
+    assert res_ab.status == "forecast_abstained"
+    assert res_ab.abstention_reason is not None and "конфликт" in res_ab.abstention_reason.lower()
+
+
+def test_digital_ruble_rejects_negative_subcent_collateral_before_quantization() -> None:
+    """Проверяет отклонение отрицательного субкопеечного обеспечения до округления (QA1-5)."""
+    neg_locked = evaluate_digital_ruble_scenario(
+        "contract_collateral_check",
+        {
+            "snapshot_at": _AS_OF.isoformat(),
+            "wallet": {"wallet_id": "w-1", "balance": "100.00"},
+            "smart_contracts": [{"contract_id": "sc-1", "status": "active", "locked_amount": "-0.001"}],
+        },
+        as_of=_AS_OF,
+        proposed_collateral=Decimal("10.00"),
+    )
+    assert neg_locked["status"] == "abstained"
+    assert neg_locked["reason"] == "invalid_monetary_data"
+
+    neg_proposed = evaluate_digital_ruble_scenario(
+        "contract_collateral_check",
+        {
+            "snapshot_at": _AS_OF.isoformat(),
+            "wallet": {"wallet_id": "w-1", "balance": "100.00"},
+            "smart_contracts": [],
+        },
+        as_of=_AS_OF,
+        proposed_collateral=Decimal("-0.001"),
+    )
+    assert neg_proposed["status"] == "abstained"
+    assert neg_proposed["reason"] == "invalid_monetary_data"
+
+
+def test_investments_detects_sub_basis_point_yield_conflict_in_both_orders() -> None:
+    """Проверяет обнаружение расхождения доходности без преждевременного округления до 4 знаков (QA1-6)."""
+    pos_low = {
+        "instrument_id": "OFZ-26238",
+        "currency": "RUB",
+        "asset_class": "bonds",
+        "market_value": "100000.00",
+        "expected_annual_yield": "0.15000",
+        "status": "active",
+        "source": "broker-1",
+    }
+    pos_high = {
+        "instrument_id": "OFZ-26238",
+        "currency": "RUB",
+        "asset_class": "bonds",
+        "market_value": "100000.00",
+        "expected_annual_yield": "0.15004",
+        "status": "active",
+        "source": "broker-2",
+    }
+    for pair in ([pos_low, pos_high], [pos_high, pos_low]):
+        res = evaluate_investments_scenario(
+            "yield_overview",
+            {"snapshot_at": _AS_OF.isoformat(), "positions": pair},
+            as_of=_AS_OF,
+        )
+        assert res["status"] == "conflict"
+        assert "expected_annual_yield" in res["conflicts"][0]["conflicting_fields"]
+
+
+def test_knowledge_strict_iso_date_undated_report_and_requested_reference_date() -> None:
+    """Проверяет строгий разбор ISO-даты, недатированные факты и проверку опорной даты (QA1-7)."""
+    agent = KnowledgeAgent(OfflineGateway(owner="alice"), "alice")
+    strict_agent = KnowledgeAgent(OfflineGateway(owner="alice"), "alice", require_fresh=True)
+
+    # 1. Undated fact rejected when freshness is required in _report
+    undated_state: dict[str, Any] = {
+        "query": "Комиссия за перевод",
+        "mode": "RAG_ONLY",
+        "rag": [{"origin": "rag", "source_url": "https://rag.test/undated", "quote": "Комиссия 5 процентов."}],
+        "web": [],
+    }
+    undated_via_agent = strict_agent._report(undated_state)
+    assert undated_via_agent["sufficient"] is False
+    assert "knowledge.missing_freshness" in undated_via_agent["gaps"]
+
+    undated_via_flag = agent._report(undated_state, require_fresh=True)
+    assert undated_via_flag["sufficient"] is False
+    assert "knowledge.missing_freshness" in undated_via_flag["gaps"]
+
+    # 2. Current-date query still rejects a 2001-01-01 fact; historical date evaluates against requested date
+    today_iso = datetime.now(UTC).date().isoformat()
+    current_date_stale = agent._report(
+        {
+            "query": f"Комиссия на {today_iso}",
+            "mode": "RAG_ONLY",
+            "rag": [
+                {
+                    "origin": "rag",
+                    "source_url": "https://rag.test/old",
+                    "revision_date": "2001-01-01",
+                    "quote": "Комиссия 5 процентов.",
+                }
+            ],
+            "web": [],
+        }
+    )
+    assert current_date_stale["sufficient"] is False
+    assert "knowledge.stale" in current_date_stale["gaps"]
+
+    historical_fresh = agent._report(
+        {
+            "query": "Комиссия на 2020-06-01",
+            "mode": "RAG_ONLY",
+            "rag": [
+                {
+                    "origin": "rag",
+                    "source_url": "https://rag.test/hist",
+                    "revision_date": "2020-05-01",
+                    "quote": "Комиссия 5 процентов.",
+                }
+            ],
+            "web": [],
+        }
+    )
+    assert historical_fresh["sufficient"] is True
+    assert "knowledge.stale" not in historical_fresh["gaps"]
+
+    # 3. ISO date with trailing junk rejected in both _report and evaluate_knowledge_scenario
+    junk_fact = {
+        "origin": "rag",
+        "source_url": "https://rag.test/junk",
+        "revision_date": "2026-12-28junk",
+        "quote": "Комиссия 5 процентов.",
+    }
+    junk_report = agent._report({"query": "Комиссия", "mode": "RAG_ONLY", "rag": [junk_fact], "web": []})
+    assert junk_report["sufficient"] is False
+    assert "knowledge.malformed" in junk_report["gaps"]
+
+    junk_scenario = evaluate_knowledge_scenario("verify_claim", [junk_fact], as_of=_AS_OF.date())
+    assert junk_scenario["status"] == "abstained"
+    assert junk_scenario["reason"] == "malformed_evidence"
+
+
+def test_forecast_enforces_client_id_owner_on_snapshots_and_cashflow_rows() -> None:
+    """Проверяет фильтрацию чужих снимков и строк cashflow_observations по client_id (Extra-1)."""
+    t1 = (_AS_OF - timedelta(days=30)).isoformat()
+    t2 = (_AS_OF - timedelta(hours=2)).isoformat()
+    snapshots = [
+        {
+            "client_id": "bob",
+            "captured_at": t2,
+            "connection_id": "bank-bob",
+            "payload": {
+                "accounts": [{"account_id": "b1", "currency": "RUB", "balance": "999999.00"}],
+                "cashflow_observations": [{"period_label": "2026-12", "income": "500000.00", "expense": "0.00"}],
+            },
+        },
+        {
+            "captured_at": t1,
+            "connection_id": "bank-shared",
+            "payload": {
+                "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "100.00"}],
+                "cashflow_observations": [
+                    {"client_id": "alice", "period_label": "2026-11", "income": "40.00", "expense": "10.00"},
+                    {"client_id": "bob", "period_label": "2026-11-bob", "income": "9000.00", "expense": "0.00"},
+                ],
+            },
+        },
+        {
+            "captured_at": t2,
+            "connection_id": "bank-shared",
+            "payload": {
+                "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "130.00"}],
+                "cashflow_observations": [
+                    {"client_id": "alice", "period_label": "2026-12", "income": "60.00", "expense": "10.00"},
+                    {"client_id": "bob", "period_label": "2026-12-bob", "income": "8000.00", "expense": "0.00"},
+                ],
+            },
+        },
+    ]
+    res = forecast_from_snapshots(snapshots, client_id="alice", currency="RUB", horizon_periods=1, as_of=_AS_OF)
+    assert res.status == "forecast_ready"
+    assert res.observed_periods == 2
+    # Alice: (30 + 50) / 2 = 40.00; balance = 130.00 -> projected = 170.00
+    assert res.baseline_net_flow == Decimal("40.00")
+    assert res.points[0].projected_balance == Decimal("170.00")
+
+
+def test_future_dated_snapshots_rejected_across_all_four_financial_domains() -> None:
+    """Проверяет отклонение снимков с будущей меткой времени в banking, investments, digital_ruble и forecast (Extra-2)."""
+    future_dt = _AS_OF + timedelta(days=30)
+    future_iso = future_dt.isoformat()
+
+    for require_fresh in (True, False):
+        bank_res = evaluate_banking_scenario(
+            "balance_summary",
+            {"snapshot_at": future_iso, "accounts": [{"account_id": "a1", "balance": "100.00"}]},
+            as_of=_AS_OF,
+            require_fresh=require_fresh,
+        )
+        assert bank_res["status"] == "abstained"
+        assert bank_res["reason"] == "future_dated"
+        assert bank_res["freshness_status"] == "future_dated"
+
+        invest_res = evaluate_investments_scenario(
+            "portfolio_summary",
+            {"snapshot_at": future_iso, "positions": [{"instrument_id": "SBER", "market_value": "100.00"}]},
+            as_of=_AS_OF,
+            require_fresh=require_fresh,
+        )
+        assert invest_res["status"] == "abstained"
+        assert invest_res["reason"] == "future_dated"
+        assert invest_res["freshness_status"] == "future_dated"
+
+        digital_res = evaluate_digital_ruble_scenario(
+            "wallet_summary",
+            {"snapshot_at": future_iso, "wallet": {"wallet_id": "w-1", "balance": "100.00"}},
+            as_of=_AS_OF,
+            require_fresh=require_fresh,
+        )
+        assert digital_res["status"] == "abstained"
+        assert digital_res["reason"] == "future_dated"
+        assert digital_res["freshness_status"] == "future_dated"
+
+    direct_forecast = build_cashflow_forecast(
+        ForecastRequest(
+            client_id="alice",
+            currency="RUB",
+            current_balance=Decimal("100.00"),
+            observations=[
+                CashFlowObservation("2026-12", Decimal("50.00"), Decimal("20.00"), _AS_OF - timedelta(days=1)),
+                CashFlowObservation("2027-01", Decimal("50.00"), Decimal("20.00"), future_dt),
+            ],
+            as_of=_AS_OF,
+        )
+    )
+    assert direct_forecast.status == "forecast_abstained"
+    assert direct_forecast.freshness_status == "future_dated"
+
+    snap_forecast = forecast_from_snapshots(
+        [
+            {
+                "captured_at": future_iso,
+                "connection_id": "bank-1",
+                "payload": {
+                    "accounts": [{"account_id": "a1", "client_id": "alice", "currency": "RUB", "balance": "100.00"}],
+                    "cashflow_observations": [
+                        {"period_label": "2026-11", "income": "50.00", "expense": "20.00"},
+                        {"period_label": "2026-12", "income": "50.00", "expense": "20.00"},
+                    ],
+                },
+            }
+        ],
+        client_id="alice",
+        currency="RUB",
+        as_of=_AS_OF,
+    )
+    assert snap_forecast.status == "forecast_abstained"
+    assert snap_forecast.freshness_status == "future_dated"
+
+
+def test_banking_cashflow_excludes_failed_cancelled_rejected_and_pending_transactions() -> None:
+    """Проверяет учёт только завершённых банковских операций в cashflow_overview (Extra-3)."""
+    res = evaluate_banking_scenario(
+        "cashflow_overview",
+        {
+            "snapshot_at": _AS_OF.isoformat(),
+            "accounts": [{"account_id": "a1", "currency": "RUB", "balance": "1000.00", "status": "active"}],
+            "transactions": [
+                {"currency": "RUB", "amount": "200.00", "direction": "in", "status": "completed"},
+                {"currency": "RUB", "amount": "50.00", "direction": "out", "status": "settled"},
+                {"currency": "RUB", "amount": "900.00", "direction": "in", "status": "failed"},
+                {"currency": "RUB", "amount": "800.00", "direction": "out", "status": "cancelled"},
+                {"currency": "RUB", "amount": "700.00", "direction": "out", "status": "rejected"},
+                {"currency": "RUB", "amount": "600.00", "direction": "in", "status": "pending"},
+            ],
+        },
+        as_of=_AS_OF,
+    )
+    assert res["status"] == "verified"
+    assert res["data"]["cashflow"]["income"] == "200.00"
+    assert res["data"]["cashflow"]["expense"] == "50.00"
+    assert res["data"]["cashflow"]["net_flow"] == "150.00"

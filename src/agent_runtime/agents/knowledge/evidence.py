@@ -36,17 +36,24 @@ def _fraction_to_decimal(value: Fraction, *, quant: Decimal = _SCORE_QUANT) -> D
 
 
 def _parse_revision_date(raw: object) -> date | None:
-    """Разбирает дату редакции из строки ISO или объекта ``date``/``datetime``."""
+    """Разбирает дату редакции из полной ISO-строки или объекта ``date``/``datetime``."""
     if isinstance(raw, datetime):
         return raw.astimezone(UTC).date() if raw.tzinfo else raw.date()
     if isinstance(raw, date):
         return raw
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
+        if len(text) == 10:
+            try:
+                return date.fromisoformat(text)
+            except ValueError:
+                return None
+        iso_dt = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
         try:
-            return date.fromisoformat(text[:10])
+            parsed = datetime.fromisoformat(iso_dt)
         except ValueError:
             return None
+        return parsed.astimezone(UTC).date() if parsed.tzinfo else parsed.date()
     return None
 
 

@@ -26,7 +26,7 @@ def build(read: Read) -> Read:
     return read_graph("invest", read)
 
 
-def _dec(value: object, *, field_name: str, quant: Decimal = _MONEY_QUANT) -> Decimal:
+def _dec(value: object, *, field_name: str, quant: Decimal | None = _MONEY_QUANT) -> Decimal:
     """Преобразует точное значение в ``Decimal``, отклоняя ``float`` и ``bool``."""
     if isinstance(value, (bool, float)) or value is None:
         raise ValueError(f"Поле {field_name} требует Decimal, int или строки без float.")
@@ -43,7 +43,7 @@ def _dec(value: object, *, field_name: str, quant: Decimal = _MONEY_QUANT) -> De
         raise ValueError(f"Поле {field_name} имеет неподдерживаемый тип.")
     if not dec.is_finite():
         raise ValueError(f"Поле {field_name} должно быть конечным числом.")
-    return dec.quantize(quant, rounding=ROUND_HALF_UP)
+    return dec.quantize(quant, rounding=ROUND_HALF_UP) if quant is not None else dec
 
 
 def _frac_to_dec(value: Fraction, *, quant: Decimal = _SCORE_QUANT) -> Decimal:
@@ -143,8 +143,22 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
     snapshot_dt = _parse_utc(dataset.get("snapshot_at"))
     freshness_status = "missing"
     if snapshot_dt is not None:
-        age_seconds = max(0, int((as_of - snapshot_dt).total_seconds()))
-        freshness_status = "fresh" if age_seconds <= state["max_freshness_hours"] * 3600 else "stale"
+        if snapshot_dt > as_of:
+            freshness_status = "future_dated"
+        else:
+            age_seconds = int((as_of - snapshot_dt).total_seconds())
+            freshness_status = "fresh" if age_seconds <= state["max_freshness_hours"] * 3600 else "stale"
+    if freshness_status == "future_dated":
+        return {
+            "outcome": {
+                "domain": "invest",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "future_dated",
+                "message": "Инвестиционный снимок имеет метку времени в будущем.",
+                "freshness_status": freshness_status,
+            }
+        }
     if state["require_fresh"] and freshness_status != "fresh":
         return {
             "outcome": {
@@ -171,7 +185,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             }
         }
     positions: Sequence[Mapping[str, Any]] = raw_positions
-    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+    seen: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
     conflicts: list[dict[str, Any]] = []
     by_class: dict[str, Decimal] = {}
     by_instrument: dict[str, Decimal] = {}
@@ -188,12 +202,21 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         expected_yield = _dec(
             pos.get("expected_annual_yield", "0.0000"),
             field_name="position.expected_annual_yield",
-            quant=_SCORE_QUANT,
+            quant=None,
         )
+        expected_yield_exact = Fraction(expected_yield)
         status = str(pos.get("status") or "active").strip().lower()
         restrictions = _normalize_restrictions(pos.get("restrictions"))
         source = str(pos.get("source") or "broker")
-        fingerprint: dict[str, Any] = {
+        exact_fingerprint: dict[str, Any] = {
+            "currency": ccy,
+            "asset_class": asset_class,
+            "market_value": Fraction(value),
+            "expected_annual_yield": expected_yield_exact,
+            "status": status,
+            "restrictions": restrictions,
+        }
+        display_fingerprint: dict[str, Any] = {
             "currency": ccy,
             "asset_class": asset_class,
             "market_value": format_money(value),
@@ -204,25 +227,25 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         if instrument_id:
             prev = seen.get(instrument_id)
             if prev is not None:
-                prev_source, prev_fields = prev
-                if prev_fields != fingerprint:
+                prev_source, prev_exact, prev_display = prev
+                if prev_exact != exact_fingerprint:
                     diff_fields = sorted(
-                        key for key in fingerprint if prev_fields.get(key) != fingerprint.get(key)
+                        key for key in exact_fingerprint if prev_exact.get(key) != exact_fingerprint.get(key)
                     )
                     conflicts.append(
                         {
                             "instrument_id": instrument_id,
                             "left_source": prev_source,
                             "right_source": source,
-                            "left_value": prev_fields["market_value"],
-                            "right_value": fingerprint["market_value"],
+                            "left_value": prev_display["market_value"],
+                            "right_value": display_fingerprint["market_value"],
                             "conflicting_fields": diff_fields,
-                            "left": prev_fields,
-                            "right": fingerprint,
+                            "left": prev_display,
+                            "right": display_fingerprint,
                         }
                     )
                 continue
-            seen[instrument_id] = (source, fingerprint)
+            seen[instrument_id] = (source, exact_fingerprint, display_fingerprint)
         if ccy != target_ccy:
             continue
         total_value = (total_value + value).quantize(_MONEY_QUANT, ROUND_HALF_UP)
@@ -230,7 +253,7 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
         by_instrument[instrument_id or "unnamed"] = (
             by_instrument.get(instrument_id or "unnamed", _ZERO) + value
         ).quantize(_MONEY_QUANT, ROUND_HALF_UP)
-        weighted_yield_num += Fraction(value) * Fraction(expected_yield)
+        weighted_yield_num += Fraction(value) * expected_yield_exact
 
     if conflicts:
         return {

@@ -15,6 +15,7 @@ from ...tools.connectors.gateway import ExternalGateway, ExternalUncertain
 from ...privacy.models import SAFE_PLACEHOLDERS, TOKEN_REGEX
 from ...shared.models import ModelCallError
 from .evidence import (
+    _parse_revision_date,
     assess,
     check_freshness,
     conflicts,
@@ -42,12 +43,24 @@ _DAY = re.compile(r"\b(?:на|от) (\d{4}-\d{2}-\d{2})\b", re.I)
 _INTRO = re.compile(r"^(?:покажи|найди|проверь|расскажи про|узнать)\s+", re.I)
 
 
+def _reference_date(query: str, *, default: date) -> date:
+    """Извлекает запрошенную опорную дату из текста запроса или возвращает текущую дату."""
+    match = _DAY.search(query)
+    if match is None:
+        return default
+    try:
+        return date.fromisoformat(match[1])
+    except ValueError:
+        return default
+
+
 class KnowledgeAgent:
     """Выполняет отдельное задание одного владельца без доступа к исполнительным инструментам."""
 
     def __init__(
         self, gateway: ExternalGateway, owner: str, suggest_topic: Callable[[str], None] | None = None,
         *, model: ResearchModel | None = None, gap_store: PendingKnowledgeGapStore | None = None,
+        require_fresh: bool = False,
     ) -> None:
         """Привязывает исследование к владельцу и подписанному каталогу."""
         self.model = model
@@ -55,6 +68,7 @@ class KnowledgeAgent:
         self.owner = owner
         self.suggest_topic = suggest_topic
         self.gap_store = gap_store if gap_store is not None else get_default_gap_store()
+        self.require_fresh = require_fresh
         self.deadline = time.monotonic() + 40
         self.tools = [tool for tool in gateway.available(owner).values() if tool.domain == "knowledge"]
         self.calls = 0
@@ -213,13 +227,15 @@ class KnowledgeAgent:
             args["offset"] = offset
 
     def _documents(self, state: ResearchState) -> ResearchState:
-        """Расширяет проверку при недостатке оснований или старой редакции без исторического среза."""
+        """Расширяет проверку при недостатке оснований или старой редакции относительно опорной даты."""
         result = self._lookup(state, "rag")
+        reference_day = _reference_date(state["query"], default=datetime.now(UTC).date())
         stale = any(
-            hit["revision_date"] and (datetime.now(UTC).date() - date.fromisoformat(hit["revision_date"])).days > 365
+            (rev_day := _parse_revision_date(hit.get("revision_date"))) is not None
+            and (reference_day - rev_day).days > 365
             for hit in result["rag"]
         )
-        if result["gaps"] or conflicts(result["rag"]) or (stale and not _DAY.search(state["query"])):
+        if result["gaps"] or conflicts(result["rag"]) or stale:
             result["mode"] = "RAG_AND_WEB"
         return result
 
@@ -258,7 +274,7 @@ class KnowledgeAgent:
             fact.pop("_continued", None)
         return report
 
-    def _report(self, state: ResearchState) -> dict:
+    def _report(self, state: ResearchState, *, require_fresh: bool | None = None) -> dict:
         """Сверяет группы, проверяет структуру и свежесть и даёт модели оценить достаточную выдачу."""
         query = state["query"]
         rag, web = state.get("rag", []), state.get("web", [])
@@ -269,26 +285,35 @@ class KnowledgeAgent:
         if structure_errors and "knowledge.malformed" not in gaps:
             gaps.append("knowledge.malformed")
         now_utc = datetime.now(UTC)
+        reference_day = _reference_date(query, default=now_utc.date())
+        enforce_freshness = (
+            bool(require_fresh)
+            if require_fresh is not None
+            else bool(state.get("require_fresh", self.require_fresh))
+        )
         provenance = score_provenance(
             valid_facts,
             contradictions=contradictions,
             gaps=gaps,
-            as_of=now_utc.date(),
+            as_of=reference_day,
         )
         freshness = provenance["freshness"]
         freshness_gap_added = False
         if freshness.get("future_count", 0) > 0 and "knowledge.future_dated" not in gaps:
             gaps.append("knowledge.future_dated")
             freshness_gap_added = True
-        if freshness.get("stale_count", 0) > 0 and not _DAY.search(query) and "knowledge.stale" not in gaps:
+        if freshness.get("stale_count", 0) > 0 and "knowledge.stale" not in gaps:
             gaps.append("knowledge.stale")
+            freshness_gap_added = True
+        if enforce_freshness and freshness.get("undated_count", 0) > 0 and "knowledge.missing_freshness" not in gaps:
+            gaps.append("knowledge.missing_freshness")
             freshness_gap_added = True
         if freshness_gap_added:
             provenance = score_provenance(
                 valid_facts,
                 contradictions=contradictions,
                 gaps=gaps,
-                as_of=now_utc.date(),
+                as_of=reference_day,
             )
             freshness = provenance["freshness"]
         sufficient = (
@@ -314,7 +339,7 @@ class KnowledgeAgent:
                 valid_facts,
                 contradictions=report["contradictions"],
                 gaps=report["gaps"],
-                as_of=now_utc.date(),
+                as_of=reference_day,
             )
             report["freshness"] = report["provenance"]["freshness"]
         if time.monotonic() >= self.deadline:

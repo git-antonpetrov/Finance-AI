@@ -17,6 +17,18 @@ _QUANT = Decimal("0.01")
 _SUPPORTED_BANKING_INTENTS = frozenset(
     {"balance_summary", "cashflow_overview", "liquidity_check", "account_restrictions"}
 )
+_COMPLETED_TX_STATUSES = frozenset({"completed", "succeeded", "posted", "settled"})
+
+
+def _is_eligible_transaction(tx: Mapping[str, Any]) -> bool:
+    """Отбирает только завершённые банковские операции, исключая неуспешные и ожидающие."""
+    raw_status = tx.get("status")
+    if raw_status is None:
+        return True
+    status = str(raw_status).strip().lower()
+    if not status:
+        return True
+    return status in _COMPLETED_TX_STATUSES
 
 
 def build(read: Read) -> Read:
@@ -130,8 +142,22 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
     snapshot_dt = _parse_utc(dataset.get("snapshot_at"))
     freshness_status = "missing"
     if snapshot_dt is not None:
-        age_seconds = max(0, int((as_of - snapshot_dt).total_seconds()))
-        freshness_status = "fresh" if age_seconds <= state["max_freshness_hours"] * 3600 else "stale"
+        if snapshot_dt > as_of:
+            freshness_status = "future_dated"
+        else:
+            age_seconds = int((as_of - snapshot_dt).total_seconds())
+            freshness_status = "fresh" if age_seconds <= state["max_freshness_hours"] * 3600 else "stale"
+    if freshness_status == "future_dated":
+        return {
+            "outcome": {
+                "domain": "bank",
+                "intent": intent,
+                "status": "abstained",
+                "reason": "future_dated",
+                "message": "Банковский снимок имеет метку времени в будущем.",
+                "freshness_status": freshness_status,
+            }
+        }
     if state["require_fresh"] and freshness_status != "fresh":
         return {
             "outcome": {
@@ -266,6 +292,8 @@ def _run_scenario(state: _ScenarioState) -> _ScenarioState:
             if not isinstance(tx, Mapping):
                 continue
             if str(tx.get("currency") or "RUB").strip().upper() != target_ccy:
+                continue
+            if not _is_eligible_transaction(tx):
                 continue
             amount = _money(tx.get("amount", "0.00"), field_name="transaction.amount")
             direction = str(tx.get("direction") or "").strip().lower()
