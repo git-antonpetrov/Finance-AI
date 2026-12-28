@@ -9,14 +9,19 @@ from pathlib import Path
 import socketserver
 from threading import Thread
 import time
+from unittest.mock import Mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 import pytest
 import yaml
 
-from src.common.wire.connector import KINDS, WireRequest, WireResult, canonical_json
+from scripts.security.build_knowledge_catalog import declarations
+from src.common.wire.connector import (
+    KINDS, DelegationVerifier, DriverRequestV2, WireRequest, WireResult, canonical_json, intent_digest, parse_request,
+)
 from src.connectors import service
+from src.connectors.api import knowledge
 from src.connectors.drivers import browser_origins, driver_envelope, parse_response
 
 
@@ -34,6 +39,7 @@ def _public(signer: Ed25519PrivateKey) -> str:
 def _publish(
     path: Path, signer: Ed25519PrivateKey, kind: str, *, revision: int = 1, enabled: bool = True,
     effect: str = "read", tool_id: str = "custom.lookup", domain: str = "bank", provider_id: str = "demo",
+    protocol: int = 1,
 ) -> dict:
     """Публикует проверяемый снимок и формирует контекст разрешённого вызова."""
     empty = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -44,14 +50,139 @@ def _publish(
                                                 "required": ["count"]},
         "supports_status": True, "supports_cancel": effect == "write",
     }
-    catalog = {"kind": kind, "protocol": 1, "revision": revision, "expires_at": int(time.time()) + 600, "tools": [tool]}
+    arguments = {}
+    if protocol == 2 and effect == "write":
+        arguments = {"instrument": "bond", "action": "buy"}
+        tool["delegated_write"] = True
+        tool["input_schema"] = {
+            **empty, "properties": {key: {"type": "string"} for key in arguments}, "required": list(arguments),
+        }
+    catalog = {
+        "kind": kind, "protocol": protocol, "revision": revision, "expires_at": int(time.time()) + 600, "tools": [tool],
+    }
     raw = canonical_json(catalog)
     path.write_bytes(canonical_json({"catalog": catalog, "signature": base64.b64encode(signer.sign(raw)).decode()}))
-    return {
+    data = {
         "tool_id": tool_id, "operation_id": "ticket", "client_id": "owner", "provider_id": provider_id,
-        "connection_id": "owner-account", "arguments": {}, "confirmed": effect == "write",
+        "connection_id": "owner-account", "arguments": arguments,
         "digest": hashlib.sha256(raw).hexdigest(),
     }
+    if protocol == 2:
+        return data | {"protocol": 2, "authorization": {"mode": "user_confirmed" if effect == "write" else "read"}}
+    return data | {"confirmed": effect == "write"}
+
+
+def _delegate(data: dict, issuer: Ed25519PrivateKey) -> dict:
+    """Привязывает тестовую подпись к фактической команде драйвера."""
+    body = data.copy()
+    del body["authorization"]
+    command = DriverRequestV2(**body, mode="delegated")
+    claims = {
+        "sub": command.client_id, "provider_id": command.provider_id, "connection_id": command.connection_id,
+        "tool_id": command.tool_id, "instrument": "bond", "action": "buy",
+        "grant_id": "plan", "grant_version": 7,
+        "expires_at": int(time.time()) + 60, "intent_digest": intent_digest(command),
+    }
+    signature = base64.b64encode(issuer.sign(canonical_json(claims))).decode()
+    return body | {"authorization": {"mode": "delegated", "proof": {"claims": claims, "signature": signature}}}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_delegated_driver_boundary(
+    kind: str, signer: Ed25519PrivateKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Проверяет отзыв перед вызовом и отсутствие доказательства во всех командах и журналах."""
+    path = tmp_path / "catalog.json"
+    issuer = Ed25519PrivateKey.generate()
+    confirmed = _publish(path, signer, kind, protocol=2, effect="write")
+    delegated = _delegate(confirmed, issuer)
+    signature = delegated["authorization"]["proof"]["signature"]
+    active_version = 7
+
+    def is_active(claims) -> bool:
+        """Имитирует доступный реестр, отзыв и отказ проверки без записи секрета в журнал."""
+        if active_version is None:
+            raise OSError(signature)
+        return claims.grant_version == active_version
+
+    verifier = DelegationVerifier(issuer_key=_public(issuer), is_active=is_active)
+    calls = []
+
+    async def dispatch(directory, channel, method, call, origins):
+        """Проверяет границу службы и сериализацию реального драйвера."""
+        assert isinstance(call, DriverRequestV2)
+        route, message = driver_envelope(channel, method, call, origins)
+        assert route == {"api": f"/v2/{method}", "mcp": "/mcp", "browser": "/v2/scenario"}[channel]
+        raw = canonical_json(message)
+        assert signature.encode() not in raw and b'"proof"' not in raw and b'"authorization"' not in raw
+        assert b'"confirmed"' not in raw and f'"mode":"{call.mode}"'.encode() in raw
+        calls.append((method, call.mode))
+        return WireResult(operation_id=call.operation_id, status="pending", data={})
+
+    monkeypatch.setattr(service, "call_driver", dispatch)
+    with pytest.raises(ValueError):
+        driver_envelope(kind, "execute", parse_request(delegated), {})
+    with pytest.raises(ValueError):
+        service.create_app(kind, _public(issuer), path, tmp_path, verifier=verifier)
+    with TestClient(service.create_app(kind, _public(signer), path, tmp_path)) as client:
+        assert client.post("/v1/execute", json=delegated).status_code == 403
+    app = service.create_app(kind, _public(signer), path, tmp_path, '{"demo":"https://bank.example"}', verifier=verifier)
+    with TestClient(app) as client:
+        assert client.post("/v1/execute", json=delegated).status_code == 200
+        assert client.post("/v1/cancel", json=delegated | {"arguments": {}}).status_code == 403
+        assert client.post("/v1/execute", json=delegated | {"operation_id": "other"}).status_code == 403
+        invalid = client.post("/v1/execute", json=delegated | {"confirmed": True})
+        assert invalid.status_code == 422 and signature not in invalid.text
+        active_version += 1
+        denied = client.post("/v1/execute", json=delegated)
+        assert denied.status_code == 403 and signature not in denied.text
+        active_version = None
+        unavailable = client.post("/v1/execute", json=delegated)
+        assert unavailable.status_code == 403 and signature not in unavailable.text
+        status = confirmed | {"arguments": {}, "authorization": {"mode": "status"}}
+        assert client.post("/v1/get_status", json=status).status_code == 200
+        assert client.post("/v1/execute", json=confirmed | {"operation_id": "another"}).status_code == 200
+    assert calls == [("execute", "delegated"), ("get_status", "status"), ("execute", "user_confirmed")]
+    assert signature not in caplog.text
+
+
+def test_snapshot_downgrade_and_conflict(signer: Ed25519PrivateKey, tmp_path: Path) -> None:
+    """Сохраняет принятую версию между чтением, описанием инструмента и вызовом."""
+    path = tmp_path / "catalog.json"
+    with TestClient(service.create_app("api", _public(signer), path, tmp_path)) as client:
+        _publish(path, signer, "api", protocol=2, revision=2)
+        assert client.get("/v1/list_tools").status_code == 200
+        _publish(path, signer, "api", protocol=2, revision=2, enabled=False)
+        assert client.get("/v1/describe_tool/custom.lookup").status_code == 503
+        _publish(path, signer, "api", protocol=2, revision=1)
+        assert client.get("/v1/list_tools").status_code == 503
+        downgraded = _publish(path, signer, "api", revision=3)
+        assert client.post("/v1/execute", json=downgraded).status_code == 503
+        _publish(path, signer, "api", protocol=2, revision=3)
+        assert client.get("/v1/list_tools").status_code == 200
+
+
+@pytest.mark.parametrize("provider", ["rag", "tavily"])
+def test_knowledge_driver_read_envelope(provider: str, signer: Ed25519PrivateKey, tmp_path: Path) -> None:
+    """Сохраняет маршрут и режим чтения для повторной проверки встроенным драйвером."""
+    path = tmp_path / "catalog.json"
+    catalog = dict(kind="api", revision=1, protocol=2, expires_at=int(time.time()) + 120, tools=declarations("owner"))
+    raw = canonical_json(catalog)
+    path.write_bytes(canonical_json({"catalog": catalog, "signature": base64.b64encode(signer.sign(raw)).decode()}))
+    request = parse_request({
+        "protocol": 2, "authorization": {"mode": "read"}, "digest": hashlib.sha256(raw).hexdigest(),
+        "tool_id": "knowledge.search" if provider == "rag" else "web.search",
+        "provider_id": provider, "connection_id": provider, "operation_id": "ticket", "client_id": "owner",
+        "arguments": {"query": "условия"},
+    })
+    route, message = driver_envelope("api", "execute", request.driver_request(), {})
+    driver = Mock()
+    driver.execute.return_value = {"status": "empty", "hits": []}
+    with TestClient(knowledge.create_app(provider, _public(signer), path, driver)) as client:
+        assert client.post(route, json=message).status_code == 200
+        assert client.post(route, json=message | {"client_id": "other"}).status_code == 403
+    driver.execute.assert_called_once_with("rag_search" if provider == "rag" else "web_search", request.arguments)
 
 
 @pytest.mark.parametrize("kind", KINDS)

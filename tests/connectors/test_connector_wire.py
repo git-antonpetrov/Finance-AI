@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
@@ -17,9 +18,11 @@ from src.agent_runtime.privacy import PrivacyEngine, PrivacyPrincipal, PrivacySc
 from src.common.wire.connector import (
     MAX_WIRE_BYTES,
     DeclaredTool,
+    DelegationVerifier,
     WireRequest,
     canonical_json,
     decode_json,
+    parse_request,
     validate_payload,
     verify_catalog,
     verify_request,
@@ -294,3 +297,108 @@ def test_pending_decision_only_checks_current_connection(tmp_path: Path) -> None
         gateway.catalogs["api"] = _signed(signer, _body(2))
         assert runtime.resume(**refs, principal=principal, approved=True)["status"] == "operation_uncertain"
         assert gateway.calls == ["execute", "get_status"]
+
+
+def test_catalog_versions_and_signature_order() -> None:
+    """Проверяет исходные байты v1, разделение схем и приоритет проверки подписи."""
+    signer = Ed25519PrivateKey.generate()
+    key = _key(signer)
+    for version in (1, 2):
+        body = dict(_body(), protocol=version)
+        raw = _signed(signer, body)
+        snapshot = verify_catalog(raw, "api", key)
+        assert snapshot.digest == hashlib.sha256(canonical_json(body)).hexdigest()
+        tool = snapshot.catalog.tools[0]
+        if version == 1:
+            assert "delegated_write" not in tool.model_dump()
+        else:
+            assert tool.delegated_write is False
+        for change in ({"protocol": True}, {"protocol": 3}, {"extra": False}, {"expires_at": 1}):
+            with pytest.raises(ValueError):
+                verify_catalog(_signed(signer, body | change), "api", key)
+            tampered = decode_json(raw) | {"catalog": body | change}
+            with pytest.raises(ValueError, match="Подпись"):
+                verify_catalog(canonical_json(tampered), "api", key)
+    for protocol, update in (
+        (1, {"delegated_write": False}), (2, {"delegated_write": 1}), (2, {"unknown": True}),
+        (2, {"delegated_write": True, "supports_status": False}),
+        (2, {"delegated_write": True, "effect": "read", "supports_cancel": False}),
+    ):
+        body = dict(_body(), protocol=protocol)
+        body["tools"][0].update(update)
+        with pytest.raises(ValueError):
+            verify_catalog(_signed(signer, body), "api", key)
+    body = dict(_body(), protocol=2)
+    body["tools"][0]["input_schema"]["properties"]["nested"] = {
+        "type": "object", "properties": {"proof": {"type": "string"}}, "additionalProperties": False,
+    }
+    with pytest.raises(ValueError):
+        verify_catalog(_signed(signer, body), "api", key)
+
+
+def test_delegated_scope_requires_signed_live_decision() -> None:
+    """Отвергает даже подписанное решение, если его область отличается от вызова."""
+    signer, issuer = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    body = dict(_body(), protocol=2)
+    tool = body["tools"][0]
+    tool["delegated_write"] = True
+    tool["input_schema"]["properties"].update(instrument={"type": "string"}, action={"type": "string"})
+    snapshot = verify_catalog(_signed(signer, body), "api", _key(signer))
+    context = dict(
+        protocol=2, tool_id="other.plan", client_id="alice", provider_id="other", connection_id="acc-1",
+        operation_id="op", digest=snapshot.digest, arguments={"day": 2, "instrument": "bond", "action": "buy"},
+    )
+    claims = dict(
+        sub="alice", provider_id="other", connection_id="acc-1", tool_id="other.plan", instrument="bond",
+        action="buy", grant_id="plan", grant_version=3, expires_at=int(time.time()) + 60,
+        intent_digest=hashlib.sha256(canonical_json(dict(context, mode="delegated"))).hexdigest(),
+    )
+    verifier = DelegationVerifier(_key(issuer), lambda value: (value.grant_id, value.grant_version) == ("plan", 3))
+
+    def signed(**changes: object) -> dict:
+        """Подписывает изменённое решение независимо от реализации проверяющей стороны."""
+        decision = claims | changes
+        signature = base64.b64encode(issuer.sign(canonical_json(decision))).decode()
+        return dict(context, authorization=dict(mode="delegated", proof=dict(claims=decision, signature=signature)))
+
+    data = signed()
+    request = parse_request(data)
+    assert verify_request(snapshot, request, "execute", verifier=verifier).delegated_write
+    assert data["authorization"]["proof"]["signature"] not in repr(request)
+    for change in (
+        {"sub": "bob"}, {"provider_id": "different"}, {"connection_id": "acc-2"}, {"tool_id": "other.buy"},
+        {"instrument": "stock"}, {"action": "sell"}, {"grant_version": 2}, {"grant_id": "other"},
+        {"expires_at": 1}, {"intent_digest": "f" * 64},
+    ):
+        with pytest.raises(ValueError):
+            verify_request(snapshot, parse_request(signed(**change)), "execute", verifier=verifier)
+    for invalid in (None, DelegationVerifier(_key(Ed25519PrivateKey.generate()), lambda _: True),
+                    DelegationVerifier(_key(issuer), lambda _: 1)):
+        with pytest.raises(ValueError):
+            verify_request(snapshot, request, "execute", verifier=invalid)
+    for auth in (
+        {}, {"mode": "delegated"}, {"mode": "read", "proof": data["authorization"]["proof"]},
+        {"mode": "user_confirmed", "delegated": True}, {"mode": "unknown"},
+    ):
+        with pytest.raises(ValueError):
+            parse_request(dict(context, authorization=auth))
+    for update in ({"protocol": 1}, {"confirmed": False}, {"delegated": True}):
+        with pytest.raises(ValueError):
+            parse_request(data | update)
+    for update in (
+        {"arguments": dict(context["arguments"], day=3)}, {"authorization": {"mode": "read"}},
+        {"authorization": {"mode": "status"}},
+    ):
+        with pytest.raises(ValueError):
+            verify_request(snapshot, parse_request(data | update), "execute", verifier=verifier)
+    context["arguments"]["action"] = "cancel"
+    claims["intent_digest"] = hashlib.sha256(canonical_json(dict(context, mode="delegated"))).hexdigest()
+    with pytest.raises(ValueError):
+        verify_request(snapshot, parse_request(signed(action="cancel")), "execute", verifier=verifier)
+    context["arguments"]["action"] = "buy"
+    tool["delegated_write"] = False
+    restricted = verify_catalog(_signed(signer, body), "api", _key(signer))
+    context["digest"] = restricted.digest
+    claims["intent_digest"] = hashlib.sha256(canonical_json(dict(context, mode="delegated"))).hexdigest()
+    with pytest.raises(ValueError, match="Делегирование недоступно"):
+        verify_request(restricted, parse_request(signed()), "execute", verifier=verifier)

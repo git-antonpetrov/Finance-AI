@@ -57,3 +57,12 @@ def test_publish_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     lock.rmdir()
     publish_catalog(source, key_file, directory, "api", public)
     assert verify_catalog(target.read_bytes(), "api", public).catalog.revision == 6
+    upgraded = dict(body, protocol=2, revision=7, expires_at=body["expires_at"] + 60)
+    source.write_text(json.dumps(upgraded))
+    publish_catalog(source, key_file, directory, "api", public)
+    signed_v2 = target.read_bytes()
+    assert verify_catalog(signed_v2, "api", public).catalog.protocol == 2
+    source.write_text(json.dumps(dict(upgraded, protocol=1, revision=8)))
+    with pytest.raises(ValueError, match="понижение"):
+        publish_catalog(source, key_file, directory, "api", public)
+    assert target.read_bytes() == signed_v2

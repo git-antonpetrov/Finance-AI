@@ -1,13 +1,19 @@
-"""Передаёт служебные отчёты и заявки по mTLS с подписями запросов и квитанций."""
+"""Передаёт служебные отчёты и заявки по mTLS и хранит зашифрованные пробелы знаний."""
+
+from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 import re
 import secrets
 import ssl
+import threading
 import time
+from typing import Any
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
@@ -15,8 +21,18 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import httpx
 
-from src.common.wire.rag import REPORT_PATH, REQUEST_PATH, TOPICS, receipt_payload, request_payload, response_receipt
+from src.common.wire.rag import (
+    REPORT_PATH,
+    REQUEST_PATH,
+    SUBGRAPHS,
+    TOPICS,
+    receipt_payload,
+    request_payload,
+    response_receipt,
+)
 
+from ....privacy.engine import get_active_privacy_context
+from ....privacy.store import StateCipher
 from ....shared.http_pki import (
     certificate_is_current,
     extract_media_type,
@@ -37,6 +53,223 @@ _KEY_ENV = "AGENT_RUNTIME_RAG_CLIENT_KEY"
 _SERVER_CERT_ENV = "AGENT_RUNTIME_RAG_SERVER_CERT"
 _TIMEOUT = httpx.Timeout(10.0, connect=3.0)
 _SEARCH_ERROR = "Сервис поиска не вернул пригодный результат."
+_LEGACY_SUBGRAPHS = frozenset(SUBGRAPHS)
+_GAP_TABLE = "knowledge.pending_gaps"
+
+NON_LAW_GAP_CATEGORIES: tuple[str, ...] = (
+    "banking_tariff",
+    "investment_instrument",
+    "digital_ruble_rules",
+    "tax_reporting",
+    "macro_rates",
+    "general_finance",
+)
+_CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("digital_ruble_rules", ("цифров", "смарт-контракт", "кошел", "эскроу")),
+    ("investment_instrument", ("облигац", "акци", "брокер", "купон", "дивиденд", "иис", "вклад", "инвест")),
+    ("banking_tariff", ("тариф", "комисси", "сбп", "перевод", "карт", "лимит", "кэшбэк", "банк")),
+    ("tax_reporting", ("налог", "ндфл", "вычет", "декларац", "фнс")),
+    ("macro_rates", ("ключев", "ставк", "инфляц", "курс", "цб")),
+)
+
+
+def match_fixed_topic(query: str) -> str | None:
+    """Возвращает единственный совпавший код закона из ``TOPICS`` или ``None``."""
+    for topic in TOPICS:
+        if re.search(rf"(?<![\w-]){re.escape(topic)}(?![\w-])", query, re.IGNORECASE):
+            return topic
+    return None
+
+
+def classify_non_law_gap_category(query: str) -> str:
+    """Отображает запрос в фиксированный код категории без копирования текста запроса или ПДн."""
+    lowered = query.casefold()
+    for category, keywords in _CATEGORY_KEYWORDS:
+        if any(keyword in lowered for keyword in keywords):
+            return category
+    return "general_finance"
+
+
+def sanitize_legacy_report_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Сохраняет 5-имённый контракт ``RagReportingClient`` и удерживает ``strategies`` внутри рантайма.
+
+    Аргументы:
+        metrics: Исходный словарь служебных метрик рантайма.
+
+    Возвращает:
+        Копию метрик, где секция ``subgraphs`` содержит только legacy-имена из ``SUBGRAPHS``.
+    """
+    sanitized: dict[str, Any] = {}
+    for key, value in metrics.items():
+        if key == "strategies":
+            continue
+        if key == "subgraphs":
+            if isinstance(value, list):
+                sanitized[key] = [
+                    dict(item)
+                    for item in value
+                    if isinstance(item, Mapping) and item.get("name") in _LEGACY_SUBGRAPHS
+                ]
+            elif isinstance(value, Mapping):
+                sanitized[key] = {
+                    name: count for name, count in value.items() if name in _LEGACY_SUBGRAPHS
+                }
+            else:
+                sanitized[key] = value
+        else:
+            sanitized[key] = value
+    return sanitized
+
+
+class PendingKnowledgeGapStore:
+    """Хранит зашифрованные и дедуплицированные заявки о ненормативных пробелах без сырого текста."""
+
+    def __init__(self, cipher: StateCipher | None = None) -> None:
+        """Инициализирует хранилище с ``StateCipher`` или эфемерным 32-байтным ключом."""
+        self._cipher = cipher or StateCipher(secrets.token_bytes(32))
+        self._lock = threading.Lock()
+        self._records: dict[tuple[str, str], str] = {}
+
+    @staticmethod
+    def _gap_key(category: str, domain: str, reason_code: str) -> str:
+        """Строит детерминированный ключ дедупликации без исходного текста пользователя."""
+        raw = f"{category}:{domain}:{reason_code}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+    def record_gap(
+        self,
+        query: str,
+        *,
+        domain: str = "knowledge",
+        reason_code: str = "rag.empty",
+        owner_scope: str = "shared",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Фиксирует нормативную тему либо зашифрованный дедуплицированный пробел без сырого запроса.
+
+        Аргументы:
+            query: Текст вопроса, используемый только для локальной классификации.
+            domain: Имя домена источника пробела.
+            reason_code: Код причины пробела (например, ``rag.empty``).
+            owner_scope: Область привязки AAD при шифровании.
+            now: Необязательная метка времени в UTC.
+
+        Возвращает:
+            Обезличенную сводку операции без исходного текста и ПДн.
+        """
+        matched_topic = match_fixed_topic(query)
+        if matched_topic is not None:
+            return {"kind": "law_topic", "topic": matched_topic, "queued": False, "deduplicated": False}
+
+        category = classify_non_law_gap_category(query)
+        clean_domain = re.sub(r"[^a-z0-9_.-]", "", domain.strip().lower()) or "knowledge"
+        clean_reason = re.sub(r"[^a-z0-9_.-]", "", reason_code.strip().lower()) or "rag.empty"
+        gap_key = self._gap_key(category, clean_domain, clean_reason)
+        timestamp = (now.astimezone(UTC) if now is not None and now.tzinfo else (
+            now.replace(tzinfo=UTC) if now is not None else datetime.now(UTC)
+        )).isoformat()
+
+        storage_key = (owner_scope, gap_key)
+        with self._lock:
+            existing_token = self._records.get(storage_key)
+            if existing_token is not None:
+                payload = self._cipher.decrypt_json(
+                    existing_token,
+                    table=_GAP_TABLE,
+                    row_key=gap_key,
+                    client_id=owner_scope,
+                )
+                payload["occurrence_count"] = int(payload.get("occurrence_count", 1)) + 1
+                payload["last_seen_at"] = timestamp
+                deduplicated = True
+            else:
+                payload = {
+                    "gap_key": gap_key,
+                    "category": category,
+                    "domain": clean_domain,
+                    "reason_code": clean_reason,
+                    "status": "pending",
+                    "occurrence_count": 1,
+                    "first_seen_at": timestamp,
+                    "last_seen_at": timestamp,
+                }
+                deduplicated = False
+            self._records[storage_key] = self._cipher.encrypt_json(
+                payload,
+                table=_GAP_TABLE,
+                row_key=gap_key,
+                client_id=owner_scope,
+            )
+        return {
+            "kind": "non_law_gap",
+            "gap_key": gap_key,
+            "category": category,
+            "queued": True,
+            "deduplicated": deduplicated,
+            "occurrence_count": payload["occurrence_count"],
+        }
+
+    def list_pending_gaps(self, *, owner_scope: str = "shared") -> list[dict[str, Any]]:
+        """Расшифровывает и возвращает накопленные пробелы для указанной области владельца."""
+        with self._lock:
+            entries = [
+                (gap_key, token)
+                for (scope, gap_key), token in sorted(self._records.items())
+                if scope == owner_scope
+            ]
+        return [
+            self._cipher.decrypt_json(
+                token,
+                table=_GAP_TABLE,
+                row_key=gap_key,
+                client_id=owner_scope,
+            )
+            for gap_key, token in entries
+        ]
+
+    def raw_encrypted_records(self, *, owner_scope: str = "shared") -> dict[str, str]:
+        """Возвращает сырые зашифрованные записи для проверки отсутствия утечек."""
+        with self._lock:
+            return {
+                gap_key: token
+                for (scope, gap_key), token in sorted(self._records.items())
+                if scope == owner_scope
+            }
+
+
+_DEFAULT_GAP_STORE_LOCK = threading.Lock()
+_DEFAULT_GAP_STORE: PendingKnowledgeGapStore | None = None
+
+
+def _resolve_runtime_state_cipher() -> StateCipher:
+    """Возвращает ``StateCipher`` активного контекста защиты ПДн либо новый 32-байтный ключ."""
+    active_ctx = get_active_privacy_context()
+    if active_ctx is not None:
+        engine = active_ctx.engine
+        store = getattr(engine, "store", None) or getattr(engine, "_store", None)
+        cipher = getattr(store, "state_cipher", None)
+        if isinstance(cipher, StateCipher):
+            return cipher
+    return StateCipher(secrets.token_bytes(32))
+
+
+def get_default_gap_store(*, cipher: StateCipher | None = None) -> PendingKnowledgeGapStore:
+    """Возвращает разделяемое хранилище ненормативных пробелов уровня процесса."""
+    global _DEFAULT_GAP_STORE
+    with _DEFAULT_GAP_STORE_LOCK:
+        if _DEFAULT_GAP_STORE is None:
+            _DEFAULT_GAP_STORE = PendingKnowledgeGapStore(cipher=cipher or _resolve_runtime_state_cipher())
+        return _DEFAULT_GAP_STORE
+
+
+def reset_default_gap_store(store: PendingKnowledgeGapStore | None = None) -> PendingKnowledgeGapStore:
+    """Переинициализирует хранилище пробелов по умолчанию для изолированного жизненного цикла."""
+    global _DEFAULT_GAP_STORE
+    with _DEFAULT_GAP_STORE_LOCK:
+        _DEFAULT_GAP_STORE = store if store is not None else PendingKnowledgeGapStore(
+            cipher=_resolve_runtime_state_cipher()
+        )
+        return _DEFAULT_GAP_STORE
 
 
 class RagReportingClient:
@@ -49,6 +282,7 @@ class RagReportingClient:
         *,
         client_key: rsa.RSAPrivateKey,
         server_certificate: x509.Certificate,
+        gap_store: PendingKnowledgeGapStore | None = None,
     ) -> None:
         """Принимает доверенный HTTPS origin и ключи проверки подписей.
 
@@ -57,6 +291,7 @@ class RagReportingClient:
             tls: Настроенный клиентский контекст TLS 1.3 с проверкой хоста и сервера.
             client_key: Закрытый RSA-ключ для подписи исходящих запросов.
             server_certificate: Доверенный сертификат подписи сервера поиска.
+            gap_store: Необязательное зашифрованное хранилище ненормативных пробелов знаний.
 
         Вызывает:
             ValueError: Адрес, настройки TLS, срок сертификата или тип ключа некорректны.
@@ -75,6 +310,7 @@ class RagReportingClient:
         self._client_key = client_key
         self._server_certificate = server_certificate
         self._server_key = server_key
+        self._gap_store = gap_store if gap_store is not None else get_default_gap_store()
 
     @classmethod
     def from_env(cls) -> "RagReportingClient | None":
@@ -125,22 +361,26 @@ class RagReportingClient:
             materials.tls,
             client_key=materials.client_key,
             server_certificate=materials.server_certificate,
+            gap_store=get_default_gap_store(),
         )
 
     def suggest_topic(self, query: str) -> None:
-        """Передаёт только известный номер закона, не меняя исход поиска при отказе заявок."""
-        for topic in TOPICS:
-            if re.search(rf"(?<![\w-]){re.escape(topic)}(?![\w-])", query, re.IGNORECASE):
-                try:
-                    content = json.dumps({"topic": topic}).encode()
-                    self._request("POST", REQUEST_PATH, content, "application/json", 1024)
-                except RagSearchError:
-                    pass
-                return
+        """Передаёт только известный номер закона из ``TOPICS``, а ненормативные пробелы сохраняет локально."""
+        topic = match_fixed_topic(query)
+        if topic is not None:
+            try:
+                content = json.dumps({"topic": topic}).encode()
+                self._request("POST", REQUEST_PATH, content, "application/json", 1024)
+            except RagSearchError:
+                pass
+            return
+        if self._gap_store is not None:
+            self._gap_store.record_gap(query, domain="knowledge", reason_code="rag.empty")
 
     def report(self, metrics: dict) -> None:
-        """Отправляет обезличенные показатели и проверяет подписанную квитанцию сервера."""
-        content = json.dumps(metrics, allow_nan=False).encode()
+        """Отправляет обезличенные legacy-показатели 5 подграфов и проверяет подписанную квитанцию."""
+        legacy_payload = sanitize_legacy_report_metrics(metrics)
+        content = json.dumps(legacy_payload, allow_nan=False).encode()
         self._request("POST", REPORT_PATH, content, "application/json", 1024)
 
     def _request(self, method: str, path: str, content: bytes, media_type: str, limit: int) -> bytes:

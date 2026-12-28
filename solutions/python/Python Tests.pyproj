@@ -223,6 +223,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_smart_contract_sandbox.py">
       <Link>Agent Runtime\test_smart_contract_sandbox.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_strategy_scenarios.py">
+      <Link>Agent Runtime\test_strategy_scenarios.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_supervisor_coordination.py">
       <Link>Agent Runtime\test_supervisor_coordination.py</Link>
     </Compile>

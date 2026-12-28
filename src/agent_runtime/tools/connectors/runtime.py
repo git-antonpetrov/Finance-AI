@@ -11,8 +11,9 @@ import secrets
 from typing import Any
 from uuid import uuid4
 
-from src.common.wire.connector import ExternalTool, WireResult, canonical_json, validate_payload
+from src.common.wire.connector import ExternalTool, ExternalToolV2, WireResult, canonical_json, validate_payload
 
+from . import selection
 from .gateway import ExternalDenied, ExternalGateway, ExternalUncertain
 from ...privacy import TOKEN_REGEX, PrivacyEngine, PrivacyError, PrivacyPrincipal, PrivacyScope, TrustZone
 from ...privacy.models import SAFE_PLACEHOLDERS, EntityCategory
@@ -72,6 +73,18 @@ class DynamicRuntime:
                     if tool.domain != "knowledge"}
         except (ExternalDenied, ExternalUncertain):
             return {}
+
+    def select_delegated_write(self, principal: PrivacyPrincipal, target: ExternalTool) -> ExternalToolV2 | None:
+        """Возвращает доступную возможность записи без формирования решения или исполнения."""
+        owner = principal.owner_client_id
+        return selection.select_delegated_write(self.available(owner), owner, target)
+
+    def read_candidates(
+        self, principal: PrivacyPrincipal, target: ExternalTool, alternatives: tuple[ExternalTool, ...] = (),
+    ) -> tuple[ExternalTool, ...]:
+        """Выбирает доступные источники владельца без автоматического повтора чтения."""
+        owner = principal.owner_client_id
+        return selection.read_candidates(self.available(owner), owner, target, alternatives)
 
     def _read(self, operation_id: str, principal: PrivacyPrincipal) -> tuple[dict, bytes] | None:
         """Проверяет владельца и подлинность записи до использования её реквизитов."""

@@ -39,7 +39,7 @@ def publish_catalog(source: Path, key_file: Path, directory: Path, kind: str, pu
         checked = verify_catalog(raw, kind, public_key)
         if target.exists():
             with target.open("rb") as stream:
-                revision = published_revision(stream.read(MAX_WIRE_BYTES + 1), kind, public_key)
+                revision = published_revision(stream.read(MAX_WIRE_BYTES + 1), kind, public_key, successor=checked)
             if checked.catalog.revision <= revision:
                 raise ValueError("Требуется новая ревизия каталога.")
         _replace(target, raw)
