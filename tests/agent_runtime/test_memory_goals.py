@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import threading
+import time
 
 from langgraph.store.base import GetOp, ListNamespacesOp, MatchCondition, PutOp, SearchOp
 from pydantic import ValidationError
@@ -1566,10 +1567,28 @@ def test_langgraph_ttl_refresh_no_resurrection_on_delayed_batch_and_lock_content
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f_get = pool.submit(_wait_get)
                 f_search = pool.submit(_wait_search)
-                # Даём потокам дойти до ожидания advisory-блокировки, затем переводим часы за TTL.
-                threading.Event().wait(0.15)
-                clock_state["now"] = t_lock + timedelta(seconds=61)
-                blocker.commit()
+                # Детерминированно дожидаемся постановки обоих потоков в ожидание advisory-блокировки.
+                waiters = 0
+                try:
+                    deadline_wait = time.monotonic() + 5.0
+                    while time.monotonic() < deadline_wait:
+                        row = blocker.execute(
+                            """
+                            SELECT COUNT(*) AS cnt
+                            FROM pg_locks
+                            WHERE locktype = 'advisory'
+                              AND NOT granted
+                              AND pid <> pg_backend_pid()
+                            """
+                        ).fetchone()
+                        waiters = int(row["cnt"]) if row is not None else 0
+                        if waiters >= 2:
+                            break
+                        threading.Event().wait(0.02)
+                    clock_state["now"] = t_lock + timedelta(seconds=61)
+                finally:
+                    blocker.commit()
+                assert waiters >= 2
                 assert f_get.result(timeout=10.0) is None
                 assert f_search.result(timeout=10.0) == []
 
@@ -1676,3 +1695,220 @@ def test_financial_boundary_calculations_exact_decimal_invariants() -> None:
         for idx in range(3)
     ]
     assert detect_goal_conflicts(exact_fit_records, monthly_budget=Decimal("1.00"), as_of=now) == {}
+
+    # e) Сверхвысокая точность (> 28 знаков контекста Decimal): Fraction не округляет перед решением.
+    high_prec_target = Decimal("3.0000000000000000000000000001")
+    high_prec_progress = calculate_goal_progress(Decimal("3"), high_prec_target, updated_at=now)
+    assert high_prec_progress.status is GoalStatus.ACTIVE
+    assert high_prec_progress.completion_pct == Decimal("99.99")
+
+    high_prec_goal = GoalPayload(
+        title="Сверхточный порог",
+        horizon=horizon_90d,
+        progress=calculate_goal_progress(Decimal("0"), high_prec_target, updated_at=now),
+    )
+    f_high_prec = assess_goal_feasibility(
+        high_prec_goal,
+        monthly_contribution_capacity=Decimal("1"),
+        as_of=now,
+    )
+    assert f_high_prec.status != "feasible"
+    assert f_high_prec.status == "at_risk"
+    assert f_high_prec.score == Decimal("0.9999")
+
+    high_prec_records = [
+        GoalRecord(
+            client_id="alice",
+            goal_id=f"g-hp-{idx}",
+            payload=GoalPayload(
+                title=f"Сверхточная цель {idx}",
+                horizon=horizon_90d,
+                progress=calculate_goal_progress(Decimal("0"), high_prec_target, updated_at=now),
+            ),
+            created_at=now,
+        )
+        for idx in range(2)
+    ]
+    hp_conflicts = detect_goal_conflicts(high_prec_records, monthly_budget=Decimal("2"), as_of=now)
+    assert set(hp_conflicts) == {"g-hp-0", "g-hp-1"}
+    assert all(any(c.kind == "budget" for c in items) for items in hp_conflicts.values())
+
+
+def test_decrypted_envelope_errors_strip_exception_chains_and_confidential_data() -> None:
+    """Проверяет, что ошибки десериализации расшифрованных конвертов не хранят цепочку исключений и секреты (B7)."""
+    cipher = _make_cipher()
+    val_marker = "CONFIDENTIAL_ENV_VAL_551234567890"
+    field_marker = "CONFIDENTIAL_ENV_FIELD_99887766"
+
+    def _assert_sanitized_chain(exc: BaseException) -> None:
+        assert val_marker not in str(exc)
+        assert val_marker not in repr(exc)
+        assert field_marker not in str(exc)
+        assert field_marker not in repr(exc)
+        assert exc.__cause__ is None
+        assert exc.__context__ is None
+
+    with (
+        PostgresMemoryStore(state_cipher=cipher) as mem,
+        PostgresGoalStore(state_cipher=cipher) as goals,
+    ):
+        # 1. Память: валидная запись, затем подмена зашифрованного payload/provenance с корректным AAD.
+        rec = mem.put_memory(
+            "alice",
+            scope=MemoryScope.SHARED,
+            kind=MemoryKind.GENERAL,
+            content={"data": {"k": "v"}},
+            provenance=_prov(),
+            memory_id="mem-corrupt-env",
+        )
+        mem_row_key = sha256(
+            json.dumps(
+                [MemoryScope.SHARED.value, None, None, rec.memory_id],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        # 1a) Битый JSON в payload памяти с конфиденциальными маркерами.
+        bad_mem_json = f'{{"{field_marker}": "{val_marker}"'.encode("utf-8")
+        enc_bad_mem_json = cipher.encrypt_bytes(
+            bad_mem_json,
+            table="conversations.memory_entries.payload",
+            row_key=mem_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE memory_entries SET payload = %s WHERE client_id = 'alice' AND memory_id = %s",
+                (enc_bad_mem_json, rec.memory_id),
+            )
+        with pytest.raises(PrivacyStorageError) as mem_json_exc:
+            mem.get_memory("alice", rec.memory_id)
+        _assert_sanitized_chain(mem_json_exc.value)
+
+        # 1b) Валидный JSON, но невалидная схема payload памяти с конфиденциальными именем и значением поля.
+        bad_mem_schema = json.dumps(
+            {
+                "v": 1,
+                "kind": MemoryKind.PREFERENCE.value,
+                "content": {"key": 12345, field_marker: val_marker},
+            }
+        ).encode("utf-8")
+        enc_bad_mem_schema = cipher.encrypt_bytes(
+            bad_mem_schema,
+            table="conversations.memory_entries.payload",
+            row_key=mem_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE memory_entries SET payload = %s WHERE client_id = 'alice' AND memory_id = %s",
+                (enc_bad_mem_schema, rec.memory_id),
+            )
+        with pytest.raises(PrivacyStorageError) as mem_schema_exc:
+            mem.get_memory("alice", rec.memory_id)
+        _assert_sanitized_chain(mem_schema_exc.value)
+
+        # 2. Цель: подмена зашифрованного конверта с корректным AAD.
+        goals.create_goal("alice", "g-corrupt-env", GoalPayload(title="Нормальная цель"))
+        goal_row_key = sha256(
+            json.dumps(["g-corrupt-env"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+        # 2a) Битый JSON в конверте цели.
+        bad_goal_json = f'{{"v": 1, "payload": {{"{field_marker}": "{val_marker}"'.encode("utf-8")
+        enc_bad_goal_json = cipher.encrypt_bytes(
+            bad_goal_json,
+            table="conversations.goals.payload",
+            row_key=goal_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE goals SET payload = %s WHERE client_id = 'alice' AND goal_id = 'g-corrupt-env'",
+                (enc_bad_goal_json,),
+            )
+        with pytest.raises(PrivacyStorageError) as goal_json_exc:
+            goals.get_goal("alice", "g-corrupt-env")
+        _assert_sanitized_chain(goal_json_exc.value)
+
+        # 2b) Валидный JSON, но невалидный GoalPayload с конфиденциальными именем и значением поля.
+        bad_goal_schema = json.dumps(
+            {
+                "v": 1,
+                "incarnation_id": "inc-1",
+                "revision": 1,
+                "payload": {
+                    "title": "t",
+                    "progress": {"current_amount": val_marker, field_marker: val_marker},
+                },
+            }
+        ).encode("utf-8")
+        enc_bad_goal_schema = cipher.encrypt_bytes(
+            bad_goal_schema,
+            table="conversations.goals.payload",
+            row_key=goal_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                "UPDATE goals SET payload = %s WHERE client_id = 'alice' AND goal_id = 'g-corrupt-env'",
+                (enc_bad_goal_schema,),
+            )
+        with pytest.raises(PrivacyStorageError) as goal_schema_exc:
+            goals.get_goal("alice", "g-corrupt-env")
+        _assert_sanitized_chain(goal_schema_exc.value)
+
+        # 3. План: подмена зашифрованного конверта версии плана с корректным AAD.
+        goals.create_goal("alice", "g-plan-env", GoalPayload(title="Цель для плана"))
+        goals.create_plan_version("alice", "p-corrupt-env", "g-plan-env", PlanVersionPayload(summary="v1"))
+        plan_row_key = sha256(
+            json.dumps(["p-corrupt-env", 1, "g-plan-env"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+        # 3a) Битый JSON в конверте плана.
+        bad_plan_json = f'{{"v": 1, "payload": {{"{field_marker}": "{val_marker}"'.encode("utf-8")
+        enc_bad_plan_json = cipher.encrypt_bytes(
+            bad_plan_json,
+            table="conversations.plan_versions.payload",
+            row_key=plan_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                """
+                UPDATE plan_versions
+                SET payload = %s
+                WHERE client_id = 'alice' AND plan_id = 'p-corrupt-env' AND version = 1
+                """,
+                (enc_bad_plan_json,),
+            )
+        with pytest.raises(PrivacyStorageError) as plan_json_exc:
+            goals.get_plan_version("alice", "p-corrupt-env", 1)
+        _assert_sanitized_chain(plan_json_exc.value)
+
+        # 3b) Валидный JSON, но невалидный PlanVersionPayload с конфиденциальными именем и значением поля.
+        bad_plan_schema = json.dumps(
+            {
+                "v": 1,
+                "payload": {"summary": "s", field_marker: val_marker},
+            }
+        ).encode("utf-8")
+        enc_bad_plan_schema = cipher.encrypt_bytes(
+            bad_plan_schema,
+            table="conversations.plan_versions.payload",
+            row_key=plan_row_key,
+            client_id="alice",
+        )
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            db.execute(
+                """
+                UPDATE plan_versions
+                SET payload = %s
+                WHERE client_id = 'alice' AND plan_id = 'p-corrupt-env' AND version = 1
+                """,
+                (enc_bad_plan_schema,),
+            )
+        with pytest.raises(PrivacyStorageError) as plan_schema_exc:
+            goals.get_plan_version("alice", "p-corrupt-env", 1)
+        _assert_sanitized_chain(plan_schema_exc.value)

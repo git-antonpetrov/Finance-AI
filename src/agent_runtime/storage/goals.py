@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from fractions import Fraction
 from functools import lru_cache
@@ -514,7 +514,34 @@ _RISK_ORDER: dict[str, int] = {
     "moderate": 1,
     "aggressive": 2,
 }
-_SECONDS_PER_MONTH = Decimal("2592000")
+_SECONDS_PER_MONTH = Fraction(2592000)
+
+
+def _timedelta_seconds_exact(delta: timedelta) -> Fraction:
+    """Возвращает точную длительность ``timedelta`` в секундах без промежуточного ``float``."""
+    return Fraction(delta.days * 86400 + delta.seconds) + Fraction(delta.microseconds, 1_000_000)
+
+
+def _fraction_to_decimal_half_up(value: Fraction, *, places: int) -> Decimal:
+    """Точно округляет ``Fraction`` до ``places`` знаков после запятой по правилу ``ROUND_HALF_UP``."""
+    sign = "-" if value < 0 else ""
+    scale = 10**places
+    scaled = abs(value) * scale
+    quot, rem = divmod(scaled.numerator, scaled.denominator)
+    if rem * 2 >= scaled.denominator:
+        quot += 1
+    if places == 0:
+        return Decimal(f"{sign}{quot}")
+    whole, frac = divmod(quot, scale)
+    return Decimal(f"{sign}{whole}.{frac:0{places}d}")
+
+
+def _decimal_scale(value: Decimal) -> int:
+    """Возвращает количество знаков после запятой у конечного ``Decimal``."""
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int) or exponent >= 0:
+        return 0
+    return -exponent
 
 
 def _effective_goal_deadline(payload: GoalPayload) -> datetime | None:
@@ -598,18 +625,20 @@ def calculate_goal_progress(
     if parse_error is not None:
         raise GoalValidationError(parse_error)
     assert current is not None and target is not None
-    if target < Decimal("0"):
+    current_exact = Fraction(current)
+    target_exact = Fraction(target)
+    if target_exact < 0:
         raise GoalValidationError("Целевая сумма target_amount не может быть отрицательной.")
 
-    is_completed = current >= target
-    if target == Decimal("0"):
-        pct = Decimal("100.00") if current >= Decimal("0") else Decimal("0.00")
-    elif current <= Decimal("0"):
+    is_completed = current_exact >= target_exact
+    if target_exact == 0:
+        pct = Decimal("100.00") if current_exact >= 0 else Decimal("0.00")
+    elif current_exact <= 0:
         pct = Decimal("0.00")
     elif is_completed:
         pct = Decimal("100.00")
     else:
-        pct = ((current * Decimal("100")) / target).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        pct = _fraction_to_decimal_half_up((current_exact * 100) / target_exact, places=2)
         if pct < Decimal("0.00"):
             pct = Decimal("0.00")
         elif pct >= Decimal("100.00"):
@@ -619,7 +648,7 @@ def calculate_goal_progress(
         resolved_status = status
     elif is_completed:
         resolved_status = GoalStatus.COMPLETED
-    elif current > Decimal("0"):
+    elif current_exact > 0:
         resolved_status = GoalStatus.ACTIVE
     else:
         resolved_status = GoalStatus.DRAFT
@@ -677,16 +706,19 @@ def assess_goal_feasibility(
     if parse_error is not None:
         raise GoalValidationError(parse_error)
 
-    if capacity is not None and capacity < Decimal("0"):
+    capacity_exact = Fraction(capacity) if capacity is not None else None
+    liquidity_exact = Fraction(liquidity) if liquidity is not None else None
+
+    if capacity_exact is not None and capacity_exact < 0:
         raise GoalValidationError("Параметр monthly_contribution_capacity не может быть отрицательным.")
-    if liquidity is not None and liquidity < Decimal("0"):
+    if liquidity_exact is not None and liquidity_exact < 0:
         raise GoalValidationError("Параметр available_liquidity не может быть отрицательным.")
 
     if (
         payload.risk_constraints is not None
         and payload.risk_constraints.liquidity_floor is not None
-        and liquidity is not None
-        and liquidity < payload.risk_constraints.liquidity_floor
+        and liquidity_exact is not None
+        and liquidity_exact < Fraction(payload.risk_constraints.liquidity_floor)
     ):
         return GoalFeasibility(
             status="infeasible",
@@ -708,12 +740,14 @@ def assess_goal_feasibility(
             assumptions=(),
             evaluated_at=effective_now,
         )
-    if target < Decimal("0"):
+    target_exact = Fraction(target)
+    if target_exact < 0:
         raise GoalValidationError("Целевая сумма target_amount не может быть отрицательной.")
 
     current = payload.progress.current_amount if payload.progress.current_amount is not None else Decimal("0")
-    remaining = max(Decimal("0"), target - current)
-    if remaining == Decimal("0"):
+    current_exact = Fraction(current)
+    remaining_exact = max(Fraction(0), target_exact - current_exact)
+    if remaining_exact == 0:
         return GoalFeasibility(
             status="feasible",
             score=Decimal("1.0000"),
@@ -722,76 +756,81 @@ def assess_goal_feasibility(
             evaluated_at=effective_now,
         )
 
+    remaining_display = _fraction_to_decimal_half_up(
+        remaining_exact,
+        places=max(_decimal_scale(target), _decimal_scale(current)),
+    )
+
     deadline_dt = _effective_goal_deadline(payload)
     if deadline_dt is None:
-        if capacity is not None and capacity > Decimal("0"):
+        if capacity_exact is not None and capacity_exact > 0:
             return GoalFeasibility(
                 status="feasible",
                 score=Decimal("0.7500"),
                 summary="Срок не ограничен; цель достижима при регулярных взносах.",
-                assumptions=(f"remaining={remaining}", f"monthly_capacity={capacity}"),
+                assumptions=(f"remaining={remaining_display}", f"monthly_capacity={capacity}"),
                 evaluated_at=effective_now,
             )
         return GoalFeasibility(
             status="unknown",
             score=None,
             summary="Не заданы срок достижения цели и доступный регулярный взнос.",
-            assumptions=(f"remaining={remaining}",),
+            assumptions=(f"remaining={remaining_display}",),
             evaluated_at=effective_now,
         )
 
-    delta_seconds = Decimal(str((deadline_dt - effective_now).total_seconds()))
-    if delta_seconds <= Decimal("0"):
+    delta_seconds_exact = _timedelta_seconds_exact(deadline_dt - effective_now)
+    if delta_seconds_exact <= 0:
         return GoalFeasibility(
             status="infeasible",
             score=Decimal("0.0000"),
             summary="Срок достижения цели истёк при ненулевом остатке.",
-            assumptions=(f"remaining={remaining}", "months_remaining=0"),
+            assumptions=(f"remaining={remaining_display}", "months_remaining=0"),
             evaluated_at=effective_now,
         )
 
-    required_monthly_exact = (remaining * _SECONDS_PER_MONTH) / delta_seconds
-    required_monthly_display = required_monthly_exact.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    required_monthly_exact = (remaining_exact * _SECONDS_PER_MONTH) / delta_seconds_exact
+    required_monthly_display = _fraction_to_decimal_half_up(required_monthly_exact, places=2)
 
-    if capacity is None:
+    if capacity_exact is None:
         return GoalFeasibility(
             status="unknown",
             score=None,
             summary=f"Требуемый ежемесячный взнос: {required_monthly_display}; доступная способность не задана.",
-            assumptions=(f"remaining={remaining}", f"required_monthly={required_monthly_display}"),
+            assumptions=(f"remaining={remaining_display}", f"required_monthly={required_monthly_display}"),
             evaluated_at=effective_now,
         )
-    if capacity == Decimal("0"):
+    if capacity_exact == 0:
         return GoalFeasibility(
             status="infeasible",
             score=Decimal("0.0000"),
             summary=f"Требуется {required_monthly_display} в месяц при нулевой способности к взносам.",
             assumptions=(
-                f"remaining={remaining}",
+                f"remaining={remaining_display}",
                 f"required_monthly={required_monthly_display}",
                 "monthly_capacity=0",
             ),
             evaluated_at=effective_now,
         )
 
-    # Сравнение через точное перекрёстное умножение без промежуточного округления и риска деления на ноль.
-    capacity_scaled = capacity * delta_seconds
-    required_scaled = remaining * _SECONDS_PER_MONTH
-    ratio = capacity_scaled / required_scaled
+    # Точное сравнение в рациональной арифметике Fraction без ограничений точности контекста Decimal.
+    capacity_scaled = capacity_exact * delta_seconds_exact
+    required_scaled = remaining_exact * _SECONDS_PER_MONTH
+    ratio_exact = capacity_scaled / required_scaled
 
     if capacity_scaled >= required_scaled:
         status_val: Literal["feasible", "at_risk", "infeasible", "unknown"] = "feasible"
         score = Decimal("1.0000")
         summary = f"Цель достижима: доступно {capacity}/мес при потребности {required_monthly_display}/мес."
-    elif capacity_scaled * Decimal("4") >= required_scaled * Decimal("3"):
+    elif capacity_scaled * 4 >= required_scaled * 3:
         status_val = "at_risk"
-        score = ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        score = _fraction_to_decimal_half_up(ratio_exact, places=4)
         if score >= Decimal("1.0000"):
             score = Decimal("0.9999")
         summary = f"Цель в зоне риска: доступно {capacity}/мес при потребности {required_monthly_display}/мес."
     else:
         status_val = "infeasible"
-        score = ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        score = _fraction_to_decimal_half_up(ratio_exact, places=4)
         summary = f"Цель недостижима в срок: доступно {capacity}/мес при потребности {required_monthly_display}/мес."
 
     return GoalFeasibility(
@@ -799,7 +838,7 @@ def assess_goal_feasibility(
         score=score,
         summary=summary,
         assumptions=(
-            f"remaining={remaining}",
+            f"remaining={remaining_display}",
             f"required_monthly={required_monthly_display}",
             f"monthly_capacity={capacity}",
         ),
@@ -962,37 +1001,37 @@ def detect_goal_conflicts(
     # 3. Бюджетный конфликт по суммарному точному (неокруглённому) требуемому ежемесячному взносу.
     if budget is not None:
         demands: list[tuple[GoalRecord, Fraction]] = []
-        seconds_per_month_frac = Fraction(_SECONDS_PER_MONTH)
+        budget_exact = Fraction(budget)
         for g in active_goals:
             target = g.payload.progress.target_amount
-            if target is None or target <= Decimal("0"):
+            if target is None:
+                continue
+            target_exact = Fraction(target)
+            if target_exact <= 0:
                 continue
             raw_current = g.payload.progress.current_amount
-            current = raw_current if raw_current is not None else Decimal("0")
-            remaining = max(Decimal("0"), target - current)
-            if remaining == Decimal("0"):
+            current_exact = Fraction(raw_current) if raw_current is not None else Fraction(0)
+            remaining_exact = max(Fraction(0), target_exact - current_exact)
+            if remaining_exact == 0:
                 continue
             dl = _effective_goal_deadline(g.payload)
             if dl is None:
                 continue
-            delta_sec = Decimal(str((dl - effective_now).total_seconds()))
-            if delta_sec <= Decimal("0"):
+            delta_sec_exact = _timedelta_seconds_exact(dl - effective_now)
+            if delta_sec_exact <= 0:
                 continue
-            req_exact = Fraction(remaining) * seconds_per_month_frac / Fraction(delta_sec)
+            req_exact = (remaining_exact * _SECONDS_PER_MONTH) / delta_sec_exact
             if req_exact > 0:
                 demands.append((g, req_exact))
 
         total_required_exact = sum((req for _, req in demands), Fraction(0))
-        budget_exact = Fraction(budget)
         if len(demands) >= 2 and total_required_exact > budget_exact:
             severity: Literal["high", "blocking"] = (
                 "blocking"
                 if (budget_exact == 0 or total_required_exact > budget_exact * Fraction(3, 2))
                 else "high"
             )
-            total_required_display = (
-                Decimal(total_required_exact.numerator) / Decimal(total_required_exact.denominator)
-            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            total_required_display = _fraction_to_decimal_half_up(total_required_exact, places=2)
             desc = f"Суммарный требуемый взнос ({total_required_display}/мес) превышает бюджет ({budget}/мес)."
             for idx, (left, _) in enumerate(demands):
                 for right, _ in demands[idx + 1 :]:
@@ -1184,30 +1223,41 @@ class PostgresGoalStore:
             row_key=_aad_row_key(goal_id),
             client_id=client_id,
         )
+        envelope_error: str | None = None
+        payload: GoalPayload | None = None
+        created_at: datetime | None = None
+        incarnation_id: str | None = None
+        raw_revision: Any = None
         try:
             envelope = json.loads(raw.decode("utf-8"))
             if not isinstance(envelope, dict) or "payload" not in envelope:
-                raise PrivacyStorageError("Некорректная структура конверта цели.")
-            raw_revision = envelope.get("revision", 1)
-            if not isinstance(raw_revision, int) or isinstance(raw_revision, bool) or raw_revision < 1:
-                raise PrivacyStorageError("Некорректное значение ревизии в конверте цели.")
-            created_at = _normalize_utc(row["created_at"], field_name="created_at")
-            assert created_at is not None
-            raw_incarnation = envelope.get("incarnation_id")
-            if raw_incarnation is None:
-                incarnation_id = f"legacy-{_aad_row_key(client_id, goal_id, created_at.isoformat())[:16]}"
-            elif (
-                isinstance(raw_incarnation, str)
-                and raw_incarnation
-                and ":" not in raw_incarnation
-                and not any(ch.isspace() for ch in raw_incarnation)
-            ):
-                incarnation_id = raw_incarnation
+                envelope_error = "Некорректная структура конверта цели."
             else:
-                raise PrivacyStorageError("Некорректный идентификатор инкарнации в конверте цели.")
-            payload = GoalPayload.model_validate(envelope["payload"])
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError) as exc:
-            raise PrivacyStorageError("Повреждённое содержимое зашифрованной цели.") from exc
+                raw_revision = envelope.get("revision", 1)
+                if not isinstance(raw_revision, int) or isinstance(raw_revision, bool) or raw_revision < 1:
+                    envelope_error = "Некорректное значение ревизии в конверте цели."
+                else:
+                    created_at = _normalize_utc(row["created_at"], field_name="created_at")
+                    assert created_at is not None
+                    raw_incarnation = envelope.get("incarnation_id")
+                    if raw_incarnation is None:
+                        incarnation_id = f"legacy-{_aad_row_key(client_id, goal_id, created_at.isoformat())[:16]}"
+                    elif (
+                        isinstance(raw_incarnation, str)
+                        and raw_incarnation
+                        and ":" not in raw_incarnation
+                        and not any(ch.isspace() for ch in raw_incarnation)
+                    ):
+                        incarnation_id = raw_incarnation
+                    else:
+                        envelope_error = "Некорректный идентификатор инкарнации в конверте цели."
+                    if envelope_error is None:
+                        payload = GoalPayload.model_validate(envelope["payload"])
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError):
+            envelope_error = "Повреждённое содержимое зашифрованной цели."
+        if envelope_error is not None:
+            raise PrivacyStorageError(envelope_error)
+        assert payload is not None and created_at is not None and incarnation_id is not None
 
         return GoalRecord(
             client_id=client_id,
@@ -1249,15 +1299,22 @@ class PostgresGoalStore:
             row_key=_aad_row_key(plan_id, version, goal_id),
             client_id=client_id,
         )
+        envelope_error: str | None = None
+        payload: PlanVersionPayload | None = None
+        created_at: datetime | None = None
         try:
             envelope = json.loads(raw.decode("utf-8"))
             if not isinstance(envelope, dict) or "payload" not in envelope:
-                raise PrivacyStorageError("Некорректная структура конверта версии плана.")
-            payload = PlanVersionPayload.model_validate(envelope["payload"])
-            created_at = _normalize_utc(row["created_at"], field_name="created_at")
-            assert created_at is not None
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError) as exc:
-            raise PrivacyStorageError("Повреждённое содержимое зашифрованной версии плана.") from exc
+                envelope_error = "Некорректная структура конверта версии плана."
+            else:
+                payload = PlanVersionPayload.model_validate(envelope["payload"])
+                created_at = _normalize_utc(row["created_at"], field_name="created_at")
+                assert created_at is not None
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError):
+            envelope_error = "Повреждённое содержимое зашифрованной версии плана."
+        if envelope_error is not None:
+            raise PrivacyStorageError(envelope_error)
+        assert payload is not None and created_at is not None
 
         return PlanVersionRecord(
             client_id=client_id,

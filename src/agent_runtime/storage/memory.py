@@ -789,15 +789,29 @@ class PostgresMemoryStore:
             client_id=client_id,
         )
 
+        json_error: str | None = None
+        prov_envelope: Any = None
+        payload_envelope: Any = None
         try:
             prov_envelope = json.loads(raw_prov.decode("utf-8"))
             payload_envelope = json.loads(raw_payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise PrivacyStorageError("Повреждённый JSON внутри зашифрованной записи памяти.") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            json_error = "Повреждённый JSON внутри зашифрованной записи памяти."
+        if json_error is not None:
+            raise PrivacyStorageError(json_error)
 
         if not isinstance(prov_envelope, dict) or not isinstance(payload_envelope, dict):
             raise PrivacyStorageError("Некорректная структура конверта зашифрованной записи памяти.")
 
+        parse_error: str | None = None
+        provenance: MemoryProvenance | None = None
+        kind: MemoryKind | None = None
+        content: MemoryPayload | None = None
+        created_at: datetime | None = None
+        updated_at: datetime | None = None
+        expires_at: datetime | None = None
+        stale_after: datetime | None = None
+        summary_text: Any = None
         try:
             provenance = MemoryProvenance.model_validate(prov_envelope["provenance"])
             kind = MemoryKind(payload_envelope["kind"])
@@ -811,9 +825,13 @@ class PostgresMemoryStore:
             stale_after = postgres._parse_iso_utc(payload_envelope.get("stale_after"))
             summary_text = payload_envelope.get("summary_text")
             if summary_text is not None and not isinstance(summary_text, str):
-                raise PrivacyStorageError("Некорректный тип summary_text в конверте памяти.")
-        except (KeyError, ValueError, ValidationError, MemoryValidationError) as exc:
-            raise PrivacyStorageError("Не удалось восстановить структуру зашифрованной записи памяти.") from exc
+                parse_error = "Некорректный тип summary_text в конверте памяти."
+        except (KeyError, ValueError, ValidationError, MemoryValidationError):
+            parse_error = "Не удалось восстановить структуру зашифрованной записи памяти."
+        if parse_error is not None:
+            raise PrivacyStorageError(parse_error)
+        assert provenance is not None and kind is not None and content is not None
+        assert created_at is not None and updated_at is not None
 
         freshness = _compute_freshness(now=now, expires_at=expires_at, stale_after=stale_after)
         record = MemoryRecord(
