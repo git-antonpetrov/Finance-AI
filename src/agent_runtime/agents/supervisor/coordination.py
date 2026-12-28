@@ -13,6 +13,7 @@ from langgraph.types import Command, Send
 from src.common.wire.connector import ExternalTool, validate_payload
 
 from ...privacy import PrivacyPrincipal
+from ...storage.entitlements import Entitlements, permits_activity
 from ...tools.connectors.runtime import DynamicRuntime
 from ..analytics.graph import AnalyticsRuntime
 from ..banking import graph as banking
@@ -82,6 +83,7 @@ class Coordinator:
         self, plan: Plan, *, message: str, principal: PrivacyPrincipal, catalog: dict[str, ExternalTool],
         dynamic: DynamicRuntime | None, analytics: AnalyticsRuntime | None,
         knowledge: Callable[[str | None, str, Mode], dict | None],
+        entitlements: Entitlements | None = None,
     ) -> None:
         """Привязывает ресурсы владельца вне сохраняемого состояния LangGraph."""
         self.tasks = sorted(plan.tasks, key=lambda task: (-task.priority, task.id))
@@ -91,6 +93,7 @@ class Coordinator:
         self.dynamic = dynamic
         self.analytics = analytics
         self.knowledge = knowledge
+        self.entitlements = entitlements
         self.readers = {
             "bank": banking.build(self._read),
             "invest": investments.build(self._read),
@@ -99,6 +102,8 @@ class Coordinator:
 
     def _preflight(self) -> str | None:
         """Проверяет все привязки до первого вызова, включая задачи более поздних волн."""
+        if self.entitlements is not None and not permits_activity(self.entitlements, "requested_planning"):
+            return "plan_abstained"
         if requires_check(self.message) and not any(task.agent == "knowledge" for task in self.tasks):
             return "plan_abstained"
         for task in self.tasks:

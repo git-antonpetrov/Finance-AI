@@ -12,6 +12,7 @@ from src.agent_runtime.privacy.errors import PrivacyStorageError
 from src.agent_runtime.privacy.store import StateCipher
 from src.agent_runtime.storage import postgres
 from src.agent_runtime.storage.entitlements import (
+    ClaimedJobContext,
     Consultation,
     EntitlementError,
     Entitlements,
@@ -21,6 +22,7 @@ from src.agent_runtime.storage.entitlements import (
     finalize_consultation,
     reserve_free_consultation,
     save_trusted_entitlements,
+    verify_claimed_job,
 )
 
 CIPHER = StateCipher(bytes(32))
@@ -284,3 +286,29 @@ def test_concurrent_sync_and_request_binding() -> None:
             _seed(db)
             _seed(db, replace(REQUEST, task_id="other", request_id="other"))
         assert sorted(pool.map(reserve, ["task", "other"])) == [False, True]
+
+
+def test_claimed_job_context_validation_and_verification() -> None:
+    """Проверяет строгий разбор контекста задачи и сверку аренды и поколения в PostgreSQL."""
+    valid = ClaimedJobContext("alice", "task", "request", bytes(32).hex(), 1)
+    assert ClaimedJobContext.from_wire(valid.to_wire()) == valid
+    for broken in (
+        {"owner": "alice"},
+        {**valid.to_wire(), "extra": 1},
+        {**valid.to_wire(), "fingerprint": "zz" * 32},
+        {**valid.to_wire(), "fingerprint": "00" * 16},
+        {**valid.to_wire(), "fencing_generation": 0},
+        {**valid.to_wire(), "fencing_generation": True},
+    ):
+        with pytest.raises(EntitlementError):
+            ClaimedJobContext.from_wire(broken)
+    with closing(postgres.open_postgres(require_entitlements=True)) as db, db:
+        _seed(db)
+        verify_claimed_job(db, valid)
+        with pytest.raises(EntitlementError):
+            verify_claimed_job(db, replace(valid, fencing_generation=2))
+        with pytest.raises(EntitlementError):
+            verify_claimed_job(db, replace(valid, request_digest="other"))
+        db.execute("UPDATE scheduled_tasks SET lease_until=clock_timestamp()-interval '1 minute'")
+        with pytest.raises(EntitlementError):
+            verify_claimed_job(db, valid)

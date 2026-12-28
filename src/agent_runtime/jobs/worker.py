@@ -32,10 +32,18 @@ def _watch_parent() -> None:
         os._exit(1)
 
 
-def _execute(execute: Execute, params: dict[str, Any]) -> bytes:
+def _execute(
+    execute: Execute,
+    params: dict[str, Any],
+    job_context: dict[str, Any] | None = None,
+) -> bytes:
     """Формирует JSON либо фиксированный код отказа без текста исключения."""
     try:
-        result = execute(**params)
+        clean_params = {key: value for key, value in params.items() if key != "job_context"}
+        if job_context is not None:
+            result = execute(**clean_params, job_context=job_context)
+        else:
+            result = execute(**clean_params)
         if not isinstance(result.get("status"), str):
             raise RuntimeError("Ожидается статус Supervisor.")
         raw = json.dumps(result, allow_nan=False, ensure_ascii=False).encode()
@@ -61,13 +69,18 @@ def _outcome(raw: bytes) -> Outcome:
     return ("failed", status, raw) if status in ERROR_STATUSES else ("succeeded", None, raw)
 
 
-def _invoke(send: Connection, execute: Execute, params: dict[str, Any]) -> None:
+def _invoke(
+    send: Connection,
+    execute: Execute,
+    params: dict[str, Any],
+    job_context: dict[str, Any] | None = None,
+) -> None:
     """Обслуживает одно задание в отдельном процессе обычного Python."""
     install_privacy_log_filter()
     Thread(target=_watch_parent, daemon=True).start()
     with send:
         if multiprocessing.parent_process().is_alive():
-            send.send_bytes(_execute(execute, params))
+            send.send_bytes(_execute(execute, params, job_context))
 
 
 def _serve(pipe: Connection, execute: Execute) -> None:
@@ -79,7 +92,10 @@ def _serve(pipe: Connection, execute: Execute) -> None:
         while request := pipe.recv_bytes(_MAX_RESULT):
             if not multiprocessing.parent_process().is_alive():
                 return
-            pipe.send_bytes(Context().run(_execute, execute, json.loads(request)))
+            envelope = json.loads(request)
+            params = envelope["params"]
+            job_context = envelope.get("job_context")
+            pipe.send_bytes(Context().run(_execute, execute, params, job_context))
             del request
 
 
@@ -104,7 +120,14 @@ class GramineWorker:
         """Обнаруживает выход обработчика до захвата очередного задания."""
         return not self._broken and not self._pipe.closed and self._child.is_alive()
 
-    def run(self, params: dict[str, Any], timeout: float, stop: Event) -> Outcome:
+    def run(
+        self,
+        params: dict[str, Any],
+        timeout: float,
+        stop: Event,
+        *,
+        job_context: dict[str, Any] | None = None,
+    ) -> Outcome:
         """Останавливает обработчик при таймауте, нарушении канала или закрытии очереди."""
         deadline = time.monotonic() + timeout
         finished = Event()
@@ -113,7 +136,8 @@ class GramineWorker:
         def exchange() -> None:
             """Ограничивает ожидание даже при частичной передаче кадра через Pipe."""
             try:
-                self._pipe.send_bytes(json.dumps(params, ensure_ascii=False, allow_nan=False).encode())
+                envelope = {"params": params, "job_context": job_context}
+                self._pipe.send_bytes(json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode())
                 response.append(self._pipe.recv_bytes(_MAX_RESULT))
             except (EOFError, OSError, ValueError):
                 pass
@@ -151,7 +175,14 @@ class GramineWorker:
         self._child.close()
 
 
-def run(execute: Execute, params: dict[str, Any], timeout: float, stop: Event) -> Outcome:
+def run(
+    execute: Execute,
+    params: dict[str, Any],
+    timeout: float,
+    stop: Event,
+    *,
+    job_context: dict[str, Any] | None = None,
+) -> Outcome:
     """Ограничивает время вызова в секундах, включая загрузку Python и зависимостей.
 
     Аргументы:
@@ -159,6 +190,7 @@ def run(execute: Execute, params: dict[str, Any], timeout: float, stop: Event) -
         params: Проверенные параметры запроса, передаются по каналу, не через командную строку.
         timeout: Максимальная длительность одного вызова в секундах.
         stop: Сигнал остановки всей очереди.
+        job_context: Доверенный контекст захваченной задачи из родительской очереди или ``None``.
 
     Возвращает:
         Статус задачи, безопасный код ошибки и сериализованный результат при наличии.
@@ -166,7 +198,7 @@ def run(execute: Execute, params: dict[str, Any], timeout: float, stop: Event) -
     """
     ctx = multiprocessing.get_context("spawn")
     receive, send = ctx.Pipe(duplex=False)
-    child = ctx.Process(target=_invoke, args=(send, execute, params), daemon=True)
+    child = ctx.Process(target=_invoke, args=(send, execute, params, job_context), daemon=True)
     deadline = time.monotonic() + timeout
     uncertain: Outcome = ("interrupted", "reconciliation_required", None)
     with receive, send:

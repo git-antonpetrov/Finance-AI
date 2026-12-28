@@ -198,3 +198,130 @@ def test_worker_maps_plan_outcomes(status: str) -> None:
     failed = status in {"plan_error", "plan_limit"}
     assert _outcome(raw) == ("failed" if failed else "succeeded", status if failed else None, raw)
     assert _outcome(b"reconciliation_required") == ("interrupted", "reconciliation_required", None)
+
+
+def _reserve_and_reply(**params: Any) -> dict[str, Any]:
+    """Резервирует консультацию Free по доверенному контексту и возвращает заданный статус."""
+    from contextlib import closing
+
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.entitlements import ClaimedJobContext, reserve_free_consultation
+
+    pg_support.use_worker_state()
+    ctx = ClaimedJobContext.from_wire(params["job_context"])
+    cipher = postgres.resolve_state_cipher(postgres.state_locator())
+    with closing(postgres.open_postgres(postgres.state_locator(), require_entitlements=True)) as db, db:
+        res = reserve_free_consultation(db, cipher, ctx.to_consultation())
+        assert res.acquired
+    if params["message"] == "slow":
+        time.sleep(60)
+    if params["message"] == "clarify":
+        return {"status": "clarify", "route": "clarify", "message": "Уточни запрос."}
+    return {"status": "answer", "route": "answer", "message": "Ответ."}
+
+
+def test_jobs_atomic_commit_rollover_crash_and_stale_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет освобождение при clarify и сбое, полуночный перенос и отклонение устаревшего поколения."""
+    from contextlib import closing
+    from datetime import UTC, datetime, timedelta
+
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.entitlements import (
+        ClaimedJobContext,
+        Entitlements,
+        save_trusted_entitlements,
+    )
+
+    path = tmp_path / "quota_jobs"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(path))
+    cipher = postgres.resolve_state_cipher(path)
+    with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+        save_trusted_entitlements(
+            db, cipher, "client", Entitlements("s1", 1, datetime(2099, 1, 1, tzinfo=UTC), "Free", {})
+        )
+
+    # 1. Неконсультационный исход (clarify) освобождает резерв; answer списывает ровно 1 раз.
+    with closing(Jobs(str(path), _reserve_and_reply, workers=1, timeout=10)) as jobs:
+        jobs.start()
+        thread = jobs.create("client", "t-1")["thread_id"]
+        clarify_task = jobs.submit("client", "r-clarify", thread, message="clarify")["task_id"]
+        assert _wait(jobs, clarify_task, "succeeded")["result"]["status"] == "clarify"
+        with closing(pg_support.connect(path)) as db:
+            assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 0)
+
+        answer_task = jobs.submit("client", "r-answer", thread, message="answer")["task_id"]
+        assert _wait(jobs, answer_task, "succeeded")["result"]["status"] == "answer"
+        with closing(pg_support.connect(path)) as db:
+            assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 1)
+
+    # 2. После рестарта списанный результат доступен, повторное списание не происходит.
+    with closing(Jobs(str(path), _reserve_and_reply, workers=1, timeout=0.3)) as jobs:
+        jobs.start()
+        assert jobs.get("client", answer_task)["status"] == "succeeded"
+        with closing(pg_support.connect(path)) as db:
+            assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 1)
+
+        # 3. Прерывание по таймауту повышает fence и освобождает резерв без списания.
+        slow_task = jobs.submit("client", "r-slow", thread, message="slow")["task_id"]
+        assert _wait(jobs, slow_task, "interrupted")["error"] == "execution_timeout"
+        with closing(pg_support.connect(path)) as db:
+            assert tuple(db.execute("SELECT reserved, consumed FROM consultation_counters").fetchone()) == (0, 1)
+            sched = db.execute("SELECT status, fence FROM scheduled_tasks WHERE task_id=%s", (slow_task,)).fetchone()
+            assert sched["status"] == "failed" and sched["fence"] >= 2
+
+    # 4. Перенос через московскую полночь: восстановление освобождает только вчерашний день.
+    with closing(pg_support.connect(path)) as db, db:
+        day = db.execute("SELECT (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date").fetchone()[0]
+        yesterday = day - timedelta(days=1)
+        db.execute(
+            "INSERT INTO consultation_counters (client_id, quota_day, reserved) VALUES ('client', %s, 1)",
+            (yesterday,),
+        )
+        old_tid = "yesterday-task"
+        old_req = "aa" * 32
+        old_fp = b"\x33" * 32
+        sched_payload = cipher.encrypt_bytes(b"{}", table="scheduled_tasks", row_key=old_tid, client_id="client")
+        db.execute(
+            """INSERT INTO scheduled_tasks
+               (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
+               VALUES ('client', %s, %s, clock_timestamp(), 'running', 'crashed',
+                       clock_timestamp() + interval '1 hour', 1, %s)""",
+            (old_tid, old_req, sched_payload),
+        )
+        db.execute(
+            """INSERT INTO consultation_reservations
+               (client_id, request_id, fingerprint, task_id, quota_day, fence)
+               VALUES ('client', %s, %s, %s, %s, 1)""",
+            (old_req, old_fp, old_tid, yesterday),
+        )
+    with closing(Jobs(str(path), _reserve_and_reply, workers=1, timeout=5)) as jobs:
+        jobs.start()
+        with closing(pg_support.connect(path)) as db:
+            rows = db.execute(
+                "SELECT quota_day, reserved, consumed FROM consultation_counters ORDER BY quota_day"
+            ).fetchall()
+            assert [(r["quota_day"], r["reserved"], r["consumed"]) for r in rows] == [
+                (yesterday, 0, 0),
+                (day, 0, 1),
+            ]
+            fenced = db.execute("SELECT status, fence FROM scheduled_tasks WHERE task_id=%s", (old_tid,)).fetchone()
+            assert fenced["status"] == "failed" and fenced["fence"] == 2
+
+        # 5. Устаревшее завершение от воркера со старым fence отклоняется и не меняет статус/квоту.
+        stale_row = {"task_id": old_tid, "owner": jobs._digest("owner", "client")}
+        stale_ctx = ClaimedJobContext("client", old_tid, old_req, old_fp.hex(), 1)
+        with jobs._condition:
+            committed = jobs._commit_outcome(
+                stale_row, stale_ctx, "succeeded", None, None, {"status": "answer"}, 0.1, "answer"
+            )
+        assert committed is False
+        with closing(pg_support.connect(path)) as db:
+            rows = db.execute(
+                "SELECT quota_day, reserved, consumed FROM consultation_counters ORDER BY quota_day"
+            ).fetchall()
+            assert [(r["quota_day"], r["reserved"], r["consumed"]) for r in rows] == [
+                (yesterday, 0, 0),
+                (day, 0, 1),
+            ]

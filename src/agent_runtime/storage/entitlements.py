@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .postgres import Connection, OperationalError, Row
 
@@ -170,6 +170,79 @@ class Consultation:
     fingerprint: bytes
     task_id: str
     fence: int
+
+
+@dataclass(frozen=True)
+class ClaimedJobContext:
+    """Передаёт подтверждённый контекст захваченной задачи между очередью и исполнителем."""
+
+    owner: str
+    task_id: str
+    request_digest: str
+    fingerprint: str
+    fencing_generation: int
+
+    def to_wire(self) -> dict[str, Any]:
+        """Сериализует контекст задачи в JSON-совместимый словарь для передачи по IPC."""
+        return {
+            "owner": self.owner,
+            "task_id": self.task_id,
+            "request_digest": self.request_digest,
+            "fingerprint": self.fingerprint,
+            "fencing_generation": self.fencing_generation,
+        }
+
+    @classmethod
+    def from_wire(cls, raw: Mapping[str, Any]) -> ClaimedJobContext:
+        """Проверяет строгий формат контекста задачи, полученного из доверенного канала."""
+        if not isinstance(raw, Mapping):
+            raise EntitlementError("Требуется словарь контекста задачи.")
+        expected = {"owner", "task_id", "request_digest", "fingerprint", "fencing_generation"}
+        if set(raw.keys()) != expected:
+            raise EntitlementError("Недопустимый набор полей контекста задачи.")
+        owner = raw["owner"]
+        task_id = raw["task_id"]
+        request_digest = raw["request_digest"]
+        fingerprint = raw["fingerprint"]
+        fence = raw["fencing_generation"]
+        _identifier(owner)
+        _identifier(task_id)
+        _identifier(request_digest)
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+            raise EntitlementError("Требуется 64-символьный hex-отпечаток запроса.")
+        try:
+            fp_bytes = bytes.fromhex(fingerprint)
+        except ValueError as exc:
+            raise EntitlementError("Недопустимый hex-отпечаток запроса.") from exc
+        if len(fp_bytes) != 32:
+            raise EntitlementError("Требуется 32-байтный отпечаток запроса.")
+        if type(fence) is not int or fence <= 0:
+            raise EntitlementError("Недопустимое поколение задачи.")
+        return cls(owner, task_id, request_digest, fingerprint.lower(), fence)
+
+    def to_consultation(self) -> Consultation:
+        """Преобразует контекст задачи в запрос резерва консультации."""
+        return Consultation(
+            client_id=self.owner,
+            request_id=self.request_digest,
+            fingerprint=bytes.fromhex(self.fingerprint),
+            task_id=self.task_id,
+            fence=self.fencing_generation,
+        )
+
+
+def verify_claimed_job(db: Connection, context: ClaimedJobContext) -> None:
+    """Проверяет действующую аренду, владельца и поколение задачи в PostgreSQL."""
+    if not db.core_available:
+        raise OperationalError("Для проверки аренды задачи требуется схема версии 3.")
+    row = db.execute(
+        """SELECT status, fence, lease_until, dedup_key FROM scheduled_tasks
+           WHERE client_id=%s AND task_id=%s""",
+        (context.owner, context.task_id),
+    ).fetchone()
+    if row is None or row["dedup_key"] != context.request_digest or row["fence"] != context.fencing_generation:
+        raise EntitlementError("Контекст задачи не подтверждён в хранилище.")
+    _require_lease(db, row)
 
 
 @dataclass(frozen=True)

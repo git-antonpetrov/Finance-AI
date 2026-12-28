@@ -28,10 +28,43 @@ _DIALOGS = "/v1/dialogs"
 
 def _offline(**kwargs: object) -> dict:
     """Запускает общий исполнитель, заменяя в дочернем процессе только платную модель."""
+    calls_dir = os.environ.get("TEST_MODEL_CALLS_DIR")
+
+    def _generate(instruction: str, message: str) -> str:
+        """Фиксирует реальный вызов модели в каталоге теста и возвращает учебный ответ."""
+        if calls_dir:
+            (Path(calls_dir) / uuid4().hex).write_text("1", encoding="utf-8")
+        return '{"route":"answer","text":"Учебный ответ."}'
+
     with patch.object(execution, "VertexModel") as model:
-        model.return_value.generate.return_value = '{"route":"answer","text":"Учебный ответ."}'
+        model.return_value.generate.side_effect = _generate
         pg_support.use_worker_state()
         return execution.execute(**kwargs)
+
+
+def _sync_entitlements(
+    client: TestClient,
+    issuer: Ed25519PrivateKey,
+    *,
+    tier: str = "Free",
+    sub: str = "alice",
+    version: int = 1,
+    modes: dict[str, str] | None = None,
+) -> None:
+    """Синхронизирует доверенный снимок тарифа через подписанный HTTP API."""
+    body = json.dumps({
+        "snapshot_id": f"snap-{sub}-{version}",
+        "version": version,
+        "tier": tier,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "modes": modes or {},
+    }).encode()
+    response = client.post(
+        "/v1/entitlements/sync",
+        headers=_signed(issuer, "/v1/entitlements/sync", "entitlements:sync", body, sub=sub),
+        content=body,
+    )
+    assert response.status_code == 200, response.text
 
 
 @pytest.fixture
@@ -132,6 +165,7 @@ def test_worker_failure_stops_http_server(issuer: Ed25519PrivateKey) -> None:
     app = service._create_app()
     server = service.RuntimeServer(uvicorn.Config(app, log_config=None))
     with TestClient(app) as client:
+        _sync_entitlements(client, issuer, tier="Free")
         thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
         path = f"{_DIALOGS}/{thread}/messages"
         body = b'{"message":"hello"}'
@@ -176,6 +210,7 @@ def _result(client: TestClient, issuer: Ed25519PrivateKey, task_id: str) -> dict
 def test_service_supervisor_and_owner(issuer: Ed25519PrivateKey) -> None:
     """Обрабатывает сообщение через граф и постоянную очередь, изолирует результат и повторную отправку."""
     with TestClient(service._create_app()) as client:
+        _sync_entitlements(client, issuer, tier="Free")
         thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
         path = f"{_DIALOGS}/{thread}/messages"
         body = b'{"message":"hello"}'
@@ -209,6 +244,7 @@ def test_service_without_financial_providers(issuer: Ed25519PrivateKey, monkeypa
     """Проверяет доступность подписанного API без внешних провайдеров."""
     monkeypatch.setattr(service, "execute", _unconnected_execution)
     with TestClient(service._create_app()) as client:
+        _sync_entitlements(client, issuer, tier="Free")
         assert client.get("/ready").status_code == 200
         thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
         path = f"{_DIALOGS}/{thread}/messages"
@@ -505,3 +541,134 @@ def test_signed_authority(issuer: Ed25519PrivateKey) -> None:
             db.execute("DELETE FROM schema_migrations WHERE version >= 3")
         for route, data in requests.items():
             _post_state(client, issuer, route, data, 503)
+
+
+def test_six_parallel_free_consultations_across_threads_and_api_envelopes(
+    issuer: Ed25519PrivateKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Шесть параллельных запросов Free: ровно 5 списаний, 6-й отказ без вызова модели, аналитика доступна."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime
+
+    from tests.agent_runtime.test_agent_runtime_analytics import _seed_bank_snapshot
+
+    calls_dir = tmp_path / "model_calls"
+    calls_dir.mkdir()
+    monkeypatch.setenv("TEST_MODEL_CALLS_DIR", str(calls_dir))
+    store = execution.AnalyticsStore(os.environ["TEST_RUNTIME_STATE"])
+    try:
+        _seed_bank_snapshot(store, "alice", "55.00")
+    finally:
+        store.close()
+
+    with TestClient(service._create_app()) as client:
+        _sync_entitlements(client, issuer, tier="Free")
+        threads = [client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"] for _ in range(7)]
+        req_ids = [str(uuid4()) for _ in range(6)]
+        bodies = [json.dumps({"message": f"Дай совет #{i}"}).encode() for i in range(6)]
+
+        def _submit(index: int) -> dict:
+            """Отправляет сообщение в отдельный поток и проверяет точный формат 202 Receipt."""
+            path = f"{_DIALOGS}/{threads[index]}/messages"
+            resp = client.post(
+                path,
+                headers=_signed(issuer, path, "messages:send", bodies[index], request_id=req_ids[index]),
+                content=bodies[index],
+            )
+            assert resp.status_code == 202, resp.text
+            data = resp.json()
+            assert set(data.keys()) == {"task_id", "thread_id", "status"}
+            return data
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            receipts = list(pool.map(_submit, range(6)))
+
+        # Повтор того же request_id с тем же телом возвращает 202 Receipt, с иным телом — 409.
+        dup_path = f"{_DIALOGS}/{threads[0]}/messages"
+        dup = client.post(
+            dup_path,
+            headers=_signed(issuer, dup_path, "messages:send", bodies[0], request_id=req_ids[0]),
+            content=bodies[0],
+        )
+        assert dup.status_code == 202
+        assert set(dup.json().keys()) == {"task_id", "thread_id", "status"}
+        assert dup.json()["task_id"] == receipts[0]["task_id"]
+
+        changed_body = b'{"message":"Changed fingerprint"}'
+        conflict = client.post(
+            dup_path,
+            headers=_signed(issuer, dup_path, "messages:send", changed_body, request_id=req_ids[0]),
+            content=changed_body,
+        )
+        assert conflict.status_code == 409
+        assert conflict.json() == {"detail": "idempotency_conflict"}
+
+        # Ожидаем завершения всех шести задач.
+        tasks = []
+        deadline = time.monotonic() + 45
+        for receipt in receipts:
+            task_path = f"/v1/tasks/{receipt['task_id']}"
+            while True:
+                task = client.get(task_path, headers=_signed(issuer, task_path, "tasks:read")).json()
+                if task["status"] not in ("queued", "running"):
+                    tasks.append(task)
+                    break
+                assert time.monotonic() < deadline, task
+                time.sleep(0.05)
+
+        succeeded = [t for t in tasks if t["status"] == "succeeded"]
+        failed = [t for t in tasks if t["status"] == "failed"]
+        assert len(succeeded) == 5, tasks
+        assert len(failed) == 1, tasks
+        exhausted = failed[0]
+        assert exhausted["error"] == "consultation_quota_exhausted"
+        assert exhausted["result"]["code"] == "consultation_quota_exhausted"
+        reset_dt = datetime.fromisoformat(exhausted["result"]["reset_at"])
+        assert reset_dt.astimezone(UTC).hour == 21
+        assert len(list(calls_dir.iterdir())) == 5
+
+        with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+            row = db.execute(
+                "SELECT reserved, consumed FROM consultation_counters WHERE client_id='alice'"
+            ).fetchone()
+            assert tuple(row) == (0, 5)
+
+        # Исчерпанный пользователь Free всё ещё получает детерминированную базовую аналитику.
+        analytics_path = f"{_DIALOGS}/{threads[6]}/messages"
+        analytics_body = json.dumps({"message": "Покажи сводку"}).encode()
+        analytics_receipt = client.post(
+            analytics_path,
+            headers=_signed(issuer, analytics_path, "messages:send", analytics_body),
+            content=analytics_body,
+        )
+        assert analytics_receipt.status_code == 202
+        analytics_res = _result(client, issuer, analytics_receipt.json()["task_id"])
+        assert analytics_res["status"] == "analytics_read"
+        assert analytics_res["analytics_data"]["totals_by_currency"]["RUB"]["total"] == "55.00"
+        assert len(list(calls_dir.iterdir())) == 5
+
+
+def test_loopback_transport_passes_claimed_job_context_and_consumes_quota(
+    issuer: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет передачу контекста задачи и списание квоты через loopback-транспорт GramineWorker."""
+    from src.agent_runtime.jobs.worker import GramineWorker
+
+    monkeypatch.setenv("AGENT_RUNTIME_TRANSPORT", "loopback")
+    with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])):
+        pass
+    with closing(GramineWorker(_offline)) as worker, TestClient(service._create_app(worker)) as client:
+        _sync_entitlements(client, issuer, tier="Free")
+        thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
+        path = f"{_DIALOGS}/{thread}/messages"
+        body = b'{"message":"hello loopback"}'
+        sent = client.post(path, headers=_signed(issuer, path, "messages:send", body), content=body)
+        assert sent.status_code == 202
+        result = _result(client, issuer, sent.json()["task_id"])
+        assert result["status"] == "answer"
+        assert result["model_text"] == "Учебный ответ."
+        with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+            row = db.execute(
+                "SELECT reserved, consumed FROM consultation_counters WHERE client_id='alice'"
+            ).fetchone()
+            assert tuple(row) == (0, 1)

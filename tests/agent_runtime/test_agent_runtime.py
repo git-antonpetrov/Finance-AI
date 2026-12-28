@@ -370,26 +370,73 @@ def test_runtime_startup_checks_durable_state_and_enabled_adapters(
         execution.validate_configuration()
 
 
+def _seed_entitlement_and_job(
+    db_path: Path,
+    client_id: str,
+    *,
+    tier: str = "Free",
+    version: int = 1,
+    modes: dict[str, str] | None = None,
+    task_id: str | None = None,
+    request_digest: str | None = None,
+    fence: int = 1,
+) -> dict[str, object]:
+    """Создаёт доверенный снимок тарифа и активную аренду задачи для прямого вызова execute."""
+    from contextlib import closing
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.entitlements import ClaimedJobContext, Entitlements, save_trusted_entitlements
+
+    cipher = postgres.resolve_state_cipher(db_path)
+    tid = task_id or str(uuid4())
+    req = request_digest or uuid4().hex * 2
+    fp = (b"\x11" * 32).hex()
+    with closing(postgres.open_postgres(db_path, require_entitlements=True)) as db, db:
+        if version > 0:
+            settings = Entitlements(
+                f"snap-{client_id}-{version}",
+                version,
+                datetime(2099, 1, 1, tzinfo=UTC),
+                tier,
+                modes or {},
+            )
+            save_trusted_entitlements(db, cipher, client_id, settings)
+        payload = cipher.encrypt_bytes(b"{}", table="scheduled_tasks", row_key=tid, client_id=client_id)
+        db.execute(
+            """INSERT INTO scheduled_tasks
+               (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
+               VALUES (%s, %s, %s, clock_timestamp(), 'running', 'test-worker',
+                       clock_timestamp() + interval '1 hour', %s, %s)""",
+            (client_id, tid, req, fence, payload),
+        )
+    return ClaimedJobContext(client_id, tid, req, fp, fence).to_wire()
+
+
 def test_executor_uses_only_caller_identity_and_reloads_owned_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Не подменяет проверенного владельца настройками CLI и повторно проверяет его при чтении PostgreSQL."""
-    monkeypatch.setenv("TEST_RUNTIME_STATE", str(tmp_path / "runtime.db"))
+    db_path = tmp_path / "runtime.db"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
     monkeypatch.setenv("AGENT_RUNTIME_CLIENT_ID", "local-cli")
     monkeypatch.setenv("VERTEX_PROJECT", "unit-test")
     monkeypatch.setattr(execution.RagReportingClient, "from_env", lambda: None)
     model = StubModel('{"route":"answer","text":"Ответ"}')
     monkeypatch.setattr(execution, "VertexModel", lambda _: model)
     request = dict(thread_id="dialog", message="Привет", approved=None, operation_id=None, draft_hash=None)
-    payload = execution.execute(client_id="server-client", **request)
+    ctx1 = _seed_entitlement_and_job(db_path, "server-client", tier="Free", version=1)
+    payload = execution.execute(client_id="server-client", job_context=ctx1, **request)
     assert payload["status"] == "answer"
     assert payload["thread_id"] == "dialog"
     assert json.loads(json.dumps(payload))["model_text"] == "Ответ"
     for foreign in ("local-cli", None):
         with pytest.raises(PermissionError):
-            execution.execute(client_id=foreign, **request)
+            execution.execute(client_id=foreign, job_context=ctx1, **request)
     assert len(model.calls) == 1
-    assert execution.execute(client_id="server-client", **request)["status"] == "answer"
+    ctx2 = _seed_entitlement_and_job(db_path, "server-client", tier="Free", version=0)
+    assert execution.execute(client_id="server-client", job_context=ctx2, **request)["status"] == "answer"
 
 
 def test_executor_returns_branch_unavailable_for_analytics_without_snapshots(
@@ -513,3 +560,144 @@ def test_cli_maps_plan_outcomes(monkeypatch: pytest.MonkeyPatch, status: str) ->
     monkeypatch.setattr(cli, "_read_message", lambda: "Сравни")
     monkeypatch.setattr(execution, "execute", lambda **kwargs: {"status": status, "route": "plan"})
     assert cli.main() == int(status in {"plan_error", "plan_limit"})
+
+
+def test_executor_denies_missing_and_spoofed_job_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Отклоняет обход без подтверждённого контекста задачи в прямом, resume и CLI путях."""
+    db_path = tmp_path / "runtime.db"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
+    monkeypatch.setenv("VERTEX_PROJECT", "unit-test")
+    monkeypatch.setattr(execution.RagReportingClient, "from_env", lambda: None)
+    model = StubModel('{"route":"answer","text":"Не должно вызваться"}')
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model)
+    valid_ctx = _seed_entitlement_and_job(db_path, "alice", tier="Free", version=1)
+
+    # Прямой вызов без контекста запрещён без обращения к модели.
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t1", message="Дай совет",
+            approved=None, operation_id=None, draft_hash=None,
+        )
+    # Подмена поколения, владельца или несуществующей задачи запрещена.
+    for bad_ctx in (
+        {**valid_ctx, "fencing_generation": 2},
+        {**valid_ctx, "owner": "bob"},
+        {**valid_ctx, "task_id": "missing-task"},
+        {"owner": "alice"},
+    ):
+        with pytest.raises(PermissionError):
+            execution.execute(
+                client_id="alice", thread_id="t1", message="Дай совет",
+                approved=None, operation_id=None, draft_hash=None, job_context=bad_ctx,
+            )
+    # Resume без контекста и одобрение финансового исполнения на Free запрещены.
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t1", message=None,
+            approved=False, operation_id="op-1", draft_hash=None,
+        )
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t1", message=None,
+            approved=True, operation_id="op-1", draft_hash=None, job_context=valid_ctx,
+        )
+    # CLI без контекста задачи завершается с кодом 2 без вызова модели.
+    monkeypatch.setattr(sys, "argv", ["agent-runtime", "--client-id", "alice"])
+    monkeypatch.setattr(cli, "_read_message", lambda: "Дай совет")
+    assert cli.main() == 2
+    assert len(model.calls) == 0
+
+
+def test_missing_migration_004_disables_consultations_and_keeps_basic_analytics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Без миграции 004 отключает консультации и исполнение, сохраняя базовую детерминированную аналитику."""
+    from contextlib import closing
+    from tests.agent_runtime.test_agent_runtime_analytics import _seed_bank_snapshot
+
+    db_path = tmp_path / "runtime.db"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
+    monkeypatch.setenv("VERTEX_PROJECT", "unit-test")
+    monkeypatch.setattr(execution.RagReportingClient, "from_env", lambda: None)
+    monkeypatch.setattr(execution.ExternalGateway, "from_env", lambda: None)
+    store = execution.AnalyticsStore(db_path)
+    try:
+        _seed_bank_snapshot(store, "alice", "120.00")
+    finally:
+        store.close()
+    with closing(pg_support.connect(db_path)) as db:
+        db.execute("DELETE FROM schema_migrations WHERE version = 4")
+    model = StubModel('{"route":"answer","text":"Не должно вызваться"}')
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model)
+
+    advisory = execution.execute(
+        client_id="alice", thread_id="t-no-v4", message="Какую стратегию выбрать?",
+        approved=None, operation_id=None, draft_hash=None,
+    )
+    assert advisory["status"] == "branch_unavailable"
+    assert len(model.calls) == 0
+
+    with pytest.raises(PermissionError):
+        execution.execute(
+            client_id="alice", thread_id="t-no-v4", message=None,
+            approved=True, operation_id="op-1", draft_hash=None,
+        )
+
+    analytics = execution.execute(
+        client_id="alice", thread_id="t-no-v4-a", message="Покажи сводку",
+        approved=None, operation_id=None, draft_hash=None,
+    )
+    assert analytics["status"] == "analytics_read"
+    assert analytics["route"] == "analytics"
+    assert analytics["analytics_data"]["totals_by_currency"]["RUB"]["total"] == "120.00"
+    assert len(model.calls) == 0
+
+
+def test_exhausted_free_user_gets_basic_analytics_and_zero_sixth_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Исчерпанный пользователь Free не вызывает модель в 6-й раз, но получает детерминированную аналитику."""
+    from tests.agent_runtime.test_agent_runtime_analytics import _seed_bank_snapshot
+
+    db_path = tmp_path / "runtime.db"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
+    monkeypatch.setenv("VERTEX_PROJECT", "unit-test")
+    monkeypatch.setattr(execution.RagReportingClient, "from_env", lambda: None)
+    monkeypatch.setattr(execution.ExternalGateway, "from_env", lambda: None)
+    store = execution.AnalyticsStore(db_path)
+    try:
+        _seed_bank_snapshot(store, "alice", "75.00")
+    finally:
+        store.close()
+
+    model = StubModel('{"route":"answer","text":"Совет"}')
+    monkeypatch.setattr(execution, "VertexModel", lambda _: model)
+    for idx in range(5):
+        ctx = _seed_entitlement_and_job(db_path, "alice", tier="Free", version=1 if idx == 0 else 0)
+        res = execution.execute(
+            client_id="alice", thread_id=f"t-{idx}", message="Дай совет",
+            approved=None, operation_id=None, draft_hash=None, job_context=ctx,
+        )
+        assert res["status"] == "answer"
+    assert len(model.calls) == 5
+
+    sixth_ctx = _seed_entitlement_and_job(db_path, "alice", tier="Free", version=0)
+    sixth = execution.execute(
+        client_id="alice", thread_id="t-5", message="Дай шестой совет",
+        approved=None, operation_id=None, draft_hash=None, job_context=sixth_ctx,
+    )
+    assert sixth["status"] == "consultation_quota_exhausted"
+    assert sixth["code"] == "consultation_quota_exhausted"
+    assert isinstance(sixth["reset_at"], str) and sixth["reset_at"]
+    assert len(model.calls) == 5
+
+    analytics_ctx = _seed_entitlement_and_job(db_path, "alice", tier="Free", version=0)
+    analytics = execution.execute(
+        client_id="alice", thread_id="t-analytics", message="Покажи сводку",
+        approved=None, operation_id=None, draft_hash=None, job_context=analytics_ctx,
+    )
+    assert analytics["status"] == "analytics_read"
+    assert analytics["analytics_data"]["totals_by_currency"]["RUB"]["total"] == "75.00"
+    assert len(model.calls) == 5

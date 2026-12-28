@@ -16,6 +16,7 @@ from ...privacy import PrivacyEngine, PrivacyKeyError, PrivacyKeyring, PrivacyLo
 from ...shared.models import validate_identifier
 from ...storage import postgres
 from ...storage.checkpointer import PostgresCheckpointSaver
+from ...storage.entitlements import ClaimedJobContext, EntitlementError
 from ...storage.thread_owners import PostgresThreadOwnerStore
 from ...tools.connectors.gateway import ExternalGateway
 from ...tools.connectors.runtime import DynamicRuntime
@@ -24,7 +25,7 @@ from ..analytics.models import AnalyticsModel
 from ..analytics.store import AnalyticsStore
 from ..knowledge.rag.reporting import RagReportingClient
 from .coordination import PlanLimit
-from .graph import Supervisor
+from .graph import EntitlementGuard, Supervisor
 from .planning import MAX_MODEL_CALLS
 
 _CLIENT_ID_ENV = "AGENT_RUNTIME_CLIENT_ID"
@@ -43,7 +44,7 @@ _RUNTIME_LOGGERS: tuple[str, ...] = (
     "fastapi",
 )
 ERROR_STATUSES = frozenset({
-    "plan_error", "plan_limit",
+    "plan_error", "plan_limit", "consultation_quota_exhausted",
     "model_error", "rag_error", "bank_error", "invest_error", "digital_error", "analytics_error",
 })
 
@@ -169,6 +170,18 @@ def validate_configuration(*, require_model: bool = True) -> None:
         _open_supervisor(stores, model=None, decision=False)
 
 
+def _parse_job_context(job_context: ClaimedJobContext | Mapping[str, Any] | None) -> ClaimedJobContext | None:
+    """Проверяет формат контекста захваченной задачи до запуска Supervisor."""
+    if job_context is None:
+        return None
+    if isinstance(job_context, ClaimedJobContext):
+        return job_context
+    try:
+        return ClaimedJobContext.from_wire(job_context)
+    except EntitlementError as exc:
+        raise PermissionError("Некорректный контекст задачи.") from exc
+
+
 def execute(
     *,
     client_id: str | None,
@@ -177,6 +190,7 @@ def execute(
     approved: bool | None,
     operation_id: str | None,
     draft_hash: str | None,
+    job_context: ClaimedJobContext | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Выполняет сообщение или отдельное решение пользователя и возвращает ответ в формате CLI.
 
@@ -186,13 +200,16 @@ def execute(
     Закрывает все хранилища задания при успехе и ошибке.
     """
     install_privacy_log_filter()
+    parsed_context = _parse_job_context(job_context)
     with ExitStack() as stores:
         if approved is None:
             if message is None or operation_id is not None or draft_hash is not None:
                 raise ValueError("Новый запрос требует сообщения без реквизитов подтверждения.")
             model = VertexModel(VertexModelConfig.from_env())
-            supervisor = _open_supervisor(stores, model=model, decision=False, client_id=client_id)
-            result = supervisor.run(message, client_id=client_id, thread_id=thread_id)
+            supervisor = _open_supervisor(
+                stores, model=model, decision=False, client_id=client_id, job_context=parsed_context
+            )
+            result = supervisor.run(message, client_id=client_id, thread_id=thread_id, job_context=parsed_context)
         else:
             if message is not None or not isinstance(approved, bool):
                 raise ValueError("Требуется явное согласие или отказ без текста сообщения.")
@@ -202,19 +219,26 @@ def execute(
                 raise ValueError("Для --confirm и --reject необходимо указать --client-id или AGENT_RUNTIME_CLIENT_ID.")
             if operation_id is None and draft_hash is None:
                 raise ValueError("Для --confirm и --reject необходимо указать --operation-id или --draft-hash.")
-            supervisor = _open_supervisor(stores, model=None, decision=True, client_id=client_id)
+            supervisor = _open_supervisor(
+                stores, model=None, decision=True, client_id=client_id, job_context=parsed_context
+            )
             result = supervisor.resume(
                 thread_id=thread_id,
                 client_id=client_id,
                 approved=approved,
                 operation_id=operation_id,
                 draft_hash=draft_hash,
+                job_context=parsed_context,
             )
         payload = asdict(result)
         if payload.get("plan_data") is None:
             payload.pop("plan_data", None)
         if payload.get("knowledge_data") is None:
             payload.pop("knowledge_data", None)
+        if payload.get("code") is None:
+            payload.pop("code", None)
+        if payload.get("reset_at") is None:
+            payload.pop("reset_at", None)
         for branch in ("invest", "digital", "analytics", "external"):
             if result.route != branch:
                 payload.pop(f"{branch}_data")
@@ -227,6 +251,7 @@ def _open_supervisor(
     model: VertexModel | None,
     decision: bool,
     client_id: str | None = None,
+    job_context: ClaimedJobContext | None = None,
 ) -> Supervisor:
     """Собирает внешние коннекторы, аналитику и Supervisor с закрытием ресурсов задания."""
     raw_path = postgres.state_locator()
@@ -252,6 +277,7 @@ def _open_supervisor(
         if analytics_store is not None and analytics_store.has_any_snapshot()
         else None
     )
+    entitlement_guard = EntitlementGuard(raw_path, state_cipher, job_context=job_context)
 
     return Supervisor(
         bounded,
@@ -261,6 +287,7 @@ def _open_supervisor(
         checkpointer=checkpointer,
         thread_owner_store=thread_owner_store,
         privacy_engine=privacy_engine,
+        entitlement_guard=entitlement_guard,
     )
 
 

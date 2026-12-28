@@ -1,10 +1,12 @@
 """Проверяет координацию через штатный исполнитель, подписанный API и изолированные коннекторы."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from datetime import UTC, datetime
 import json
 from threading import Barrier
 from typing import Any
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
@@ -14,6 +16,8 @@ from src.agent_runtime.agents.supervisor import execution
 from src.agent_runtime.agents.supervisor.coordination import Coordinator
 from src.agent_runtime.agents.supervisor.planning import MAX_WAVES, Plan, TaskResult
 from src.agent_runtime.api import server as service
+from src.agent_runtime.storage import postgres
+from src.agent_runtime.storage.entitlements import ClaimedJobContext, Entitlements, save_trusted_entitlements
 from src.common.wire.connector import ExternalTool, WireResult
 from tests.agent_runtime.test_agent_runtime_analytics import _seed_bank_snapshot
 from tests.agent_runtime.test_agent_runtime_knowledge import OfflineGateway
@@ -99,8 +103,35 @@ class _Gateway(OfflineGateway):
         return WireResult(operation_id=kwargs["operation_id"], status="succeeded", data={"message": message})
 
 
+def _seed_claimed_pro(client_id: str, *, tier: str = "Pro") -> dict[str, Any]:
+    """Создаёт доверенный снимок тарифа и активную задачу для запуска координатора."""
+    path = postgres.state_locator()
+    cipher = postgres.resolve_state_cipher(path)
+    task_id = str(uuid4())
+    request_digest = uuid4().hex * 2
+    fingerprint = (b"\x22" * 32).hex()
+    with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+        existing = db.execute(
+            "SELECT 1 FROM entitlement_versions WHERE client_id=%s LIMIT 1", (client_id,)
+        ).fetchone()
+        if existing is None:
+            settings = Entitlements(f"plan-{client_id}", 1, datetime(2099, 1, 1, tzinfo=UTC), tier, {})
+            save_trusted_entitlements(db, cipher, client_id, settings)
+        payload = cipher.encrypt_bytes(b"{}", table="scheduled_tasks", row_key=task_id, client_id=client_id)
+        db.execute(
+            """INSERT INTO scheduled_tasks
+               (client_id, task_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
+               VALUES (%s, %s, %s, clock_timestamp(), 'running', 'plan-test',
+                       clock_timestamp() + interval '1 hour', 1, %s)""",
+            (client_id, task_id, request_digest, payload),
+        )
+    return ClaimedJobContext(client_id, task_id, request_digest, fingerprint, 1).to_wire()
+
+
 def _run(model: _Router, gateway: _Gateway, **params: Any) -> dict:
     """Подменяет модель и транспорт на границе штатного запуска."""
+    if "job_context" not in params and isinstance(params.get("client_id"), str):
+        params = {**params, "job_context": _seed_claimed_pro(params["client_id"])}
     with (
         patch.object(execution, "VertexModel", return_value=model),
         patch.object(execution.ExternalGateway, "from_env", return_value=gateway),
@@ -156,8 +187,9 @@ def test_parallel_reads_join_and_checkpoint() -> None:
     payload = _run(model, gateway, client_id="alice", **params)
     _check_mixed(payload)
     with ExitStack() as stores:
+        resume_ctx = _seed_claimed_pro("alice")
         supervisor = execution._open_supervisor(stores, model=None, decision=True, client_id="alice")
-        restored = supervisor.resume(thread_id="dialog", client_id="alice", approved=False)
+        restored = supervisor.resume(thread_id="dialog", client_id="alice", approved=False, job_context=resume_ctx)
         assert restored.plan_data == payload["plan_data"]
     assert model.calls == 4 and gateway.reads[-1] == "digital"
     with pytest.raises(PermissionError):
@@ -170,6 +202,15 @@ def test_signed_plan(issuer: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch)
     _seed()
     monkeypatch.setattr(service, "execute", _worker)
     with TestClient(service._create_app()) as client:
+        sync_body = json.dumps({
+            "snapshot_id": "pro-1", "version": 1, "tier": "Pro",
+            "expires_at": "2099-01-01T00:00:00Z", "modes": {},
+        }).encode()
+        assert client.post(
+            "/v1/entitlements/sync",
+            headers=_signed(issuer, "/v1/entitlements/sync", "entitlements:sync", sync_body),
+            content=sync_body,
+        ).status_code == 200
         thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
         path = f"{_DIALOGS}/{thread}/messages"
         body = json.dumps({"message": _MESSAGE}).encode()
@@ -311,3 +352,18 @@ def test_missing_law_suggestions_only_outside_plan() -> None:
         with patch.object(model, "generate_structured", return_value='{"route":"rag"}'):
             assert _run(model, gateway, **params)["route"] == "rag"
         reporting.return_value.suggest_topic.assert_called_once_with(query)
+
+
+@pytest.mark.usefixtures("issuer")
+def test_free_tier_blocks_requested_planning() -> None:
+    """Запрещает планирование по запросу на тарифе Free до запуска коннекторов."""
+    gateway = _Gateway()
+    ctx = _seed_claimed_pro("alice", tier="Free")
+    payload = _run(
+        _Router(_mixed()), gateway,
+        client_id="alice", thread_id="free-plan", message=_MESSAGE,
+        approved=None, operation_id=None, draft_hash=None, job_context=ctx,
+    )
+    assert payload["status"] == "branch_unavailable"
+    assert payload["route"] == "plan"
+    assert not gateway.reads and not gateway.calls
