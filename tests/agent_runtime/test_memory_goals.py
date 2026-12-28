@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+import json
 from pathlib import Path
 import threading
 
@@ -29,6 +30,7 @@ from src.agent_runtime.storage.goals import (
     GoalPayload,
     GoalPriority,
     GoalProgress,
+    GoalRecord,
     GoalRevisionConflictError,
     GoalRiskConstraints,
     GoalStatus,
@@ -1014,27 +1016,30 @@ def test_injected_connection_preserves_outer_transaction_on_success_and_failure(
 
 
 def test_goal_update_optimistic_revision_prevents_lost_updates() -> None:
-    """Проверяет монотонную ревизию цели и отклонение устаревшей записи двумя соединениями (B4)."""
+    """Проверяет инкарнационную ревизию цели и отклонение устаревшей записи, включая delete+recreate (B4)."""
     cipher = _make_cipher()
     with PostgresGoalStore(state_cipher=cipher) as s1, PostgresGoalStore(state_cipher=cipher) as s2:
         created = s1.create_goal("alice", "g-rev", GoalPayload(title="Начальная цель"))
-        assert created.revision == 1
+        assert created.revision_number == 1
+        assert created.revision.endswith(":1")
+        incarnation_1 = created.revision.split(":", 1)[0]
 
         read_by_1 = s1.get_goal("alice", "g-rev")
         read_by_2 = s2.get_goal("alice", "g-rev")
-        assert read_by_1 is not None and read_by_1.revision == 1
-        assert read_by_2 is not None and read_by_2.revision == 1
+        assert read_by_1 is not None and read_by_1.revision == created.revision
+        assert read_by_2 is not None and read_by_2.revision == created.revision
 
-        # Первое соединение успешно обновляет цель с expected_revision=1 -> revision=2.
+        # Первое соединение успешно обновляет цель с expected_revision=<incarnation_1>:1 -> :2.
         updated = s1.update_goal(
             "alice",
             "g-rev",
             GoalPayload(title="Обновление 1"),
             expected_revision=read_by_1.revision,
         )
-        assert updated.revision == 2
+        assert updated.revision_number == 2
+        assert updated.revision == f"{incarnation_1}:2"
 
-        # Второе соединение пытается записать поверх устаревшей ревизии 1 -> GoalRevisionConflictError.
+        # Второе соединение пытается записать поверх устаревшей ревизии :1 -> GoalRevisionConflictError.
         with pytest.raises(GoalRevisionConflictError):
             s2.update_goal(
                 "alice",
@@ -1046,22 +1051,29 @@ def test_goal_update_optimistic_revision_prevents_lost_updates() -> None:
         # Первое обновление полностью сохранено.
         persisted = s2.get_goal("alice", "g-rev")
         assert persisted is not None
-        assert persisted.revision == 2
+        assert persisted.revision == updated.revision
+        assert persisted.revision_number == 2
         assert persisted.payload.title == "Обновление 1"
 
         # Некорректный expected_revision отклоняется.
-        for bad_rev in (0, -1, True):
+        for bad_rev in (0, -1, True, "", "   ", "bad", f"{incarnation_1}:0", f"{incarnation_1}:-1", ":1"):
             with pytest.raises(GoalValidationError):
-                s1.update_goal("alice", "g-rev", GoalPayload(title="x"), expected_revision=bad_rev)
+                s1.update_goal(
+                    "alice",
+                    "g-rev",
+                    GoalPayload(title="x"),
+                    expected_revision=bad_rev,  # type: ignore[arg-type]
+                )
 
-    # Конкурентное обновление с одинаковым expected_revision=2: ровно один успех и один конфликт.
+    # Конкурентное обновление с одинаковым expected_revision: ровно один успех и один конфликт.
     barrier = threading.Barrier(2)
+    race_revision = updated.revision
 
     def _race_update(title: str) -> str:
         with PostgresGoalStore(state_cipher=cipher) as worker:
             barrier.wait(timeout=5.0)
             try:
-                worker.update_goal("alice", "g-rev", GoalPayload(title=title), expected_revision=2)
+                worker.update_goal("alice", "g-rev", GoalPayload(title=title), expected_revision=race_revision)
                 return "ok"
             except GoalRevisionConflictError:
                 return "conflict"
@@ -1070,6 +1082,57 @@ def test_goal_update_optimistic_revision_prevents_lost_updates() -> None:
         f1 = pool.submit(_race_update, "Гонка A")
         f2 = pool.submit(_race_update, "Гонка B")
         assert sorted([f1.result(timeout=10.0), f2.result(timeout=10.0)]) == ["conflict", "ok"]
+
+    # После удаления и повторного создания с тем же goal_id старый токен ревизии отвергается
+    # как для update_goal, так и для reparent_goal.
+    with PostgresGoalStore(state_cipher=cipher) as store:
+        store.create_goal("alice", "g-new-parent", GoalPayload(title="Новый родитель"))
+        old_goal = store.create_goal("alice", "g-recreate", GoalPayload(title="Старая инкарнация"))
+        assert old_goal.revision_number == 1
+        assert store.delete_goal("alice", "g-recreate") is True
+
+        recreated = store.create_goal("alice", "g-recreate", GoalPayload(title="Новая инкарнация"))
+        assert recreated.revision_number == 1
+        assert recreated.revision != old_goal.revision
+
+        with pytest.raises(GoalRevisionConflictError):
+            store.update_goal(
+                "alice",
+                "g-recreate",
+                GoalPayload(title="Устаревшая перезапись"),
+                expected_revision=old_goal.revision,
+            )
+
+        with pytest.raises(GoalRevisionConflictError):
+            store.reparent_goal(
+                "alice",
+                "g-recreate",
+                "g-new-parent",
+                expected_revision=old_goal.revision,
+            )
+
+        still_new = store.get_goal("alice", "g-recreate")
+        assert still_new is not None
+        assert still_new.revision == recreated.revision
+        assert still_new.parent_id is None
+        assert still_new.payload.title == "Новая инкарнация"
+
+        # Актуальный токен новой инкарнации принимается и для update_goal, и для reparent_goal.
+        updated_new = store.update_goal(
+            "alice",
+            "g-recreate",
+            GoalPayload(title="Новая инкарнация v2"),
+            expected_revision=recreated.revision,
+        )
+        assert updated_new.revision_number == 2
+        reparented_new = store.reparent_goal(
+            "alice",
+            "g-recreate",
+            "g-new-parent",
+            expected_revision=updated_new.revision,
+        )
+        assert reparented_new.revision_number == 3
+        assert reparented_new.parent_id == "g-new-parent"
 
 
 def test_goal_monetary_fields_reject_float_bool_and_non_finite() -> None:
@@ -1247,67 +1310,100 @@ def test_deterministic_progress_feasibility_and_conflict_detection() -> None:
 
 
 def test_validation_errors_do_not_leak_confidential_markers() -> None:
-    """Проверяет, что ошибки валидации памяти, provenance, целей и планов не раскрывают переданные значения (B7)."""
+    """Проверяет, что ошибки валидации очищают ``__cause__``/``__context__`` и скрывают значения и неизвестные поля (B7)."""
     marker = "CONFIDENTIAL_MARKER_991122"
+    field_marker = "SECRET_FIELD_778899"
     cipher = _make_cipher()
 
     with PostgresMemoryStore(state_cipher=cipher) as mem, PostgresGoalStore(state_cipher=cipher) as goals:
+        # 1. Память: неизвестное имя поля с конфиденциальным маркером и значением.
         with pytest.raises(MemoryValidationError) as mem_content_exc:
             mem.put_memory(
                 "alice",
                 scope=MemoryScope.SHARED,
                 kind=MemoryKind.PREFERENCE,
-                content={"key": "k", "value": "v", "unexpected_secret": marker},
+                content={"key": "k", "value": "v", field_marker: marker},
                 provenance=_prov(),
             )
         assert marker not in str(mem_content_exc.value)
         assert marker not in repr(mem_content_exc.value)
+        assert field_marker not in str(mem_content_exc.value)
+        assert field_marker not in repr(mem_content_exc.value)
         assert mem_content_exc.value.__cause__ is None
-        assert "unexpected_secret" in str(mem_content_exc.value)
+        assert mem_content_exc.value.__context__ is None
+        assert "<unknown_field>" in str(mem_content_exc.value)
 
+        # 2. Provenance: невалидное значение известного поля и неизвестное имя поля.
         with pytest.raises(MemoryValidationError) as mem_prov_exc:
             mem.put_memory(
                 "alice",
                 scope=MemoryScope.SHARED,
                 kind=MemoryKind.GENERAL,
                 content={"data": {}},
-                provenance={"source": "s", "confidence": marker},
+                provenance={"source": "s", "confidence": marker, field_marker: marker},
             )
         assert marker not in str(mem_prov_exc.value)
+        assert field_marker not in str(mem_prov_exc.value)
         assert mem_prov_exc.value.__cause__ is None
+        assert mem_prov_exc.value.__context__ is None
         assert "confidence" in str(mem_prov_exc.value)
+        assert "<unknown_field>" in str(mem_prov_exc.value)
 
+        # 3. Область и вид памяти.
         with pytest.raises(MemoryValidationError) as mem_scope_exc:
             mem.put_memory("alice", scope=marker, kind=MemoryKind.GENERAL, content={"data": {}}, provenance=_prov())
         assert marker not in str(mem_scope_exc.value)
         assert mem_scope_exc.value.__cause__ is None
+        assert mem_scope_exc.value.__context__ is None
 
         with pytest.raises(MemoryValidationError) as mem_kind_exc:
             mem.list_memories("alice", scope=MemoryScope.SHARED, kinds=[marker])
         assert marker not in str(mem_kind_exc.value)
         assert mem_kind_exc.value.__cause__ is None
+        assert mem_kind_exc.value.__context__ is None
 
+        # 4. Цель: вложенное известное поле + вложенное неизвестное имя поля + индекс последовательности.
         with pytest.raises(GoalValidationError) as goal_exc:
             goals.create_goal(
                 "alice",
                 "g-bad",
-                {"title": "t", "progress": {"current_amount": marker}},
+                {
+                    "title": "t",
+                    "progress": {"current_amount": marker, field_marker: marker},
+                    "deadlines": [{"deadline_id": "d1", "label": "l", "due_at": marker}],
+                },
             )
         assert marker not in str(goal_exc.value)
         assert marker not in repr(goal_exc.value)
+        assert field_marker not in str(goal_exc.value)
+        assert field_marker not in repr(goal_exc.value)
         assert goal_exc.value.__cause__ is None
+        assert goal_exc.value.__context__ is None
         assert "progress.current_amount" in str(goal_exc.value)
+        assert "progress.<unknown_field>" in str(goal_exc.value)
+        assert "deadlines.0.due_at" in str(goal_exc.value)
 
+        # 5. План: неизвестное имя поля с конфиденциальным маркером.
         with pytest.raises(GoalValidationError) as plan_exc:
-            goals.create_plan_version("alice", "p-bad", "g-bad", {"summary": "s", "extra_secret": marker})
+            goals.create_plan_version("alice", "p-bad", "g-bad", {"summary": "s", field_marker: marker})
         assert marker not in str(plan_exc.value)
+        assert field_marker not in str(plan_exc.value)
         assert plan_exc.value.__cause__ is None
-        assert "extra_secret" in str(plan_exc.value)
+        assert plan_exc.value.__context__ is None
+        assert "<unknown_field>" in str(plan_exc.value)
 
+        # 6. Статус цели и разбор Decimal.
         with pytest.raises(GoalValidationError) as status_exc:
             goals.list_goals("alice", status=marker)
         assert marker not in str(status_exc.value)
         assert status_exc.value.__cause__ is None
+        assert status_exc.value.__context__ is None
+
+        with pytest.raises(GoalValidationError) as dec_exc:
+            calculate_goal_progress(marker, "100")
+        assert marker not in str(dec_exc.value)
+        assert dec_exc.value.__cause__ is None
+        assert dec_exc.value.__context__ is None
 
 
 def test_reparenting_enforces_combined_ancestor_and_subtree_depth() -> None:
@@ -1397,3 +1493,186 @@ def test_restricted_search_pushes_allowlist_to_sql_without_decrypting_inaccessib
 
         namespaces = restricted_lg.list_namespaces()
         assert namespaces == [("agent", "allowed-agent"), ("thread", "t-allowed")]
+
+
+def test_langgraph_ttl_refresh_no_resurrection_on_delayed_batch_and_lock_contention() -> None:
+    """Проверяет, что отложенные элементы ``batch`` и ожидание блокировки не воскрешают истёкшие записи (B2)."""
+    cipher = _make_cipher()
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    clock_state = {"now": t0}
+
+    def _clock() -> datetime:
+        return clock_state["now"]
+
+    def _read_expires_at(namespace: tuple[str, ...], key: str) -> datetime:
+        canonical = json.dumps([list(namespace), key], ensure_ascii=False, separators=(",", ":"))
+        mem_id = "lg:" + sha256(canonical.encode("utf-8")).hexdigest()
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+            row = db.execute(
+                "SELECT expires_at FROM memory_entries WHERE client_id = 'alice' AND memory_id = %s",
+                (mem_id,),
+            ).fetchone()
+            assert row is not None
+            return row["expires_at"]
+
+    with PostgresMemoryStore(state_cipher=cipher) as raw_store:
+        policy = MemoryAccessPolicy(client_id="alice", scopes={MemoryScope.SHARED})
+        lg = LangGraphMemoryStore(raw_store, policy, now_fn=_clock)
+
+        # 1. Отложенный генератор batch(): между элементами время уходит за границу TTL (60s).
+        lg.put(("shared", "batch"), "k-get", {"v": 1}, ttl=1.0)
+        lg.put(("shared", "batch"), "k-search", {"v": 2}, ttl=1.0)
+        orig_get_exp = _read_expires_at(("shared", "batch"), "k-get")
+        orig_search_exp = _read_expires_at(("shared", "batch"), "k-search")
+
+        def _delayed_ops():
+            yield GetOp(("shared", "batch"), "k-get", refresh_ttl=False)
+            clock_state["now"] = t0 + timedelta(seconds=61)
+            yield GetOp(("shared", "batch"), "k-get", refresh_ttl=True)
+            yield SearchOp(("shared", "batch"), limit=10, offset=0, refresh_ttl=True)
+
+        batch_results = lg.batch(_delayed_ops())
+        assert batch_results[0] is not None
+        assert batch_results[1] is None
+        assert batch_results[2] == []
+        assert _read_expires_at(("shared", "batch"), "k-get") == orig_get_exp
+        assert _read_expires_at(("shared", "batch"), "k-search") == orig_search_exp
+
+        # 2. Конкуренция за advisory-блокировку: запись истекает, пока get/search ждут освобождения блокировки.
+        clock_state["now"] = t0 + timedelta(seconds=200)
+        t_lock = clock_state["now"]
+        lg.put(("shared", "lock"), "k-lock-get", {"v": 10}, ttl=1.0)
+        lg.put(("shared", "lock"), "k-lock-search", {"v": 20}, ttl=1.0)
+        lock_get_exp = _read_expires_at(("shared", "lock"), "k-lock-get")
+        lock_search_exp = _read_expires_at(("shared", "lock"), "k-lock-search")
+
+        with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as blocker:
+            blocker.execute("BEGIN")
+            blocker.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':memory:' || %s, 0))",
+                ("alice",),
+            )
+
+            def _wait_get():
+                with PostgresMemoryStore(state_cipher=cipher) as s_worker:
+                    lg_worker = LangGraphMemoryStore(s_worker, policy, now_fn=_clock)
+                    return lg_worker.get(("shared", "lock"), "k-lock-get", refresh_ttl=True)
+
+            def _wait_search():
+                with PostgresMemoryStore(state_cipher=cipher) as s_worker:
+                    lg_worker = LangGraphMemoryStore(s_worker, policy, now_fn=_clock)
+                    return lg_worker.search(("shared", "lock"), refresh_ttl=True)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_get = pool.submit(_wait_get)
+                f_search = pool.submit(_wait_search)
+                # Даём потокам дойти до ожидания advisory-блокировки, затем переводим часы за TTL.
+                threading.Event().wait(0.15)
+                clock_state["now"] = t_lock + timedelta(seconds=61)
+                blocker.commit()
+                assert f_get.result(timeout=10.0) is None
+                assert f_search.result(timeout=10.0) == []
+
+        assert _read_expires_at(("shared", "lock"), "k-lock-get") == lock_get_exp
+        assert _read_expires_at(("shared", "lock"), "k-lock-search") == lock_search_exp
+
+        # 3. Истечение между чтением и условным UPDATE в _refresh_ttl_in_tx не возвращает истёкший элемент.
+        t_tick = t0 + timedelta(seconds=400)
+        clock_state["now"] = t_tick
+        lg.put(("shared", "tick"), "k-tick", {"v": 30}, ttl=1.0)
+        tick_exp = _read_expires_at(("shared", "tick"), "k-tick")
+
+        ticks = iter([t_tick + timedelta(seconds=30), t_tick + timedelta(seconds=61)])
+        lg_tick_get = LangGraphMemoryStore(raw_store, policy, now_fn=lambda: next(ticks))
+        assert lg_tick_get.get(("shared", "tick"), "k-tick", refresh_ttl=True) is None
+        assert _read_expires_at(("shared", "tick"), "k-tick") == tick_exp
+
+        ticks_search = iter([t_tick + timedelta(seconds=30), t_tick + timedelta(seconds=61)])
+        lg_tick_search = LangGraphMemoryStore(raw_store, policy, now_fn=lambda: next(ticks_search))
+        assert lg_tick_search.search(("shared", "tick"), refresh_ttl=True) == []
+        assert _read_expires_at(("shared", "tick"), "k-tick") == tick_exp
+
+
+def test_financial_boundary_calculations_exact_decimal_invariants() -> None:
+    """Проверяет граничные финансовые расчёты без преждевременного округления и деления на ноль (B6)."""
+    now = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    horizon_90d = GoalHorizon(horizon_type="short", deadline=now + timedelta(days=90))
+
+    # a) 9999.99 / 10000: не считается COMPLETED, completion_pct строго < 100.00 (99.99).
+    near_done = calculate_goal_progress(Decimal("9999.99"), Decimal("10000"), updated_at=now)
+    assert near_done.status is GoalStatus.ACTIVE
+    assert near_done.completion_pct == Decimal("99.99")
+
+    # b) remaining=0.01 за 90 дней при capacity=1: достижима без DivisionByZero.
+    tiny_goal = GoalPayload(
+        title="Микроостаток",
+        horizon=horizon_90d,
+        progress=calculate_goal_progress(Decimal("0.00"), Decimal("0.01"), updated_at=now),
+    )
+    f_tiny = assess_goal_feasibility(tiny_goal, monthly_contribution_capacity=Decimal("1"), as_of=now)
+    assert f_tiny.status == "feasible"
+    assert f_tiny.score == Decimal("1.0000")
+
+    # c) remaining=3.01 за 90 дней (3 месяца) при capacity=1: НЕ достижима (3.01 > 3.00).
+    over_cap_goal = GoalPayload(
+        title="Чуть выше лимита",
+        horizon=horizon_90d,
+        progress=calculate_goal_progress(Decimal("0.00"), Decimal("3.01"), updated_at=now),
+    )
+    f_over = assess_goal_feasibility(over_cap_goal, monthly_contribution_capacity=Decimal("1"), as_of=now)
+    assert f_over.status != "feasible"
+    assert f_over.status == "at_risk"
+    assert f_over.score is not None and f_over.score < Decimal("1.0000")
+
+    # d) Бюджетные конфликты суммируют точные (неокруглённые) требования и не отбрасывают малые суммы.
+    tiny_records = [
+        GoalRecord(
+            client_id="alice",
+            goal_id=f"g-tiny-{idx}",
+            payload=GoalPayload(
+                title=f"Микроцель {idx}",
+                horizon=horizon_90d,
+                progress=calculate_goal_progress(Decimal("0"), Decimal("0.01"), updated_at=now),
+            ),
+            created_at=now,
+        )
+        for idx in range(3)
+    ]
+    # 3 * (0.01 / 3) = 0.01 > 0.005 -> бюджетный конфликт, несмотря на то что каждая цель < 0.005/мес.
+    tiny_conflicts = detect_goal_conflicts(tiny_records, monthly_budget=Decimal("0.005"), as_of=now)
+    assert set(tiny_conflicts) == {"g-tiny-0", "g-tiny-1", "g-tiny-2"}
+    assert all(any(c.kind == "budget" for c in items) for items in tiny_conflicts.values())
+
+    # 3 * (3.01 / 3) = 3.01 > 3.00 -> бюджетный конфликт (округление каждой до 1.00 ранее скрывало его).
+    frac_records = [
+        GoalRecord(
+            client_id="alice",
+            goal_id=f"g-frac-{idx}",
+            payload=GoalPayload(
+                title=f"Дробная цель {idx}",
+                horizon=horizon_90d,
+                progress=calculate_goal_progress(Decimal("0"), Decimal("3.01"), updated_at=now),
+            ),
+            created_at=now,
+        )
+        for idx in range(3)
+    ]
+    frac_conflicts = detect_goal_conflicts(frac_records, monthly_budget=Decimal("3.00"), as_of=now)
+    assert set(frac_conflicts) == {"g-frac-0", "g-frac-1", "g-frac-2"}
+    assert all(any(c.kind == "budget" for c in items) for items in frac_conflicts.values())
+
+    # Точная граница: 3 * (1.00 / 3) == 1.00 <= 1.00 -> конфликта нет.
+    exact_fit_records = [
+        GoalRecord(
+            client_id="alice",
+            goal_id=f"g-fit-{idx}",
+            payload=GoalPayload(
+                title=f"Точное совпадение {idx}",
+                horizon=horizon_90d,
+                progress=calculate_goal_progress(Decimal("0"), Decimal("1.00"), updated_at=now),
+            ),
+            created_at=now,
+        )
+        for idx in range(3)
+    ]
+    assert detect_goal_conflicts(exact_fit_records, monthly_budget=Decimal("1.00"), as_of=now) == {}

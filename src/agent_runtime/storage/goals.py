@@ -8,12 +8,14 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
+from fractions import Fraction
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
 import threading
 from types import TracebackType
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -95,14 +97,78 @@ def _require_non_empty_id(value: str, field_name: str) -> str:
     return value
 
 
-def _format_validation_error(exc: ValidationError) -> str:
-    """Формирует безопасное описание ошибки валидации без раскрытия переданных значений."""
+@lru_cache(maxsize=None)
+def _collect_schema_field_names(model_cls: type[BaseModel]) -> frozenset[str]:
+    """Собирает белый список допустимых имён полей Pydantic-модели и её вложенных моделей."""
+    names: set[str] = set()
+    visited: set[type[BaseModel]] = set()
+
+    def _walk(annotation: Any) -> None:
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if annotation in visited:
+                return
+            visited.add(annotation)
+            for field_name, field_info in annotation.model_fields.items():
+                names.add(field_name)
+                if field_info.alias:
+                    names.add(field_info.alias)
+                _walk(field_info.annotation)
+            return
+        for arg in get_args(annotation):
+            _walk(arg)
+
+    _walk(model_cls)
+    return frozenset(names)
+
+
+def _format_validation_error(exc: ValidationError, model_cls: type[BaseModel]) -> str:
+    """Формирует безопасное описание ошибки валидации без раскрытия значений и неизвестных имён полей."""
+    allowed_fields = _collect_schema_field_names(model_cls)
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_context=False, include_input=False):
-        loc = ".".join(str(item) for item in err.get("loc", ())) or "<root>"
+        safe_loc: list[str] = []
+        for item in err.get("loc", ()):
+            if isinstance(item, int) and not isinstance(item, bool):
+                safe_loc.append(str(item))
+            elif isinstance(item, str) and item in allowed_fields:
+                safe_loc.append(item)
+            else:
+                safe_loc.append("<unknown_field>")
+        loc = ".".join(safe_loc) or "<root>"
         err_type = str(err.get("type", "validation_error"))
         parts.append(f"{loc} ({err_type})")
     return "; ".join(parts) if parts else "validation_error"
+
+
+def _format_revision_token(incarnation_id: str, revision_number: int) -> str:
+    """Формирует токен оптимистичной ревизии цели ``<incarnation_id>:<seq>``."""
+    return f"{incarnation_id}:{revision_number}"
+
+
+def _parse_revision_token(token: Any) -> tuple[str, int]:
+    """Проверяет и разбирает токен ревизии цели ``<incarnation_id>:<seq>``.
+
+    Вызывает:
+        GoalValidationError: Токен не является строкой формата ``<incarnation_id>:<seq>`` с ``seq >= 1``.
+    """
+    if not isinstance(token, str) or ":" not in token:
+        raise GoalValidationError(
+            "Параметр expected_revision должен быть токеном ревизии формата '<incarnation_id>:<seq>'."
+        )
+    parts = token.split(":")
+    if len(parts) != 2:
+        raise GoalValidationError(
+            "Параметр expected_revision должен быть токеном ревизии формата '<incarnation_id>:<seq>'."
+        )
+    incarnation_id, seq_str = parts
+    if not incarnation_id or incarnation_id != incarnation_id.strip() or any(ch.isspace() for ch in incarnation_id):
+        raise GoalValidationError("Некорректный идентификатор инкарнации в токене expected_revision.")
+    if not seq_str.isascii() or not seq_str.isdigit():
+        raise GoalValidationError("Номер ревизии в токене expected_revision должен быть целым числом >= 1.")
+    seq = int(seq_str)
+    if seq < 1:
+        raise GoalValidationError("Номер ревизии в токене expected_revision должен быть целым числом >= 1.")
+    return incarnation_id, seq
 
 
 def _parse_exact_decimal(
@@ -128,10 +194,14 @@ def _parse_exact_decimal(
         stripped = value.strip()
         if not stripped:
             raise ValueError(f"Поле {field_name} должно быть корректной десятичной строкой.")
+        parsed_opt: Decimal | None = None
         try:
-            parsed = Decimal(stripped)
+            parsed_opt = Decimal(stripped)
         except InvalidOperation:
-            raise ValueError(f"Поле {field_name} должно быть корректной десятичной строкой.") from None
+            parsed_opt = None
+        if parsed_opt is None:
+            raise ValueError(f"Поле {field_name} должно быть корректной десятичной строкой.")
+        parsed = parsed_opt
     else:
         raise ValueError(f"Поле {field_name} должно быть Decimal, int или десятичной строкой.")
     if not parsed.is_finite():
@@ -367,14 +437,15 @@ class GoalPayload(_BaseGoalModel):
 
 
 class GoalRecord(_BaseGoalModel):
-    """Представляет сохранённую цель клиента с привязкой к родительской цели и ревизией."""
+    """Представляет сохранённую цель клиента с привязкой к родительской цели и инкарнационной ревизией."""
 
     client_id: str
     goal_id: str
     parent_id: str | None = None
     payload: GoalPayload
     created_at: datetime
-    revision: int = Field(default=1, ge=1)
+    revision: str = Field(default_factory=lambda: _format_revision_token(uuid4().hex, 1))
+    revision_number: int = Field(default=1, ge=1)
 
 
 class PlanVersionPayload(_BaseGoalModel):
@@ -411,11 +482,14 @@ def _coerce_goal_payload(payload: GoalPayload | Mapping[str, Any]) -> GoalPayloa
     if isinstance(payload, GoalPayload):
         return payload
     if isinstance(payload, Mapping):
+        error_message: str | None = None
         try:
             return GoalPayload.model_validate(dict(payload))
         except ValidationError as exc:
-            details = _format_validation_error(exc)
-            raise GoalValidationError(f"Некорректная полезная нагрузка цели: {details}.") from None
+            details = _format_validation_error(exc, GoalPayload)
+            error_message = f"Некорректная полезная нагрузка цели: {details}."
+        if error_message is not None:
+            raise GoalValidationError(error_message)
     raise GoalValidationError(f"Неподдерживаемый тип payload цели: {type(payload).__name__}.")
 
 
@@ -424,11 +498,14 @@ def _coerce_plan_payload(payload: PlanVersionPayload | Mapping[str, Any]) -> Pla
     if isinstance(payload, PlanVersionPayload):
         return payload
     if isinstance(payload, Mapping):
+        error_message: str | None = None
         try:
             return PlanVersionPayload.model_validate(dict(payload))
         except ValidationError as exc:
-            details = _format_validation_error(exc)
-            raise GoalValidationError(f"Некорректная полезная нагрузка версии плана: {details}.") from None
+            details = _format_validation_error(exc, PlanVersionPayload)
+            error_message = f"Некорректная полезная нагрузка версии плана: {details}."
+        if error_message is not None:
+            raise GoalValidationError(error_message)
     raise GoalValidationError(f"Неподдерживаемый тип payload версии плана: {type(payload).__name__}.")
 
 
@@ -510,31 +587,37 @@ def calculate_goal_progress(
     Вызывает:
         GoalValidationError: Переданы ``float``, ``bool``, нечисловые значения или ``target_amount < 0``.
     """
+    parse_error: str | None = None
+    current: Decimal | None = None
+    target: Decimal | None = None
     try:
         current = _parse_exact_decimal(current_amount, field_name="current_amount", allow_none=False)
         target = _parse_exact_decimal(target_amount, field_name="target_amount", allow_none=False)
     except ValueError as exc:
-        raise GoalValidationError(str(exc)) from None
+        parse_error = str(exc)
+    if parse_error is not None:
+        raise GoalValidationError(parse_error)
     assert current is not None and target is not None
     if target < Decimal("0"):
         raise GoalValidationError("Целевая сумма target_amount не может быть отрицательной.")
 
+    is_completed = current >= target
     if target == Decimal("0"):
         pct = Decimal("100.00") if current >= Decimal("0") else Decimal("0.00")
     elif current <= Decimal("0"):
         pct = Decimal("0.00")
-    elif current >= target:
+    elif is_completed:
         pct = Decimal("100.00")
     else:
         pct = ((current * Decimal("100")) / target).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if pct < Decimal("0.00"):
             pct = Decimal("0.00")
-        elif pct > Decimal("100.00"):
-            pct = Decimal("100.00")
+        elif pct >= Decimal("100.00"):
+            pct = Decimal("99.99")
 
     if status is not None:
         resolved_status = status
-    elif pct >= Decimal("100.00"):
+    elif is_completed:
         resolved_status = GoalStatus.COMPLETED
     elif current > Decimal("0"):
         resolved_status = GoalStatus.ACTIVE
@@ -575,6 +658,9 @@ def assess_goal_feasibility(
         GoalValidationError: Переданы некорректные числовые параметры или отрицательные суммы.
     """
     effective_now = _normalize_utc(as_of, field_name="as_of") or _utc_now()
+    parse_error: str | None = None
+    capacity: Decimal | None = None
+    liquidity: Decimal | None = None
     try:
         capacity = _parse_exact_decimal(
             monthly_contribution_capacity,
@@ -587,7 +673,9 @@ def assess_goal_feasibility(
             allow_none=True,
         )
     except ValueError as exc:
-        raise GoalValidationError(str(exc)) from None
+        parse_error = str(exc)
+    if parse_error is not None:
+        raise GoalValidationError(parse_error)
 
     if capacity is not None and capacity < Decimal("0"):
         raise GoalValidationError("Параметр monthly_contribution_capacity не может быть отрицательным.")
@@ -662,43 +750,49 @@ def assess_goal_feasibility(
             evaluated_at=effective_now,
         )
 
-    months_remaining = delta_seconds / _SECONDS_PER_MONTH
-    required_monthly = (remaining / months_remaining).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    required_monthly_exact = (remaining * _SECONDS_PER_MONTH) / delta_seconds
+    required_monthly_display = required_monthly_exact.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     if capacity is None:
         return GoalFeasibility(
             status="unknown",
             score=None,
-            summary=f"Требуемый ежемесячный взнос: {required_monthly}; доступная способность не задана.",
-            assumptions=(f"remaining={remaining}", f"required_monthly={required_monthly}"),
+            summary=f"Требуемый ежемесячный взнос: {required_monthly_display}; доступная способность не задана.",
+            assumptions=(f"remaining={remaining}", f"required_monthly={required_monthly_display}"),
             evaluated_at=effective_now,
         )
     if capacity == Decimal("0"):
         return GoalFeasibility(
             status="infeasible",
             score=Decimal("0.0000"),
-            summary=f"Требуется {required_monthly} в месяц при нулевой способности к взносам.",
+            summary=f"Требуется {required_monthly_display} в месяц при нулевой способности к взносам.",
             assumptions=(
                 f"remaining={remaining}",
-                f"required_monthly={required_monthly}",
+                f"required_monthly={required_monthly_display}",
                 "monthly_capacity=0",
             ),
             evaluated_at=effective_now,
         )
 
-    ratio = capacity / required_monthly
-    if ratio >= Decimal("1"):
+    # Сравнение через точное перекрёстное умножение без промежуточного округления и риска деления на ноль.
+    capacity_scaled = capacity * delta_seconds
+    required_scaled = remaining * _SECONDS_PER_MONTH
+    ratio = capacity_scaled / required_scaled
+
+    if capacity_scaled >= required_scaled:
         status_val: Literal["feasible", "at_risk", "infeasible", "unknown"] = "feasible"
         score = Decimal("1.0000")
-        summary = f"Цель достижима: доступно {capacity}/мес при потребности {required_monthly}/мес."
-    elif ratio >= Decimal("0.75"):
+        summary = f"Цель достижима: доступно {capacity}/мес при потребности {required_monthly_display}/мес."
+    elif capacity_scaled * Decimal("4") >= required_scaled * Decimal("3"):
         status_val = "at_risk"
         score = ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-        summary = f"Цель в зоне риска: доступно {capacity}/мес при потребности {required_monthly}/мес."
+        if score >= Decimal("1.0000"):
+            score = Decimal("0.9999")
+        summary = f"Цель в зоне риска: доступно {capacity}/мес при потребности {required_monthly_display}/мес."
     else:
         status_val = "infeasible"
         score = ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-        summary = f"Цель недостижима в срок: доступно {capacity}/мес при потребности {required_monthly}/мес."
+        summary = f"Цель недостижима в срок: доступно {capacity}/мес при потребности {required_monthly_display}/мес."
 
     return GoalFeasibility(
         status=status_val,
@@ -706,7 +800,7 @@ def assess_goal_feasibility(
         summary=summary,
         assumptions=(
             f"remaining={remaining}",
-            f"required_monthly={required_monthly}",
+            f"required_monthly={required_monthly_display}",
             f"monthly_capacity={capacity}",
         ),
         evaluated_at=effective_now,
@@ -730,10 +824,14 @@ def detect_goal_conflicts(
         Словарь ``goal_id -> tuple[GoalConflict, ...]`` в детерминированном порядке.
     """
     effective_now = _normalize_utc(as_of, field_name="as_of") or _utc_now()
+    parse_error: str | None = None
+    budget: Decimal | None = None
     try:
         budget = _parse_exact_decimal(monthly_budget, field_name="monthly_budget", allow_none=True)
     except ValueError as exc:
-        raise GoalValidationError(str(exc)) from None
+        parse_error = str(exc)
+    if parse_error is not None:
+        raise GoalValidationError(parse_error)
     if budget is not None and budget < Decimal("0"):
         raise GoalValidationError("Параметр monthly_budget не может быть отрицательным.")
 
@@ -861,9 +959,10 @@ def detect_goal_conflicts(
                         desc_right="Совпадающая дата жёсткого дедлайна у высокоприоритетных целей.",
                     )
 
-    # 3. Бюджетный конфликт по суммарному требуемому ежемесячному взносу.
+    # 3. Бюджетный конфликт по суммарному точному (неокруглённому) требуемому ежемесячному взносу.
     if budget is not None:
-        demands: list[tuple[GoalRecord, Decimal]] = []
+        demands: list[tuple[GoalRecord, Fraction]] = []
+        seconds_per_month_frac = Fraction(_SECONDS_PER_MONTH)
         for g in active_goals:
             target = g.payload.progress.target_amount
             if target is None or target <= Decimal("0"):
@@ -879,16 +978,22 @@ def detect_goal_conflicts(
             delta_sec = Decimal(str((dl - effective_now).total_seconds()))
             if delta_sec <= Decimal("0"):
                 continue
-            req = (remaining / (delta_sec / _SECONDS_PER_MONTH)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if req > Decimal("0"):
-                demands.append((g, req))
+            req_exact = Fraction(remaining) * seconds_per_month_frac / Fraction(delta_sec)
+            if req_exact > 0:
+                demands.append((g, req_exact))
 
-        total_required = sum((req for _, req in demands), Decimal("0"))
-        if len(demands) >= 2 and total_required > budget:
+        total_required_exact = sum((req for _, req in demands), Fraction(0))
+        budget_exact = Fraction(budget)
+        if len(demands) >= 2 and total_required_exact > budget_exact:
             severity: Literal["high", "blocking"] = (
-                "blocking" if (budget == Decimal("0") or total_required > budget * Decimal("1.5")) else "high"
+                "blocking"
+                if (budget_exact == 0 or total_required_exact > budget_exact * Fraction(3, 2))
+                else "high"
             )
-            desc = f"Суммарный требуемый взнос ({total_required}/мес) превышает бюджет ({budget}/мес)."
+            total_required_display = (
+                Decimal(total_required_exact.numerator) / Decimal(total_required_exact.denominator)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            desc = f"Суммарный требуемый взнос ({total_required_display}/мес) превышает бюджет ({budget}/мес)."
             for idx, (left, _) in enumerate(demands):
                 for right, _ in demands[idx + 1 :]:
                     _add_pair(
@@ -1050,12 +1155,14 @@ class PostgresGoalStore:
         goal_id: str,
         payload: GoalPayload,
         *,
-        revision: int = 1,
+        incarnation_id: str,
+        revision_number: int = 1,
     ) -> bytes:
-        """Шифрует ``GoalPayload`` и ревизию с таблицей ``conversations.goals.payload`` и ключом ``[goal_id]``."""
+        """Шифрует ``GoalPayload``, инкарнацию и ревизию с таблицей ``conversations.goals.payload``."""
         envelope = {
             "v": _ENVELOPE_VERSION,
-            "revision": revision,
+            "incarnation_id": incarnation_id,
+            "revision": revision_number,
             "payload": payload.model_dump(mode="json"),
         }
         raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1084,9 +1191,21 @@ class PostgresGoalStore:
             raw_revision = envelope.get("revision", 1)
             if not isinstance(raw_revision, int) or isinstance(raw_revision, bool) or raw_revision < 1:
                 raise PrivacyStorageError("Некорректное значение ревизии в конверте цели.")
-            payload = GoalPayload.model_validate(envelope["payload"])
             created_at = _normalize_utc(row["created_at"], field_name="created_at")
             assert created_at is not None
+            raw_incarnation = envelope.get("incarnation_id")
+            if raw_incarnation is None:
+                incarnation_id = f"legacy-{_aad_row_key(client_id, goal_id, created_at.isoformat())[:16]}"
+            elif (
+                isinstance(raw_incarnation, str)
+                and raw_incarnation
+                and ":" not in raw_incarnation
+                and not any(ch.isspace() for ch in raw_incarnation)
+            ):
+                incarnation_id = raw_incarnation
+            else:
+                raise PrivacyStorageError("Некорректный идентификатор инкарнации в конверте цели.")
+            payload = GoalPayload.model_validate(envelope["payload"])
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, GoalValidationError) as exc:
             raise PrivacyStorageError("Повреждённое содержимое зашифрованной цели.") from exc
 
@@ -1096,7 +1215,8 @@ class PostgresGoalStore:
             parent_id=parent_id,
             payload=payload,
             created_at=created_at,
-            revision=raw_revision,
+            revision=_format_revision_token(incarnation_id, raw_revision),
+            revision_number=raw_revision,
         )
 
     def _encrypt_plan_payload(
@@ -1278,11 +1398,13 @@ class PostgresGoalStore:
                 validated_parent_id,
                 include_subtree_height=False,
             )
+            incarnation_id = uuid4().hex
             encrypted = self._encrypt_goal_payload(
                 validated_client_id,
                 validated_goal_id,
                 resolved_payload,
-                revision=1,
+                incarnation_id=incarnation_id,
+                revision_number=1,
             )
             try:
                 db.execute(
@@ -1301,7 +1423,8 @@ class PostgresGoalStore:
             parent_id=validated_parent_id,
             payload=resolved_payload,
             created_at=created_at,
-            revision=1,
+            revision=_format_revision_token(incarnation_id, 1),
+            revision_number=1,
         )
 
     def get_goal(self, client_id: str, goal_id: str) -> GoalRecord | None:
@@ -1329,7 +1452,7 @@ class PostgresGoalStore:
         payload: GoalPayload | Mapping[str, Any],
         *,
         parent_id: str | None = _UNSET,
-        expected_revision: int | None = None,
+        expected_revision: str | None = None,
     ) -> GoalRecord:
         """Обновляет содержимое существующей цели с оптимистичной проверкой ревизии и защитой иерархии.
 
@@ -1338,22 +1461,21 @@ class PostgresGoalStore:
             goal_id: Идентификатор обновляемой цели.
             payload: Новая полезная нагрузка ``GoalPayload`` или словарь.
             parent_id: Новый ``parent_id`` (или ``None`` для переноса в корень); если не задан, не меняется.
-            expected_revision: Необязательная ожидаемая ревизия цели для защиты от потерянных обновлений.
+            expected_revision: Необязательный ожидаемый токен ревизии цели ``<incarnation_id>:<seq>``.
 
         Возвращает:
-            Обновлённую запись ``GoalRecord`` с увеличенной ревизией.
+            Обновлённую запись ``GoalRecord`` с увеличенной ревизией в той же инкарнации.
 
         Вызывает:
-            GoalValidationError: Некорректные идентификаторы, ``expected_revision < 1`` или ``payload``.
+            GoalValidationError: Некорректные идентификаторы, формат ``expected_revision`` или ``payload``.
             GoalNotFoundError: Цель или новый родитель не найдены.
-            GoalRevisionConflictError: Текущая ревизия цели не совпала с ``expected_revision``.
+            GoalRevisionConflictError: Текущий токен ревизии цели не совпал с ``expected_revision``.
             GoalCycleError: Новый родитель создаёт цикл или превышает глубину 64.
         """
         validated_client_id = _require_non_empty_id(client_id, "client_id")
         validated_goal_id = _require_non_empty_id(goal_id, "goal_id")
         if expected_revision is not None:
-            if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 1:
-                raise GoalValidationError("Параметр expected_revision должен быть целым числом >= 1.")
+            _parse_revision_token(expected_revision)
         resolved_payload = _coerce_goal_payload(payload)
         change_parent = parent_id is not _UNSET
         validated_parent_id: str | None = None
@@ -1383,12 +1505,15 @@ class PostgresGoalStore:
             if change_parent:
                 self._validate_parent_locked(db, validated_client_id, validated_goal_id, target_parent)
 
-            next_revision = current_record.revision + 1
+            incarnation_id, _ = _parse_revision_token(current_record.revision)
+            next_revision_number = current_record.revision_number + 1
+            next_revision = _format_revision_token(incarnation_id, next_revision_number)
             encrypted = self._encrypt_goal_payload(
                 validated_client_id,
                 validated_goal_id,
                 resolved_payload,
-                revision=next_revision,
+                incarnation_id=incarnation_id,
+                revision_number=next_revision_number,
             )
             db.execute(
                 """
@@ -1406,6 +1531,7 @@ class PostgresGoalStore:
             payload=resolved_payload,
             created_at=current_record.created_at,
             revision=next_revision,
+            revision_number=next_revision_number,
         )
 
     def reparent_goal(
@@ -1414,7 +1540,7 @@ class PostgresGoalStore:
         goal_id: str,
         new_parent_id: str | None,
         *,
-        expected_revision: int | None = None,
+        expected_revision: str | None = None,
     ) -> GoalRecord:
         """Переносит цель к новому родителю (или в корень) под клиентской блокировкой с защитой от циклов.
 
@@ -1422,15 +1548,15 @@ class PostgresGoalStore:
             client_id: Идентификатор клиента-владельца.
             goal_id: Идентификатор переносимой цели.
             new_parent_id: Идентификатор нового родителя либо ``None`` для корня.
-            expected_revision: Необязательная ожидаемая ревизия цели для оптимистичной блокировки.
+            expected_revision: Необязательный ожидаемый токен ревизии цели ``<incarnation_id>:<seq>``.
 
         Возвращает:
-            Обновлённую запись ``GoalRecord`` с увеличенной ревизией.
+            Обновлённую запись ``GoalRecord`` с увеличенной ревизией в той же инкарнации.
 
         Вызывает:
-            GoalValidationError: Некорректные идентификаторы или ``expected_revision < 1``.
+            GoalValidationError: Некорректные идентификаторы или формат ``expected_revision``.
             GoalNotFoundError: Переносимая цель или новый родитель не найдены.
-            GoalRevisionConflictError: Текущая ревизия цели не совпала с ``expected_revision``.
+            GoalRevisionConflictError: Текущий токен ревизии цели не совпал с ``expected_revision``.
             GoalCycleError: Перенос создаёт цикл или превышает суммарную глубину 64.
         """
         validated_client_id = _require_non_empty_id(client_id, "client_id")
@@ -1439,8 +1565,7 @@ class PostgresGoalStore:
             _require_non_empty_id(new_parent_id, "new_parent_id") if new_parent_id is not None else None
         )
         if expected_revision is not None:
-            if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 1:
-                raise GoalValidationError("Параметр expected_revision должен быть целым числом >= 1.")
+            _parse_revision_token(expected_revision)
 
         with self._goal_write_tx(validated_client_id) as db:
             existing = db.execute(
@@ -1462,12 +1587,15 @@ class PostgresGoalStore:
                 )
 
             self._validate_parent_locked(db, validated_client_id, validated_goal_id, validated_parent_id)
-            next_revision = record.revision + 1
+            incarnation_id, _ = _parse_revision_token(record.revision)
+            next_revision_number = record.revision_number + 1
+            next_revision = _format_revision_token(incarnation_id, next_revision_number)
             encrypted = self._encrypt_goal_payload(
                 validated_client_id,
                 validated_goal_id,
                 record.payload,
-                revision=next_revision,
+                incarnation_id=incarnation_id,
+                revision_number=next_revision_number,
             )
             db.execute(
                 "UPDATE goals SET parent_id = %s, payload = %s WHERE client_id = %s AND goal_id = %s",
@@ -1481,6 +1609,7 @@ class PostgresGoalStore:
             payload=record.payload,
             created_at=record.created_at,
             revision=next_revision,
+            revision_number=next_revision_number,
         )
 
     def delete_goal(self, client_id: str, goal_id: str) -> bool:
@@ -1548,10 +1677,13 @@ class PostgresGoalStore:
 
         resolved_status: GoalStatus | None = None
         if status is not None:
+            status_invalid = False
             try:
                 resolved_status = status if isinstance(status, GoalStatus) else GoalStatus(status)
             except ValueError:
-                raise GoalValidationError("Недопустимый статус цели.") from None
+                status_invalid = True
+            if status_invalid:
+                raise GoalValidationError("Недопустимый статус цели.")
 
         clauses = ["client_id = %s"]
         params: list[Any] = [validated_client_id]

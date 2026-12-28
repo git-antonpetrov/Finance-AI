@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from functools import lru_cache
 import hashlib
 import json
 import math
 from pathlib import Path
 import threading
 from types import TracebackType
-from typing import Any, Iterator
+from typing import Any, Iterator, get_args
 from uuid import uuid4
 
 from langgraph.store.base import (
@@ -128,11 +129,44 @@ def _require_non_empty_id(value: str, field_name: str) -> str:
     return value
 
 
-def _format_validation_error(exc: ValidationError) -> str:
-    """Формирует безопасное описание ошибки валидации без раскрытия переданных значений."""
+@lru_cache(maxsize=None)
+def _collect_schema_field_names(model_cls: type[BaseModel]) -> frozenset[str]:
+    """Собирает белый список допустимых имён полей Pydantic-модели и её вложенных моделей."""
+    names: set[str] = set()
+    visited: set[type[BaseModel]] = set()
+
+    def _walk(annotation: Any) -> None:
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if annotation in visited:
+                return
+            visited.add(annotation)
+            for field_name, field_info in annotation.model_fields.items():
+                names.add(field_name)
+                if field_info.alias:
+                    names.add(field_info.alias)
+                _walk(field_info.annotation)
+            return
+        for arg in get_args(annotation):
+            _walk(arg)
+
+    _walk(model_cls)
+    return frozenset(names)
+
+
+def _format_validation_error(exc: ValidationError, model_cls: type[BaseModel]) -> str:
+    """Формирует безопасное описание ошибки валидации без раскрытия значений и неизвестных имён полей."""
+    allowed_fields = _collect_schema_field_names(model_cls)
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_context=False, include_input=False):
-        loc = ".".join(str(item) for item in err.get("loc", ())) or "<root>"
+        safe_loc: list[str] = []
+        for item in err.get("loc", ()):
+            if isinstance(item, int) and not isinstance(item, bool):
+                safe_loc.append(str(item))
+            elif isinstance(item, str) and item in allowed_fields:
+                safe_loc.append(item)
+            else:
+                safe_loc.append("<unknown_field>")
+        loc = ".".join(safe_loc) or "<root>"
         err_type = str(err.get("type", "validation_error"))
         parts.append(f"{loc} ({err_type})")
     return "; ".join(parts) if parts else "validation_error"
@@ -156,10 +190,13 @@ def _validate_scope_args(
     Вызывает:
         MemoryValidationError: Недопустимое значение области либо несогласованные идентификаторы.
     """
+    resolved_scope: MemoryScope | None = None
     try:
         resolved_scope = scope if isinstance(scope, MemoryScope) else MemoryScope(scope)
     except ValueError:
-        raise MemoryValidationError("Недопустимая область памяти.") from None
+        resolved_scope = None
+    if resolved_scope is None:
+        raise MemoryValidationError("Недопустимая область памяти.")
 
     if resolved_scope is MemoryScope.SHARED:
         if agent_id is not None or thread_id is not None:
@@ -408,13 +445,14 @@ def _coerce_payload(kind: MemoryKind, content: MemoryPayload | Mapping[str, Any]
             f"Тип полезной нагрузки {type(content).__name__} не соответствует виду памяти {kind.value}."
         )
     if isinstance(content, Mapping):
+        error_message: str | None = None
         try:
             return expected_cls.model_validate(dict(content))  # type: ignore[return-value]
         except ValidationError as exc:
-            details = _format_validation_error(exc)
-            raise MemoryValidationError(
-                f"Некорректное содержимое памяти вида {kind.value}: {details}."
-            ) from None
+            details = _format_validation_error(exc, expected_cls)
+            error_message = f"Некорректное содержимое памяти вида {kind.value}: {details}."
+        if error_message is not None:
+            raise MemoryValidationError(error_message)
     raise MemoryValidationError(f"Неподдерживаемый тип содержимого памяти: {type(content).__name__}.")
 
 
@@ -423,11 +461,14 @@ def _coerce_provenance(provenance: MemoryProvenance | Mapping[str, Any]) -> Memo
     if isinstance(provenance, MemoryProvenance):
         return provenance
     if isinstance(provenance, Mapping):
+        error_message: str | None = None
         try:
             return MemoryProvenance.model_validate(dict(provenance))
         except ValidationError as exc:
-            details = _format_validation_error(exc)
-            raise MemoryValidationError(f"Некорректные метаданные происхождения памяти: {details}.") from None
+            details = _format_validation_error(exc, MemoryProvenance)
+            error_message = f"Некорректные метаданные происхождения памяти: {details}."
+        if error_message is not None:
+            raise MemoryValidationError(error_message)
     raise MemoryValidationError(f"Неподдерживаемый тип provenance: {type(provenance).__name__}.")
 
 
@@ -841,10 +882,13 @@ class PostgresMemoryStore:
             f"mem_{uuid4().hex}" if memory_id is None else _require_non_empty_id(memory_id, "memory_id")
         )
         resolved_scope, resolved_agent_id, resolved_thread_id = _validate_scope_args(scope, agent_id, thread_id)
+        resolved_kind: MemoryKind | None = None
         try:
             resolved_kind = kind if isinstance(kind, MemoryKind) else MemoryKind(kind)
         except ValueError:
-            raise MemoryValidationError("Недопустимый вид памяти.") from None
+            resolved_kind = None
+        if resolved_kind is None:
+            raise MemoryValidationError("Недопустимый вид памяти.")
 
         resolved_content = _coerce_payload(resolved_kind, content)
         resolved_provenance = _coerce_provenance(provenance)
@@ -1361,10 +1405,13 @@ class PostgresMemoryStore:
 
         allowed_kinds: set[MemoryKind] | None = None
         if kinds is not None:
+            kinds_invalid = False
             try:
                 allowed_kinds = {item if isinstance(item, MemoryKind) else MemoryKind(item) for item in kinds}
             except ValueError:
-                raise MemoryValidationError("Недопустимый вид памяти в фильтре kinds.") from None
+                kinds_invalid = True
+            if kinds_invalid:
+                raise MemoryValidationError("Недопустимый вид памяти в фильтре kinds.")
 
         with self._lock:
             self._ensure_open()
@@ -1526,10 +1573,13 @@ class PostgresMemoryStore:
 
         allowed_kinds: set[MemoryKind] | None = None
         if kinds is not None:
+            kinds_invalid = False
             try:
                 allowed_kinds = {item if isinstance(item, MemoryKind) else MemoryKind(item) for item in kinds}
             except ValueError:
-                raise MemoryValidationError("Недопустимый вид памяти в фильтре kinds.") from None
+                kinds_invalid = True
+            if kinds_invalid:
+                raise MemoryValidationError("Недопустимый вид памяти в фильтре kinds.")
 
         with self._lock:
             self._ensure_open()
@@ -1681,6 +1731,7 @@ class LangGraphMemoryStore(BaseStore):
         policy: MemoryAccessPolicy,
         *,
         default_provenance_source: str = "langgraph_store",
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         """Привязывает адаптер LangGraph к ``PostgresMemoryStore`` и доверенной политике ``MemoryAccessPolicy``.
 
@@ -1688,12 +1739,28 @@ class LangGraphMemoryStore(BaseStore):
             store: Экземпляр ``PostgresMemoryStore``.
             policy: Доверенная политика доступа с обязательным ``client_id``.
             default_provenance_source: Источник происхождения, записываемый при ``PutOp``.
+            now_fn: Необязательная функция часов, возвращающая текущее время (для детерминированных тестов).
         """
         if not isinstance(policy, MemoryAccessPolicy):
             raise MemoryValidationError("Политика доступа должна быть экземпляром MemoryAccessPolicy.")
         self._store = store
         self._policy = policy
         self._default_source = _require_non_empty_id(default_provenance_source, "default_provenance_source")
+        self._now_fn: Callable[[], datetime] = now_fn if now_fn is not None else _utc_now
+
+    def _now(self) -> datetime:
+        """Возвращает текущую нормализованную временную метку UTC через настроенные часы адаптера."""
+        current = _normalize_utc(self._now_fn(), field_name="now")
+        assert current is not None
+        return current
+
+    def _resolve_now(self, now: datetime | None) -> datetime:
+        """Возвращает переданную временную метку UTC либо текущее время через ``self._now()``."""
+        if now is None:
+            return self._now()
+        normalized = _normalize_utc(now, field_name="now")
+        assert normalized is not None
+        return normalized
 
     @property
     def policy(self) -> MemoryAccessPolicy:
@@ -1812,15 +1879,22 @@ class LangGraphMemoryStore(BaseStore):
         client_id: str,
         record: MemoryRecord,
         ttl_seconds: float | None,
-        now: datetime,
-    ) -> None:
-        """Атомарно продлевает ``expires_at`` неистёкшей записи внутри открытой клиентской транзакции."""
-        if ttl_seconds is None or record.expires_at is None:
-            return
-        new_expires_at = now + timedelta(seconds=ttl_seconds)
-        if new_expires_at <= record.created_at:
-            return
-        db.execute(
+        now: datetime | None = None,
+    ) -> bool:
+        """Атомарно продлевает ``expires_at`` неистёкшей записи внутри открытой клиентской транзакции.
+
+        Возвращает:
+            ``True``, если запись остаётся неистёкшей (и при наличии TTL была продлена), иначе ``False``.
+        """
+        refresh_now = self._resolve_now(now)
+        if record.expires_at is None:
+            return True
+        if record.expires_at <= refresh_now:
+            return False
+        if ttl_seconds is None:
+            return True
+        new_expires_at = refresh_now + timedelta(seconds=ttl_seconds)
+        cursor = db.execute(
             """
             UPDATE memory_entries
             SET expires_at = GREATEST(expires_at, %s)
@@ -1829,10 +1903,11 @@ class LangGraphMemoryStore(BaseStore):
               AND expires_at IS NOT NULL
               AND expires_at > %s
             """,
-            (new_expires_at, client_id, record.memory_id, now),
+            (new_expires_at, client_id, record.memory_id, refresh_now),
         )
+        return cursor.rowcount > 0
 
-    def _exec_get(self, op: GetOp, *, now: datetime) -> Item | None:
+    def _exec_get(self, op: GetOp, *, now: datetime | None = None) -> Item | None:
         """Выполняет операцию ``GetOp`` с проверкой политики, владельца потока и атомарным продлением TTL."""
         namespace = tuple(op.namespace)
         scope, agent_id, thread_id = self._resolve_namespace(namespace)
@@ -1842,6 +1917,7 @@ class LangGraphMemoryStore(BaseStore):
 
         if op.refresh_ttl:
             with self._store._client_write_tx(client_id) as db:
+                effective_now = self._resolve_now(now)
                 if scope is MemoryScope.THREAD:
                     assert thread_id is not None
                     self._store._ensure_thread_owner(client_id, thread_id)
@@ -1860,9 +1936,9 @@ class LangGraphMemoryStore(BaseStore):
                 if row_scope is not scope or row["agent_id"] != agent_id or row["thread_id"] != thread_id:
                     return None
                 expires_at = _normalize_utc(row["expires_at"], field_name="expires_at")
-                if expires_at is not None and expires_at <= now:
+                if expires_at is not None and expires_at <= effective_now:
                     return None
-                record, lg_meta = self._store._decrypt_row(row, now=now)
+                record, lg_meta = self._store._decrypt_row(row, now=effective_now)
                 if not isinstance(record.content, GeneralMemoryPayload):
                     return None
                 raw_ttl = lg_meta.get("ttl_seconds") if lg_meta else None
@@ -1874,13 +1950,14 @@ class LangGraphMemoryStore(BaseStore):
                     and raw_ttl > 0
                     else None
                 )
-                self._refresh_ttl_in_tx(
+                if not self._refresh_ttl_in_tx(
                     db,
                     client_id=client_id,
                     record=record,
                     ttl_seconds=ttl_sec,
                     now=now,
-                )
+                ):
+                    return None
                 return Item(
                     value=dict(record.content.data),
                     key=key,
@@ -1889,13 +1966,14 @@ class LangGraphMemoryStore(BaseStore):
                     updated_at=record.updated_at,
                 )
 
+        effective_now = self._resolve_now(now)
         record = self._store.get_memory(
             client_id,
             memory_id,
             scope=scope,
             agent_id=agent_id,
             thread_id=thread_id,
-            now=now,
+            now=effective_now,
         )
         if record is None or not isinstance(record.content, GeneralMemoryPayload):
             return None
@@ -1907,7 +1985,7 @@ class LangGraphMemoryStore(BaseStore):
             updated_at=record.updated_at,
         )
 
-    def _exec_put(self, op: PutOp, *, now: datetime) -> None:
+    def _exec_put(self, op: PutOp, *, now: datetime | None = None) -> None:
         """Выполняет операцию ``PutOp`` (запись, обновление или удаление при ``value is None``)."""
         namespace = tuple(op.namespace)
         scope, agent_id, thread_id = self._resolve_namespace(namespace)
@@ -1940,6 +2018,7 @@ class LangGraphMemoryStore(BaseStore):
         if ttl_seconds is not None:
             lg_meta["ttl_seconds"] = ttl_seconds
 
+        effective_now = self._resolve_now(now)
         self._store.put_memory(
             self._policy.client_id,
             memory_id=memory_id,
@@ -1952,24 +2031,24 @@ class LangGraphMemoryStore(BaseStore):
                 source=self._default_source,
                 actor_id=agent_id,
                 thread_id=thread_id,
-                observed_at=now,
+                observed_at=effective_now,
             ),
             ttl_seconds=ttl_seconds,
-            now=now,
+            now=effective_now,
             _lg_meta=lg_meta,
         )
         return None
 
-    def _exec_search(self, op: SearchOp, *, now: datetime) -> list[SearchItem]:
+    def _exec_search(self, op: SearchOp, *, now: datetime | None = None) -> list[SearchItem]:
         """Выполняет операцию ``SearchOp`` с фильтрацией, пагинацией и опциональным продлением TTL."""
         if op.limit < 0 or op.offset < 0:
             raise MemoryValidationError("Параметры limit и offset в SearchOp должны быть >= 0.")
         query_lower = op.query.strip().lower() if isinstance(op.query, str) and op.query.strip() else None
 
-        def _search_and_slice() -> list[tuple[SearchItem, MemoryRecord, float | None]]:
+        def _search_and_slice(effective_now: datetime) -> list[tuple[SearchItem, MemoryRecord, float | None]]:
             entries = self._collect_accessible_lg_entries(
                 namespace_prefix=tuple(op.namespace_prefix),
-                now=now,
+                now=effective_now,
             )
             matched: list[tuple[SearchItem, MemoryRecord, float | None]] = []
             for record, ns_tuple, item_key, ttl_sec in entries:
@@ -2005,28 +2084,33 @@ class LangGraphMemoryStore(BaseStore):
         if op.refresh_ttl:
             client_id = self._policy.client_id
             with self._store._client_write_tx(client_id) as db:
-                page = _search_and_slice()
-                for _, record, ttl_sec in page:
-                    self._refresh_ttl_in_tx(
+                effective_now = self._resolve_now(now)
+                page = _search_and_slice(effective_now)
+                refreshed_items: list[SearchItem] = []
+                for item, record, ttl_sec in page:
+                    if self._refresh_ttl_in_tx(
                         db,
                         client_id=client_id,
                         record=record,
                         ttl_seconds=ttl_sec,
                         now=now,
-                    )
-                return [item for item, _, _ in page]
+                    ):
+                        refreshed_items.append(item)
+                return refreshed_items
 
-        page = _search_and_slice()
+        effective_now = self._resolve_now(now)
+        page = _search_and_slice(effective_now)
         return [item for item, _, _ in page]
 
-    def _exec_list_namespaces(self, op: ListNamespacesOp, *, now: datetime) -> list[tuple[str, ...]]:
+    def _exec_list_namespaces(self, op: ListNamespacesOp, *, now: datetime | None = None) -> list[tuple[str, ...]]:
         """Выполняет операцию ``ListNamespacesOp`` по доступным неистёкшим пространствам имён."""
         if op.limit < 0 or op.offset < 0:
             raise MemoryValidationError("Параметры limit и offset в ListNamespacesOp должны быть >= 0.")
         if op.max_depth is not None and op.max_depth < 1:
             raise MemoryValidationError("Параметр max_depth в ListNamespacesOp должен быть >= 1.")
 
-        entries = self._collect_accessible_lg_entries(namespace_prefix=(), now=now)
+        effective_now = self._resolve_now(now)
+        entries = self._collect_accessible_lg_entries(namespace_prefix=(), now=effective_now)
         namespaces: set[tuple[str, ...]] = set()
         conditions = op.match_conditions or ()
 
@@ -2052,17 +2136,16 @@ class LangGraphMemoryStore(BaseStore):
             MemoryAccessError: Попытка обращения к запрещённой области или чужому потоку.
             MemoryValidationError: Неподдерживаемая операция или некорректные параметры.
         """
-        now = _utc_now()
         results: list[Result] = []
         for op in ops:
             if isinstance(op, GetOp):
-                results.append(self._exec_get(op, now=now))
+                results.append(self._exec_get(op))
             elif isinstance(op, PutOp):
-                results.append(self._exec_put(op, now=now))
+                results.append(self._exec_put(op))
             elif isinstance(op, SearchOp):
-                results.append(self._exec_search(op, now=now))
+                results.append(self._exec_search(op))
             elif isinstance(op, ListNamespacesOp):
-                results.append(self._exec_list_namespaces(op, now=now))
+                results.append(self._exec_list_namespaces(op))
             else:
                 raise MemoryValidationError(f"Неподдерживаемая операция BaseStore: {type(op).__name__}.")
         return results
