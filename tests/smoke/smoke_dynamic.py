@@ -178,7 +178,11 @@ def identity(container: str) -> str:
 # Только дочерний тестовый образ включает имитацию ответа Vertex в свой список SHA-256.
 _MODEL = """
 import json
+import os
 from types import SimpleNamespace
+
+# Имитация Vertex обрабатывает больше 30 вызовов одного владельца за минуту.
+os.environ["AGENT_RUNTIME_CALLS_PER_MINUTE"] = "40"
 
 def offline(self, client, instruction, message, **kwargs):
     try:
@@ -398,9 +402,29 @@ def verify_tamper_rejection(base: Path, options: tuple[str, ...]) -> None:
     print("PASS rejected modified service", flush=True)
 
 
+def sync_entitlements(api: RuntimeClient, owners: list[str], *, payment_owner: str | None = None) -> None:
+    """Синхронизирует тарифы через подписанные запросы и разрешает платежи только с подтверждением."""
+    snapshots = [
+        {
+            "snapshot_id": f"smoke-{owner}",
+            "version": 1,
+            "tier": "Pro" if owner == payment_owner else "Free",
+            "modes": {"payment": "manual"} if owner == payment_owner else {},
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        for owner in owners
+    ]
+    synced = api.batch([
+        api.sign(owner, "/v1/entitlements/sync", "entitlements:sync", snapshot)
+        for owner, snapshot in zip(owners, snapshots, strict=True)
+    ])
+    assert synced == [{"snapshot_id": item["snapshot_id"], "version": item["version"]} for item in snapshots]
+
+
 def verify_owners(api: RuntimeClient, core: str, initial: str) -> None:
     """Проверяет три волны независимых владельцев и отказ при обращении к чужим данным."""
     owners = [f"client-{i}" for i in range(1, 6)]
+    sync_entitlements(api, owners, payment_owner="client-1")
     dialogs = api.batch([api.sign(owner, "/v1/dialogs", "dialogs:create", expected=201) for owner in owners])
     threads = [item["thread_id"] for item in dialogs]
     assert len(set(threads)) == len(owners)
@@ -443,7 +467,8 @@ def verify_owners(api: RuntimeClient, core: str, initial: str) -> None:
                     continue
                 assert state["status"] == "succeeded", state["error"]
                 result = state["result"]
-                assert result["thread_id"] == threads[i] and result["status"] == "answer"
+                assert result["thread_id"] == threads[i]
+                assert result["status"] == "answer", result["status"]
                 assert result["model_text"] == markers[i]
                 del pending[i]
             if pending:
@@ -620,7 +645,10 @@ def main() -> None:
             catalog = base / kind
             catalog.mkdir()
             print("Connecting", kind, flush=True)
-            tool = "demo.x" + uuid4().hex
+            # Буквенный идентификатор исключает случайное совпадение цифр UUID с номером карты.
+            tool = "demo.x" + uuid4().hex.translate(str.maketrans("0123456789", "ghijklmnop"))
+            if kind == "api":
+                tool += ".payment"
             publish(catalog, approval, tool, 1, "Alpha")
             driver = start(
                 "-e",

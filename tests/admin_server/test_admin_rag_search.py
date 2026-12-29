@@ -16,10 +16,19 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from src.common.wire.rag import REPORT_PATH, REQUEST_PATH, receipt_payload, request_payload, response_receipt
+from src.common.wire.rag import (
+    GAP_PROTOCOL_VERSION,
+    GAP_REQUEST_PATH,
+    REPORT_PATH,
+    REQUEST_PATH,
+    receipt_payload,
+    request_payload,
+    response_receipt,
+)
 from tests.helpers.crypto_material import create_test_ca_and_client_cert
 from tests.helpers.memory_redis import MemoryRedis
 
@@ -138,6 +147,45 @@ def _stub_rag_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rag_search, "_registry", AsyncMock(return_value=[]))
 
 
+def test_signed_runtime_report_subgraphs(rag_system, monkeypatch) -> None:
+    """Проверяет совместимость подписанных отчётов и сохранность последнего принятого отчёта."""
+    from src.admin.servers.shared.db.rag_schemas import REPORT_KEY, Core
+
+    client, _, _, cert, key, signer, security = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+    legacy = ["rag", "bank", "invest", "digital", "analytics"]
+    totals = dict(processed=0, errors=0, average_ms=None)
+    report = dict(
+        started_at=datetime.now(UTC).isoformat(), healthy=True, authorized_api=False,
+        active_dialogs=0, queued=0, running=0, **totals,
+    )
+    cache = security.redis_blacklist
+    for names, expected in (
+        (legacy, 200),
+        (["strategies"], 200),
+        ([*legacy, "strategies"], 200),
+        (["strategies", "strategies"], 422),
+        (["unknown"], 422),
+    ):
+        previous = cache.get(REPORT_KEY)
+        report["subgraphs"] = [dict(name=name, **totals) for name in names]
+        body = json.dumps(report).encode().ljust(4096)
+        headers, canonical = _authorized_headers(cert, key, "POST", REPORT_PATH, body)
+        response = client.post(REPORT_PATH, content=body, headers=headers)
+        assert response.status_code == expected
+        if expected == 200:
+            _verify_receipt(signer, response, headers, canonical)
+            core = Core.model_validate_json(cache.get(REPORT_KEY))
+            assert [item.name for item in core.subgraphs] == names
+        else:
+            assert cache.get(REPORT_KEY) == previous
+
+    oversized = body + b" "
+    headers, _ = _authorized_headers(cert, key, "POST", REPORT_PATH, oversized)
+    assert client.post(REPORT_PATH, content=oversized, headers=headers).status_code == 413
+
+
 def test_rag_observation_is_only_updated_by_verified_requests(rag_system, monkeypatch) -> None:
     """Проверяет время входящего запроса на реальном маршруте и исключает утечку данных."""
     from src.admin.servers.app import app as admin_server
@@ -251,3 +299,151 @@ def _raise_replay_error(*args, **kwargs):
 def _empty_redis_reply(*args, **kwargs) -> None:
     """Имитирует неоднозначный пустой ответ Redis о статусе отзыва."""
     return None
+
+
+class _UnavailableDatabase:
+    """Имитирует недоступность базы данных при открытии транзакции сохранения заявки."""
+
+    def __init__(self, error: Exception):
+        """Сохраняет исключение, которое должно возникнуть при старте транзакции."""
+        self._error = error
+
+    @asynccontextmanager
+    async def begin(self):
+        """Вызывает заданную ошибку доступности БД."""
+        raise self._error
+        yield
+
+
+def test_signed_structured_gap_persists_and_deduplicates(rag_system, monkeypatch) -> None:
+    """Проверяет приём подписанного структурированного пробела, квитанцию и дедупликацию."""
+    client, engine, models, cert, key, signer, _ = rag_system
+    payload = {
+        "version": GAP_PROTOCOL_VERSION,
+        "category": "banking_tariff",
+        "source": "bank",
+        "reason_code": "rag.empty",
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    driver_headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    assert client.post(GAP_REQUEST_PATH, content=body, headers=driver_headers).status_code == 403
+
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+
+    headers_first, canonical_first = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    first = client.post(GAP_REQUEST_PATH, content=body, headers=headers_first)
+    assert first.status_code == 200
+    assert first.json() == {"ok": True, "deduplicated": False}
+    _verify_receipt(signer, first, headers_first, canonical_first)
+    assert client.post(GAP_REQUEST_PATH, content=body, headers=headers_first).status_code == 409
+
+    headers_second, canonical_second = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    second = client.post(GAP_REQUEST_PATH, content=body, headers=headers_second)
+    assert second.status_code == 200
+    assert second.json() == {"ok": True, "deduplicated": True}
+    _verify_receipt(signer, second, headers_second, canonical_second)
+
+    with Session(engine) as session:
+        record = session.query(models.AgentRequest).one()
+        assert record.agent_name == "main"
+        assert record.status == "pending"
+        assert record.document_name_ru == "gap:banking_tariff:bank:rag.empty"
+        assert record.document_name_en == "gap:banking_tariff:bank:rag.empty"
+        assert GAP_PROTOCOL_VERSION in record.justification_ru
+        assert GAP_PROTOCOL_VERSION in record.justification_en
+
+
+def test_signed_structured_gap_rejects_invalid_extra_and_oversized(rag_system, monkeypatch) -> None:
+    """Отклоняет неизвестные поля, сырые запросы, неверные значения перечислимых полей и тело > 512 Б."""
+    client, engine, models, cert, key, _, _ = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+    valid = {
+        "version": GAP_PROTOCOL_VERSION,
+        "category": "tax_reporting",
+        "source": "knowledge",
+        "reason_code": "rag.missing_source",
+    }
+    invalid_payloads = [
+        valid | {"version": "rag-gap-v2"},
+        valid | {"category": "unknown_category"},
+        valid | {"source": "unknown_source"},
+        valid | {"reason_code": "rag.unknown"},
+        valid | {"query": "какой тариф по карте Ивана"},
+        valid | {"raw_query": "ИНН 7701234567"},
+        valid | {"user_id": "u-123"},
+        {k: v for k, v in valid.items() if k != "reason_code"},
+    ]
+    for candidate in invalid_payloads:
+        body = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+        headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+        response = client.post(GAP_REQUEST_PATH, content=body, headers=headers)
+        assert response.status_code == 422
+        assert response.headers["Cache-Control"] == "no-store"
+
+    oversized = json.dumps(valid).encode("utf-8").ljust(513)
+    headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, oversized)
+    too_large = client.post(GAP_REQUEST_PATH, content=oversized, headers=headers)
+    assert too_large.status_code == 413
+    assert too_large.headers["Cache-Control"] == "no-store"
+
+    with Session(engine) as session:
+        assert session.query(models.AgentRequest).count() == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("SELECT 1", {}, Exception("db down")),
+        OSError("connection refused"),
+    ],
+)
+def test_signed_structured_gap_returns_503_when_db_unavailable(rag_system, monkeypatch, error) -> None:
+    """Возвращает 503 и запрещает кэширование при недоступности базы данных."""
+    rag_server = import_module("src.admin.servers.rag.api.app")
+    shared_db = import_module("src.admin.servers.shared.db.database")
+    client, _, _, cert, key, _, _ = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+    monkeypatch.setitem(rag_server.app.dependency_overrides, shared_db.get_db, lambda: _UnavailableDatabase(error))
+
+    body = json.dumps(
+        {
+            "version": GAP_PROTOCOL_VERSION,
+            "category": "macro_rates",
+            "source": "supervisor",
+            "reason_code": "rag.unavailable",
+        }
+    ).encode("utf-8")
+    headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    response = client.post(GAP_REQUEST_PATH, content=body, headers=headers)
+    assert response.status_code == 503
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_signed_structured_gap_rejects_duplicate_json_keys(rag_system, monkeypatch) -> None:
+    """Отклоняет дублирующиеся ключи JSON и не-объектный JSON с кодом 422 и Cache-Control: no-store."""
+    client, engine, models, cert, key, _, _ = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+
+    duplicate_gap = (
+        f'{{"category":"private-sentinel","category":"general_finance",'
+        f'"version":"{GAP_PROTOCOL_VERSION}","source":"knowledge","reason_code":"rag.empty"}}'
+    ).encode("utf-8")
+    for raw_body in (duplicate_gap, b'["not-an-object"]'):
+        headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, raw_body)
+        response = client.post(GAP_REQUEST_PATH, content=raw_body, headers=headers)
+        assert response.status_code == 422
+        assert response.headers["Cache-Control"] == "no-store"
+
+    duplicate_topic = b'{"topic":"private-sentinel","topic":"115-\xd0\xa4\xd0\x97"}'
+    topic_headers, _ = _authorized_headers(cert, key, "POST", REQUEST_PATH, duplicate_topic)
+    topic_response = client.post(REQUEST_PATH, content=duplicate_topic, headers=topic_headers)
+    assert topic_response.status_code == 422
+    assert topic_response.headers["Cache-Control"] == "no-store"
+
+    with Session(engine) as session:
+        assert session.query(models.AgentRequest).count() == 0

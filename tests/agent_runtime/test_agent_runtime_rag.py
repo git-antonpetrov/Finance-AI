@@ -27,8 +27,22 @@ from src.agent_runtime.privacy import PrivacyEngine
 from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
 from src.common.wire.connector import canonical_json
 from tests.agent_runtime.test_agent_runtime_knowledge import OfflineGateway
-from src.agent_runtime.agents.knowledge.rag.reporting import RagReportingClient
-from src.common.wire.rag import receipt_payload, request_payload, response_receipt
+from src.agent_runtime.agents.knowledge.graph import KnowledgeAgent
+from src.agent_runtime.agents.knowledge.models import Plan
+from src.agent_runtime.agents.knowledge.rag.reporting import (
+    PendingKnowledgeGapStore,
+    RagReportingClient,
+    reset_default_gap_store,
+)
+from src.common.wire.rag import (
+    GAP_PROTOCOL_VERSION,
+    GAP_REQUEST_PATH,
+    REPORT_SUBGRAPHS,
+    REQUEST_PATH,
+    receipt_payload,
+    request_payload,
+    response_receipt,
+)
 
 _ORIGIN = "https://rag.example.test:8443"
 _TLS_ENV = (
@@ -267,21 +281,32 @@ def _json_reply(request: httpx.Request, key: rsa.RSAPrivateKey, payload: object)
 
 
 def _client(
-    client_key: rsa.RSAPrivateKey, receipt_key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey, origin: str = _ORIGIN
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey,
+    origin: str = _ORIGIN,
+    *,
+    gap_store: PendingKnowledgeGapStore | None = None,
 ) -> RagReportingClient:
     """Создаёт клиент TLS с временными ключами подписи тестового сервиса."""
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.minimum_version = ssl.TLSVersion.TLSv1_3
     certificate = _issue_certificate(receipt_key, "receipt-server")
-    return RagReportingClient(origin, tls, client_key=client_key, server_certificate=certificate)
+    return RagReportingClient(
+        origin, tls, client_key=client_key, server_certificate=certificate, gap_store=gap_store
+    )
 
 
-def test_cli_uses_signed_catalog_for_search_and_portions(monkeypatch, capsys) -> None:
-    """Один и тот же владелец запрашивает поиск и дочитывает подтверждённую редакцию."""
+def test_cli_uses_signed_catalog_for_search_and_portions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Требует контекст задачи для поиска и позволяет владельцу дочитывать подтверждённую редакцию."""
+    from tests.agent_runtime.test_agent_runtime import _seed_entitlement_and_job
 
+    db_path = tmp_path / "runtime.db"
     gateway = OfflineGateway()
     model = Model()
     # Поиск через каталог не требует сертификатов канала отчётности.
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
     monkeypatch.setenv("AGENT_RUNTIME_RAG_PROVIDER", "disabled")
     monkeypatch.setenv("VERTEX_PROJECT", "demo-project")
     monkeypatch.setenv("MAIN_MODEL_NAME", "vertex_ai/gemini-4-neon")
@@ -289,12 +314,32 @@ def test_cli_uses_signed_catalog_for_search_and_portions(monkeypatch, capsys) ->
     monkeypatch.setattr(cli, "_read_message", lambda: "Найди инструкцию, моя почта user@example.test")
     monkeypatch.setattr(execution, "VertexModel", lambda config: model)
     monkeypatch.setattr(execution.ExternalGateway, "from_env", lambda: gateway)
-    assert cli.main() == 0
-    result = json.loads(capsys.readouterr().out)
+
+    job_context = _seed_entitlement_and_job(db_path, "owner", tier="Free", version=1)
+
+    # Прямой CLI без подтверждённого контекста задачи отклоняется до обращения к модели и каталогу.
+    assert cli.main() == 2
+    captured = capsys.readouterr()
+    assert "контекст задачи" in captured.err
+    assert model.messages == []
+    assert gateway.calls == []
+
+    # Поиск с подтверждённым контекстом задачи выполняет поиск по подписанному каталогу без утечки ПДн.
+    result = execution.execute(
+        client_id="owner",
+        thread_id="rag-catalog-thread",
+        message="Найди инструкцию, моя почта user@example.test",
+        approved=None,
+        operation_id=None,
+        draft_hash=None,
+        job_context=job_context,
+    )
     assert result["status"] == "rag_results" and result["knowledge_data"]["sufficient"]
     assert len(model.messages) == 1
     assert len(gateway.queries) == 1 and "инструкцию" in gateway.queries[0]
     assert "@" not in gateway.queries[0] and "[" not in gateway.queries[0]
+
+    # Дочитывание подтверждённой редакции источника через CLI доступно тому же владельцу.
     monkeypatch.setattr(sys, "argv", ["agent_runtime", "--client-id", "owner", "--rag-source", "7", "v1"])
     assert cli.main() == 0
     assert json.loads(capsys.readouterr().out) == {"text": "Срок составляет неделю."}
@@ -525,18 +570,318 @@ def test_http_missing_law_forwards_only_fixed_topic(
     client_key: rsa.RSAPrivateKey,
     receipt_key: rsa.RSAPrivateKey,
 ) -> None:
-    """Отделяет отсутствие результатов от заявки с ограниченным набором полей."""
+    """Отделяет фиксированные законы на ``REQUEST_PATH`` от обезличенных пробелов на ``GAP_REQUEST_PATH``."""
     topics = []
+    gaps = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         """Проверяет подлинность и отсутствие исходного запроса в заявке."""
         _assert_request_signature(request, client_key)
-        assert request.url.path == "/api/v1/rag/requests"
-        topics.append(json.loads(request.content))
+        if request.url.path == REQUEST_PATH:
+            topics.append(json.loads(request.content))
+        elif request.url.path == GAP_REQUEST_PATH:
+            gaps.append(json.loads(request.content))
+        else:
+            pytest.fail(f"Неожиданный путь запроса: {request.url.path}")
         return _json_reply(request, receipt_key, {"ok": True})
 
     _mock_http_client(monkeypatch, handle)
-    client = _client(client_key, receipt_key)
+    client = _client(client_key, receipt_key, gap_store=PendingKnowledgeGapStore())
     client.suggest_topic("Найди opalquartz 115-ФЗ, [EMAIL_1]")
     client.suggest_topic("Найди opalquartz 1115-ФЗ")
     assert topics == [{"topic": "115-ФЗ"}]
+    assert gaps == [
+        {
+            "version": GAP_PROTOCOL_VERSION,
+            "category": "general_finance",
+            "source": "knowledge",
+            "reason_code": "rag.empty",
+        }
+    ]
+
+
+def test_suggest_topic_sends_sanitized_gap_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+) -> None:
+    """Отправляет обезличенный пробел один раз без ПДн и дедуплицирует повторы локально."""
+    sent: list[tuple[str, bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Проверяет подпись и собирает отправленные тела."""
+        _assert_request_signature(request, client_key)
+        sent.append((request.url.path, request.content))
+        return _json_reply(request, receipt_key, {"ok": True, "deduplicated": False})
+
+    _mock_http_client(monkeypatch, handle)
+    gap_store = PendingKnowledgeGapStore()
+    client = _client(client_key, receipt_key, gap_store=gap_store)
+
+    client.suggest_topic(
+        "Тариф и комиссия по карте 4276 1234 5678 9012, Иван Петров, +7 999 123-45-67, user@example.test"
+    )
+    client.suggest_topic("Какая комиссия за перевод СБП по карте 5536 9137 0000 1111")
+
+    assert len(sent) == 1
+    path, raw_body = sent[0]
+    assert path == GAP_REQUEST_PATH
+    assert len(raw_body) <= 512
+    assert json.loads(raw_body) == {
+        "version": GAP_PROTOCOL_VERSION,
+        "category": "banking_tariff",
+        "source": "knowledge",
+        "reason_code": "rag.empty",
+    }
+    body_text = raw_body.decode("utf-8")
+    for leaked in ("4276", "9012", "Иван", "Петров", "999", "user@example.test", "комиссия", "СБП"):
+        assert leaked not in body_text
+
+    records = gap_store.list_pending_gaps()
+    assert len(records) == 1
+    assert records[0]["category"] == "banking_tariff"
+    assert records[0]["occurrence_count"] == 2
+
+
+@pytest.mark.parametrize("failure_mode", ["http_503", "network_error"])
+def test_suggest_topic_preserves_local_gap_when_rag_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+    failure_mode: str,
+) -> None:
+    """Сохраняет локальный зашифрованный пробел и не роняет рантайм при недоступности RAG."""
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Имитирует отказ 503 или сетевую ошибку."""
+        nonlocal attempts
+        attempts += 1
+        if failure_mode == "network_error":
+            raise httpx.ConnectError("rag unavailable", request=request)
+        body = b'{"detail":"unavailable"}'
+        headers = {
+            "content-type": "application/json",
+            "x-server-signature": _receipt_signature(request, receipt_key, 503, body),
+        }
+        return httpx.Response(503, headers=headers, stream=httpx.ByteStream(body))
+
+    _mock_http_client(monkeypatch, handle)
+    gap_store = PendingKnowledgeGapStore()
+    client = _client(client_key, receipt_key, gap_store=gap_store)
+
+    client.suggest_topic("Какой налог НДФЛ платит клиент ivan@example.test")
+
+    assert attempts == 1
+    records = gap_store.list_pending_gaps()
+    assert len(records) == 1
+    assert records[0]["category"] == "tax_reporting"
+    assert records[0]["status"] == "pending"
+    raw_encrypted = gap_store.raw_encrypted_records()
+    assert len(raw_encrypted) == 1
+    assert "ivan@example.test" not in next(iter(raw_encrypted.values()))
+
+
+@pytest.mark.parametrize(
+    ("category", "source", "reason_code"),
+    [
+        ("unknown_category", "knowledge", "rag.empty"),
+        ("banking_tariff", "unknown_source", "rag.empty"),
+        ("banking_tariff", "knowledge", "rag.unknown"),
+    ],
+)
+def test_report_knowledge_gap_rejects_invalid_fields_before_network(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+    category: str,
+    source: str,
+    reason_code: str,
+) -> None:
+    """Отклоняет недопустимые значения категории, источника и причины до сетевого вызова."""
+    _mock_http_client(monkeypatch, lambda request: pytest.fail("Неожиданный запрос"))
+    client = _client(client_key, receipt_key, gap_store=PendingKnowledgeGapStore())
+
+    with pytest.raises(ValueError):
+        client.report_knowledge_gap(category, source=source, reason_code=reason_code)
+
+
+def test_report_sends_only_six_subgraph_aggregates(
+    monkeypatch: pytest.MonkeyPatch, client_key: rsa.RSAPrivateKey, receipt_key: rsa.RSAPrivateKey
+) -> None:
+    """Проверяет подпись и отсутствие пользовательских полей на обоих уровнях отчёта."""
+    totals = dict(processed=2, errors=1, average_ms=12.5)
+    routes = [dict(name=name, **totals) for name in REPORT_SUBGRAPHS]
+    expected = dict(
+        started_at="2026-01-01T00:00:00+00:00", healthy=True, authorized_api=True,
+        active_dialogs=1, running=1, queued=0, subgraphs=routes, **totals,
+    )
+    private = dict(owner_id="private", grant="private", individual_quota=4, email="private")
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Проверяет подпись фактически отправленных байтов."""
+        _assert_request_signature(request, client_key)
+        sent.append(json.loads(request.content))
+        return _json_reply(request, receipt_key, {})
+
+    _mock_http_client(monkeypatch, handle)
+    metrics = dict(expected, **private)
+    metrics["subgraphs"] = [dict(route, **private) for route in routes] + [dict(name="unknown", **totals)]
+    _client(client_key, receipt_key).report(metrics)
+    assert sent == [expected]
+
+
+def test_report_rejects_oversized_body(
+    monkeypatch: pytest.MonkeyPatch, client_key: rsa.RSAPrivateKey, receipt_key: rsa.RSAPrivateKey
+) -> None:
+    """Проверяет отказ до сетевого запроса при превышении лимита тела отчёта."""
+    _mock_http_client(monkeypatch, lambda request: pytest.fail("Неожиданный запрос"))
+    with pytest.raises(ValueError, match="4096"):
+        _client(client_key, receipt_key).report({"subgraphs": [{"name": "strategies"}] * 200})
+
+
+def test_knowledge_agent_lookup_forwards_gap_once_and_counts_without_double_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+) -> None:
+    """При общем default gap_store отправляет пробел один раз, считает 2 повтора и отдельно шлёт закон."""
+    sent_topics: list[dict[str, object]] = []
+    sent_gaps: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Проверяет подпись и разделяет заявки на законы и структурированные пробелы."""
+        _assert_request_signature(request, client_key)
+        if request.url.path == REQUEST_PATH:
+            sent_topics.append(json.loads(request.content))
+        elif request.url.path == GAP_REQUEST_PATH:
+            sent_gaps.append(json.loads(request.content))
+        else:
+            pytest.fail(f"Неожиданный путь запроса: {request.url.path}")
+        return _json_reply(request, receipt_key, {"ok": True})
+
+    _mock_http_client(monkeypatch, handle)
+    shared_store = reset_default_gap_store()
+    try:
+        reporting = _client(client_key, receipt_key)
+        gateway = SearchGateway(())
+        agent = KnowledgeAgent(gateway, gateway.owner, suggest_topic=reporting.suggest_topic)
+        assert agent.gap_store is shared_store
+        assert reporting._gap_store is shared_store
+
+        plan = Plan(reading="rag_read", refinement="")
+        agent._lookup({"query": "Какая комиссия за перевод СБП по карте?", "plan": plan}, "rag")
+        agent._lookup({"query": "Тариф и лимит кэшбэк по банковской карте", "plan": plan}, "rag")
+        agent._lookup({"query": "Что говорит 115-ФЗ о проверке операций?", "plan": plan}, "rag")
+
+        assert sent_gaps == [
+            {
+                "version": GAP_PROTOCOL_VERSION,
+                "category": "banking_tariff",
+                "source": "knowledge",
+                "reason_code": "rag.empty",
+            }
+        ]
+        assert sent_topics == [{"topic": "115-ФЗ"}]
+        owner_records = shared_store.list_pending_gaps(owner_scope=gateway.owner)
+        assert len(owner_records) == 1
+        assert owner_records[0]["category"] == "banking_tariff"
+        assert owner_records[0]["occurrence_count"] == 2
+        assert shared_store.list_pending_gaps(owner_scope="shared") == []
+    finally:
+        reset_default_gap_store()
+
+
+@pytest.mark.parametrize("failure_mode", ["http_503", "network_error"])
+def test_suggest_topic_retries_after_transient_rag_outage_then_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+    failure_mode: str,
+) -> None:
+    """После временного сбоя RAG повторяет доставку пробела на 2-м появлении и не шлёт повторно на 3-м."""
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Возвращает сбой на первой попытке и подтверждает доставку со второй."""
+        nonlocal attempts
+        attempts += 1
+        _assert_request_signature(request, client_key)
+        assert request.url.path == GAP_REQUEST_PATH
+        if attempts == 1:
+            if failure_mode == "network_error":
+                raise httpx.ConnectError("transient outage", request=request)
+            body = b'{"detail":"unavailable"}'
+            headers = {
+                "content-type": "application/json",
+                "x-server-signature": _receipt_signature(request, receipt_key, 503, body),
+            }
+            return httpx.Response(503, headers=headers, stream=httpx.ByteStream(body))
+        return _json_reply(request, receipt_key, {"ok": True})
+
+    _mock_http_client(monkeypatch, handle)
+    gap_store = PendingKnowledgeGapStore()
+    client = _client(client_key, receipt_key, gap_store=gap_store)
+
+    client.suggest_topic("Какая комиссия за перевод СБП по карте?")
+    assert attempts == 1
+    assert gap_store.list_pending_gaps()[0]["delivered"] is False
+
+    client.suggest_topic("Тариф и лимит кэшбэк по банковской карте")
+    assert attempts == 2
+    assert gap_store.list_pending_gaps()[0]["delivered"] is True
+    assert gap_store.list_pending_gaps()[0]["occurrence_count"] == 2
+
+    client.suggest_topic("Комиссия банка за перевод по карте")
+    assert attempts == 2
+    assert gap_store.list_pending_gaps()[0]["delivered"] is True
+    assert gap_store.list_pending_gaps()[0]["occurrence_count"] == 3
+
+
+def test_knowledge_agent_lookup_retries_gap_after_transient_rag_outage(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+) -> None:
+    """KnowledgeAgent._lookup повторяет доставку пробела после временного сбоя 503 и прекращает после успеха."""
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Возвращает 503 на первой попытке и 200 на второй."""
+        nonlocal attempts
+        attempts += 1
+        _assert_request_signature(request, client_key)
+        assert request.url.path == GAP_REQUEST_PATH
+        if attempts == 1:
+            body = b'{"detail":"unavailable"}'
+            headers = {
+                "content-type": "application/json",
+                "x-server-signature": _receipt_signature(request, receipt_key, 503, body),
+            }
+            return httpx.Response(503, headers=headers, stream=httpx.ByteStream(body))
+        return _json_reply(request, receipt_key, {"ok": True})
+
+    _mock_http_client(monkeypatch, handle)
+    shared_store = reset_default_gap_store()
+    try:
+        reporting = _client(client_key, receipt_key)
+        gateway = SearchGateway(())
+        agent = KnowledgeAgent(gateway, gateway.owner, suggest_topic=reporting.suggest_topic)
+        plan = Plan(reading="rag_read", refinement="")
+
+        agent._lookup({"query": "Какая комиссия за перевод СБП по карте?", "plan": plan}, "rag")
+        assert attempts == 1
+        assert shared_store.list_pending_gaps(owner_scope=gateway.owner)[0]["delivered"] is False
+
+        agent._lookup({"query": "Тариф и лимит кэшбэк по банковской карте", "plan": plan}, "rag")
+        assert attempts == 2
+        records = shared_store.list_pending_gaps(owner_scope=gateway.owner)
+        assert records[0]["delivered"] is True
+        assert records[0]["occurrence_count"] == 2
+
+        agent._lookup({"query": "Комиссия банка за перевод по карте", "plan": plan}, "rag")
+        assert attempts == 2
+        assert shared_store.list_pending_gaps(owner_scope=gateway.owner)[0]["occurrence_count"] == 3
+    finally:
+        reset_default_gap_store()

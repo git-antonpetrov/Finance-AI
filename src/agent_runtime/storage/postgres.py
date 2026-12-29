@@ -58,7 +58,10 @@ class Connection:
     """Сессия с автокоммитом отдельных запросов и явными границами транзакций."""
 
     def __init__(self, raw: psycopg2.extensions.connection) -> None:
+        """Подготавливает сеанс до проверки доступных миграций."""
         self._raw = raw
+        self.core_available = False
+        self.entitlements_available = False
         raw.autocommit = True
         binary = new_type(
             (17,), "BYTES", lambda value, cur: bytes(psycopg2.BINARY(value, cur)) if value is not None else None
@@ -89,6 +92,30 @@ class Connection:
         except BaseException:
             self.rollback()
             raise
+
+    def lock_limit_bucket(self, client_id: str, grant_id: str, bucket_id: str) -> Row:
+        """Блокирует полномочие и лимит до конца транзакции, в том числе до первого резерва.
+
+        Возвращает идентификатор агента, зашифрованные условия и лимит, срок и отметку отзыва.
+        Для нескольких лимитов требует порядка по возрастанию (client_id, grant_id, bucket_id).
+        Вызывающий код проверяет их и читает резервы после блокировки в той же транзакции.
+        """
+        if not self.core_available or not self.in_transaction:
+            raise OperationalError("Блокировка лимита требует схему версии 3 и открытую транзакцию.")
+        row = self.execute(
+            """
+            SELECT g.agent_id, g.payload AS grant_payload, g.valid_from, g.expires_at, g.revoked_at,
+                   b.payload AS bucket_payload
+            FROM authority_grants AS g
+            JOIN limit_buckets AS b USING (client_id, grant_id)
+            WHERE g.client_id = %s AND g.grant_id = %s AND b.bucket_id = %s
+            FOR UPDATE OF g, b
+            """,
+            (client_id, grant_id, bucket_id),
+        ).fetchone()
+        if row is None:
+            raise OperationalError("Лимит для указанного полномочия не найден.")
+        return row
 
     def commit(self) -> None:
         """Фиксирует явную транзакцию."""
@@ -146,12 +173,25 @@ def _check_legacy(db: Connection) -> None:
         raise OperationalError("Требуется перенос предыдущего состояния рантайма.")
 
 
-def open_postgres(state: str | Path = "runtime", *, for_import: bool = False) -> Connection:
-    """Проверяет версию схемы перед доступом к прикладным данным."""
+def open_postgres(
+    state: str | Path = "runtime",
+    *,
+    for_import: bool = False,
+    require_core: bool = False,
+    require_entitlements: bool = False,
+) -> Connection:
+    """Поддерживает схемы 2–4, открывает функции ядра с версии 3 и настройки с версии 4."""
     db = Connection(_connect(state))
     try:
-        if [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")] != [1, 2]:
+        versions = tuple(row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version"))
+        if versions not in ((1, 2), (1, 2, 3), (1, 2, 3, 4)):
             raise OperationalError("Несовместимая версия схемы PostgreSQL рантайма.")
+        db.core_available = 3 in versions
+        db.entitlements_available = 4 in versions
+        if require_core and not db.core_available:
+            raise OperationalError("Для новых функций ядра требуется версия схемы 3.")
+        if require_entitlements and not db.entitlements_available:
+            raise OperationalError("Для настроек и квот требуется версия схемы 4.")
         if not for_import:
             _check_legacy(db)
         return db

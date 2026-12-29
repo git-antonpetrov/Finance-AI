@@ -16,10 +16,13 @@ import uvicorn
 from src.common.wire.connector import (
     KINDS,
     MAX_WIRE_BYTES,
+    DelegationVerifier,
     VerifiedCatalog,
     WireRequest,
+    WireRequestV2,
     WireResult,
     decode_json,
+    parse_request,
     validate_payload,
     verify_catalog,
     verify_request,
@@ -41,7 +44,7 @@ def read_catalog(path: Path, kind: str, key: str) -> tuple[bytes, VerifiedCatalo
         raise HTTPException(503, "invalid_catalog") from None
 
 
-async def parse_call(request: Request) -> WireRequest:
+async def parse_call(request: Request) -> WireRequest | WireRequestV2:
     """Ограничивает размер до разбора и не возвращает входные данные при отказе."""
     raw = bytearray()
     async for chunk in request.stream():
@@ -49,17 +52,36 @@ async def parse_call(request: Request) -> WireRequest:
             raise HTTPException(413, "payload_too_large")
         raw.extend(chunk)
     try:
-        return WireRequest.model_validate(decode_json(bytes(raw)))
+        return parse_request(decode_json(bytes(raw)))
     except ValueError:
         raise HTTPException(422, "invalid_request") from None
 
 
-def create_app(kind: str, key: str, catalog: Path, drivers: Path, origin_setting: str = "") -> FastAPI:
+def create_app(
+    kind: str, key: str, catalog: Path, drivers: Path, origin_setting: str = "",
+    *, verifier: DelegationVerifier | None = None,
+) -> FastAPI:
     """Настраивает изолированный сервис одного типа с отдельным ключом доверия к каталогу."""
-    if kind not in KINDS or len(base64.b64decode(key, validate=True)) != 32:
+    catalog_key = base64.b64decode(key, validate=True)
+    if kind not in KINDS or len(catalog_key) != 32:
         raise ValueError("Требуются тип коннектора и открытый ключ Ed25519.")
+    if verifier is not None and base64.b64decode(verifier.issuer_key, validate=True) == catalog_key:
+        raise ValueError("Для каталога и делегирования необходимы разные ключи.")
     origins = browser_origins(origin_setting) if kind == "browser" else {}
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    accepted: VerifiedCatalog | None = None
+
+    def current_catalog() -> tuple[bytes, VerifiedCatalog]:
+        """Исключает откат протокола и ревизии между запросами в одном процессе."""
+        nonlocal accepted
+        raw, snapshot = read_catalog(catalog, kind, key)
+        if accepted is not None:
+            try:
+                snapshot.check_successor(accepted)
+            except ValueError:
+                raise HTTPException(503, "invalid_catalog") from None
+        accepted = snapshot
+        return raw, snapshot
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -69,13 +91,13 @@ def create_app(kind: str, key: str, catalog: Path, drivers: Path, origin_setting
     @app.get("/v1/list_tools")
     async def list_tools() -> Response:
         """Возвращает оригинал подписанного снимка, включая пустой каталог отзыва."""
-        raw, _ = read_catalog(catalog, kind, key)
+        raw, _ = current_catalog()
         return Response(raw, media_type="application/json")
 
     @app.get("/v1/describe_tool/{tool_id}")
     async def describe_tool(tool_id: str) -> dict:
         """Показывает описание актуального инструмента и отпечаток опубликованного каталога."""
-        _, verified = read_catalog(catalog, kind, key)
+        _, verified = current_catalog()
         for tool in verified.catalog.tools:
             if tool.tool_id == tool_id and tool.enabled:
                 return {"tool": tool.model_dump(), "digest": verified.digest}
@@ -85,14 +107,15 @@ def create_app(kind: str, key: str, catalog: Path, drivers: Path, origin_setting
     async def dispatch(method: str, request: Request) -> WireResult:
         """Повторно проверяет полномочия по свежему каталогу перед единственной попыткой вызова."""
         call = await parse_call(request)
-        _, verified = read_catalog(catalog, kind, key)
+        _, verified = current_catalog()
         try:
-            tool = verify_request(verified, call, method)
+            tool = await asyncio.to_thread(verify_request, verified, call, method, verifier=verifier)
+            command = call.driver_request() if isinstance(call, WireRequestV2) else call
         except ValueError:
             raise HTTPException(403, "operation_not_allowed") from None
         try:
             async with asyncio.timeout(12):
-                result = await call_driver(drivers, kind, method, call, origins)
+                result = await call_driver(drivers, kind, method, command, origins)
             if result.status == "succeeded":
                 validate_payload(tool.output_schema, result.data)
             return result
@@ -135,7 +158,7 @@ def main() -> None:
         os.environ["CONNECTOR_KIND"], os.environ["AGENT_RUNTIME_CONNECTOR_KEY"],
         Path(os.environ.get("CONNECTOR_CATALOG", "/app/catalog/catalog.json")),
         Path(os.environ.get("CONNECTOR_DRIVER_DIR", "/app/drivers")),
-        os.environ.get("CONNECTOR_BROWSER_ORIGINS", ""),
+        os.environ.get("CONNECTOR_BROWSER_ORIGINS", ""), verifier=None,
     )
     serve(app, Path(os.environ.get("CONNECTOR_SOCKET", "/app/run/connector.sock")))
 

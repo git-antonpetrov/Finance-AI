@@ -206,6 +206,119 @@ class Cluster:
         """Исполняет штатный GRANT административного сервера от имени владельца таблицы."""
         self.sql(statement)
 
+    def verify_upgrade_rollback(self) -> None:
+        """Создаёт базу версии 2 и проверяет откат при конфликте в конце третьей миграции."""
+        self.sql("CREATE DATABASE runtime_db", OWNER, database=LEGACY_DB, mode="socket")
+        owner = {"user": OWNER, "database": "runtime_db", "mode": "socket"}
+        self.sql(
+            "CREATE SCHEMA conversations; CREATE SCHEMA checkpoints; CREATE SCHEMA jobs; "
+            "CREATE SCHEMA privacy; CREATE SCHEMA operations; CREATE SCHEMA confirmations; "
+            "CREATE SCHEMA connectors; CREATE SCHEMA analytics; CREATE SCHEMA security; "
+            "CREATE TABLE security.schema_migrations (version int PRIMARY KEY)",
+            **owner,
+        )
+        for filename in ("001_initial.sql", "002_domains.sql"):
+            self.sql((ROOT / "src/agent_runtime/storage/migrations" / filename).read_text(encoding="utf-8"), **owner)
+        self.sql(
+            "INSERT INTO security.schema_migrations VALUES (1), (2); "
+            "INSERT INTO operations.thread_owners VALUES ('retained', 'owner', '2026-01-01'); "
+            "CREATE TABLE analytics.usage_records (id int)",
+            **owner,
+        )
+        self.stop()
+        self.start(expected_error='relation "usage_records" already exists')
+        self.stop()
+        # Запускает исходный образ без обёртки, чтобы проверить состояние до повторной миграции.
+        self.start(legacy=True)
+        assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **owner) == "1\n2"
+        assert self.sql("SELECT to_regclass('conversations.memory_entries') IS NULL", **owner) == "t"
+        self.sql("ALTER TABLE analytics.usage_records RENAME TO legacy_usage", **owner)
+
+    def verify_v3_upgrade(self) -> None:
+        """Воспроизводит схему 3 на пустом томе и проверяет откат последней миграции."""
+        owner = {"user": OWNER, "database": "runtime_db", "mode": "socket"}
+        self.sql(
+            "DROP TABLE analytics.consultation_reservations, analytics.consultation_counters, "
+            "operations.entitlement_versions; DROP FUNCTION analytics.check_consultation_transition(); "
+            "DROP FUNCTION analytics.check_consultation_counter(); DELETE FROM security.schema_migrations WHERE version=4; "
+            "CREATE TABLE analytics.consultation_reservations (id int)",
+            **owner,
+        )
+        self.stop()
+        self.start(expected_error='relation "consultation_reservations" already exists')
+        self.stop()
+        self.start(legacy=True)
+        assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **owner) == "1\n2\n3"
+        assert self.sql("SELECT to_regclass('operations.entitlement_versions') IS NULL", **owner) == "t"
+        assert self.sql("SELECT to_regclass('analytics.consultation_counters') IS NULL", **owner) == "t"
+        self.sql("ALTER TABLE analytics.consultation_reservations RENAME TO legacy_consultations", **owner)
+
+    def verify_consultations(self) -> None:
+        """Проверяет переходы квоты под ролью приложения без сохранения тестовых резервов."""
+        runtime = {"user": "runtime_app", "database": "runtime_db"}
+        setup = (
+            "BEGIN; INSERT INTO jobs.scheduled_tasks (client_id, task_id, dedup_key, due_at, payload) "
+            "VALUES ('owner','t','q',now(),decode('50454e433100' || repeat('00', 28), 'hex')); "
+            "INSERT INTO analytics.consultation_counters (client_id, quota_day, reserved, consumed) "
+            "VALUES ('owner',CURRENT_DATE,1,1); "
+        )
+        insert = (
+            "INSERT INTO analytics.consultation_reservations "
+            "(client_id, request_id, fingerprint, task_id, quota_day, fence, status) "
+            "VALUES ('owner','q',decode(repeat('00',32),'hex'),'t',CURRENT_DATE,2,"
+        )
+        self.sql(setup + insert + "'consumed')", **runtime, failure="Invalid initial consultation status")
+        self.sql(
+            setup + "UPDATE analytics.consultation_counters SET consumed=0",
+            **runtime,
+            failure="Invalid consultation counter",
+        )
+        reserved = setup + insert + "'reserved'); "
+        update = "UPDATE analytics.consultation_reservations SET "
+        terminal = reserved + update + "fence=3; " + update + "status='consumed'; "
+        self.sql(terminal + "ROLLBACK", **runtime)
+        for statement in (
+            reserved + update + "fence=1",
+            terminal + update + "fence=4",
+            terminal + update + "status='released'",
+        ):
+            self.sql(statement, **runtime, failure="Invalid consultation transition")
+
+    def verify_reservations(self) -> None:
+        """Проверяет права роли рантайма и неизменность завершённого резерва после перезапуска."""
+        runtime = {"user": "runtime_app", "database": "runtime_db"}
+        payload = "decode('50454e433100' || repeat('00', 28), 'hex')"
+        self.sql(
+            "INSERT INTO operations.authority_grants (client_id, grant_id, agent_id, payload, expires_at) "
+            f"VALUES ('a', 'g', 'bank', {payload}, now() + interval '1 day') ON CONFLICT DO NOTHING; "
+            "INSERT INTO operations.limit_buckets (client_id, grant_id, bucket_id, payload) "
+            f"VALUES ('a', 'g', 'day', {payload}) ON CONFLICT DO NOTHING; "
+            "INSERT INTO operations.limit_reservations "
+            "(client_id, grant_id, bucket_id, reservation_id, idempotency_key, status, payload) "
+            f"VALUES ('a', 'g', 'day', 'r', 'once', 'reserved', {payload}) ON CONFLICT DO NOTHING; "
+            "UPDATE operations.limit_reservations SET status='committed' WHERE status='reserved'",
+            **runtime,
+        )
+        for statement in (
+            "DELETE FROM operations.authority_grants",
+            "DELETE FROM operations.limit_buckets",
+            "DELETE FROM operations.limit_reservations",
+            "TRUNCATE operations.limit_reservations",
+            "UPDATE operations.limit_reservations SET idempotency_key='new'",
+            "UPDATE operations.limit_reservations SET payload=payload",
+            "DELETE FROM operations.decision_records",
+            "UPDATE conversations.plan_versions SET version=2",
+            "DELETE FROM jobs.task_events",
+            "UPDATE analytics.usage_records SET payload=payload",
+        ):
+            self.sql(statement, **runtime, failure="permission denied")
+        self.sql(
+            "UPDATE operations.limit_reservations SET status='released'",
+            **runtime,
+            failure="Недопустимое изменение резерва",
+        )
+        assert self.sql("SELECT status FROM operations.limit_reservations", **runtime) == "committed"
+
     def verify(self) -> None:
         """Проверяет сохранённые данные, последовательности, TLS и границы роли индексатора."""
         assert self.sql("SELECT value FROM system_settings WHERE id=1") == "retained"
@@ -234,7 +347,24 @@ class Cluster:
         for user in ("admin_app", "vector_app", "document_app", "rag_api_app"):
             self.sql("SELECT 1", user, database="runtime_db", failure="rejects connection")
         runtime = {"user": "runtime_app", "database": "runtime_db"}
-        assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **runtime) == "1\n2"
+        self.verify_reservations()
+        self.verify_consultations()
+        self.sql(
+            "BEGIN; INSERT INTO analytics.consultation_counters (client_id, quota_day) VALUES ('owner', CURRENT_DATE); "
+            "SELECT * FROM analytics.consultation_counters FOR UPDATE; "
+            "UPDATE analytics.consultation_counters SET reserved=1, consumed=1; "
+            "SELECT * FROM analytics.consultation_reservations FOR UPDATE; "
+            "UPDATE analytics.consultation_reservations SET fence=fence, status=status; ROLLBACK",
+            **runtime,
+        )
+        assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **runtime) == "1\n2\n3\n4"
+        assert self.sql(
+            "SELECT bool_and(has_table_privilege(tbl, 'SELECT') AND has_table_privilege(tbl, 'INSERT') "
+            "AND NOT has_table_privilege(tbl, 'UPDATE, DELETE, TRUNCATE')) "
+            "FROM (VALUES ('conversations.plan_versions'), ('operations.decision_records'), "
+            "('jobs.task_events'), ('analytics.usage_records'), ('operations.entitlement_versions')) AS records(tbl)",
+            **runtime,
+        ) == "t"
         assert self.sql(
             "SELECT bool_and(has_sequence_privilege(pg_get_serial_sequence(tbl, col), 'UPDATE')) "
             "FROM (VALUES ('operations.bank_operations', 'seq'), ('analytics.analytics_snapshots', 'id')) ids(tbl, col)",
@@ -249,8 +379,13 @@ class Cluster:
             "CREATE TEMP TABLE unwanted(id int)",
             "CREATE SCHEMA unwanted",
             "DELETE FROM security.schema_migrations",
-            "INSERT INTO security.schema_migrations VALUES (3)",
+            "INSERT INTO security.schema_migrations VALUES (5)",
             "DELETE FROM security.sqlite_imports",
+            "UPDATE operations.entitlement_versions SET payload=payload",
+            "UPDATE analytics.consultation_reservations SET fingerprint=fingerprint",
+            "UPDATE analytics.consultation_counters SET quota_day=quota_day",
+            "DELETE FROM analytics.consultation_counters",
+            "DELETE FROM analytics.consultation_reservations",
         ):
             self.sql(statement, **runtime, failure="permission denied")
         self.sql("SELECT 1", OWNER, failure="rejects connection")
@@ -295,6 +430,7 @@ def main() -> None:
                     database="bank_db",
                     mode="socket",
                 )
+                cluster.verify_upgrade_rollback()
                 cluster.stop()
             cluster.start()
             if not legacy:
@@ -303,12 +439,25 @@ def main() -> None:
             asyncio.run(database["grant_vector_access"](cluster))
             asyncio.run(database["grant_rag_api_access"](cluster))
             cluster.verify()
+            if not legacy:
+                cluster.verify_v3_upgrade()
+            cluster.sql(
+                "GRANT TRUNCATE, DELETE, UPDATE (payload) ON operations.limit_reservations TO runtime_app",
+                OWNER,
+                database="runtime_db",
+                mode="socket",
+            )
             cluster.stop()
             cluster.passwords["runtime_app"] = secrets.token_hex(32)
             cluster.passwords["vector_app"] = secrets.token_hex(32)
             cluster.start()
             cluster.verify()
             if legacy:
+                assert cluster.sql(
+                    "SELECT client_id FROM operations.thread_owners WHERE thread_id='retained'",
+                    "runtime_app",
+                    database="runtime_db",
+                ) == "owner"
                 assert (
                     cluster.sql("SELECT rolcanlogin FROM pg_roles WHERE rolname='bank_app'", OWNER, mode="socket")
                     == "f"
@@ -316,11 +465,21 @@ def main() -> None:
                 assert cluster.sql("SELECT id FROM archive", OWNER, database="bank_db", mode="socket") == "42"
                 cluster.sql("SELECT 1", database="bank_db", failure="rejects connection")
             if legacy:
+                cluster.sql(
+                    "DELETE FROM security.schema_migrations WHERE version=3", OWNER, database="runtime_db", mode="socket"
+                )
+                cluster.stop()
+                cluster.start(expected_error="Несовместимая версия схемы runtime_db")
+                cluster.stop()
+                cluster.start(legacy=True)
+                cluster.sql(
+                    "INSERT INTO security.schema_migrations VALUES (3)", OWNER, database="runtime_db", mode="socket"
+                )
                 cluster.sql("CREATE DATABASE financial_agent", OWNER, mode="socket")
                 error = "Проверь исходную и целевую административные базы"
             else:
                 cluster.sql(
-                    "INSERT INTO security.schema_migrations VALUES (3)", OWNER, database="runtime_db", mode="socket"
+                    "INSERT INTO security.schema_migrations VALUES (5)", OWNER, database="runtime_db", mode="socket"
                 )
                 error = "Несовместимая версия схемы runtime_db"
             cluster.stop()

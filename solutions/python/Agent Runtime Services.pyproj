@@ -34,6 +34,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\analytics\engine.py">
       <Link>Agents\Analytics\engine.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\analytics\forecast.py">
+      <Link>Agents\Analytics\forecast.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\analytics\graph.py">
       <Link>Agents\Analytics\graph.py</Link>
     </Compile>
@@ -45,6 +48,12 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\analytics\store.py">
       <Link>Agents\Analytics\store.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\banking\__init__.py">
+      <Link>Agents\Banking\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\banking\graph.py">
+      <Link>Agents\Banking\graph.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\__init__.py">
       <Link>Agents\Digital Ruble\__init__.py</Link>
@@ -61,6 +70,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\dates.py">
       <Link>Agents\Digital Ruble\dates.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\graph.py">
+      <Link>Agents\Digital Ruble\graph.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\models.py">
       <Link>Agents\Digital Ruble\models.py</Link>
     </Compile>
@@ -72,6 +84,12 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\smart_contracts\sandbox.py">
       <Link>Agents\Digital Ruble\Smart Contracts\sandbox.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\investments\__init__.py">
+      <Link>Agents\Investments\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\investments\graph.py">
+      <Link>Agents\Investments\graph.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\knowledge\__init__.py">
       <Link>Agents\Knowledge\__init__.py</Link>
@@ -100,8 +118,20 @@
     <Compile Include="..\..\src\agent_runtime\agents\knowledge\routing.py">
       <Link>Agents\Knowledge\routing.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\strategies\__init__.py">
+      <Link>Agents\Strategies\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\strategies\graph.py">
+      <Link>Agents\Strategies\graph.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\strategies\optimizer.py">
+      <Link>Agents\Strategies\optimizer.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\__init__.py">
       <Link>Agents\Supervisor\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\coordination.py">
+      <Link>Agents\Supervisor\coordination.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\execution.py">
       <Link>Agents\Supervisor\execution.py</Link>
@@ -111,6 +141,12 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\instructions.py">
       <Link>Agents\Supervisor\instructions.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\planning.py">
+      <Link>Agents\Supervisor\planning.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\policy.py">
+      <Link>Agents\Supervisor\policy.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\api\__init__.py">
       <Link>API\__init__.py</Link>
@@ -133,14 +169,26 @@
     <Compile Include="..\..\src\agent_runtime\jobs\__init__.py">
       <Link>Jobs\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\events.py">
+      <Link>Jobs\events.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\proactive.py">
+      <Link>Jobs\proactive.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\jobs\queue.py">
       <Link>Jobs\queue.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\scheduler.py">
+      <Link>Jobs\scheduler.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\jobs\worker.py">
       <Link>Jobs\worker.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\llm\__init__.py">
       <Link>LLM\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\llm\routing.py">
+      <Link>LLM\routing.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\llm\vertex.py">
       <Link>LLM\vertex.py</Link>
@@ -205,8 +253,23 @@
     <Compile Include="..\..\src\agent_runtime\storage\__init__.py">
       <Link>Storage\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\activity.py">
+      <Link>Storage\activity.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\authority.py">
+      <Link>Storage\authority.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\storage\checkpointer.py">
       <Link>Storage\checkpointer.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\entitlements.py">
+      <Link>Storage\entitlements.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\goals.py">
+      <Link>Storage\goals.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\storage\memory.py">
+      <Link>Storage\memory.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\storage\postgres.py">
       <Link>Storage\postgres.py</Link>
@@ -226,17 +289,26 @@
     <Compile Include="..\..\src\agent_runtime\tools\connectors\gateway.py">
       <Link>Tools\Connectors\gateway.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\tools\connectors\reconciliation.py">
+      <Link>Tools\Connectors\reconciliation.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\tools\connectors\runtime.py">
       <Link>Tools\Connectors\runtime.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\tools\connectors\selection.py">
+      <Link>Tools\Connectors\selection.py</Link>
     </Compile>
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Agents\" />
     <Folder Include="Agents\Analytics\" />
+    <Folder Include="Agents\Banking\" />
     <Folder Include="Agents\Digital Ruble\" />
     <Folder Include="Agents\Digital Ruble\Smart Contracts\" />
+    <Folder Include="Agents\Investments\" />
     <Folder Include="Agents\Knowledge\" />
     <Folder Include="Agents\Knowledge\RAG\" />
+    <Folder Include="Agents\Strategies\" />
     <Folder Include="Agents\Supervisor\" />
     <Folder Include="API\" />
     <Folder Include="Enclave\" />

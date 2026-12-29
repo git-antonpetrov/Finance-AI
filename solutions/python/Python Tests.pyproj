@@ -193,17 +193,38 @@
     <Compile Include="..\..\tests\agent_runtime\test_agent_runtime_service.py">
       <Link>Agent Runtime\test_agent_runtime_service.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_authority.py">
+      <Link>Agent Runtime\test_authority.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_closed_loop.py">
+      <Link>Agent Runtime\test_closed_loop.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_digital_contract_authoring.py">
       <Link>Agent Runtime\test_digital_contract_authoring.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_entitlements.py">
+      <Link>Agent Runtime\test_entitlements.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_knowledge_limits.py">
       <Link>Agent Runtime\test_knowledge_limits.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_m1_end_to_end.py">
+      <Link>Agent Runtime\test_m1_end_to_end.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_memory_goals.py">
+      <Link>Agent Runtime\test_memory_goals.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_proactive.py">
+      <Link>Agent Runtime\test_proactive.py</Link>
     </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_runtime_import.py">
       <Link>Agent Runtime\test_runtime_import.py</Link>
     </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_runtime_postgres.py">
       <Link>Agent Runtime\test_runtime_postgres.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_runtime_usage.py">
+      <Link>Agent Runtime\test_runtime_usage.py</Link>
     </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_runtime_vps_contracts.py">
       <Link>Agent Runtime\test_runtime_vps_contracts.py</Link>
@@ -213,6 +234,12 @@
     </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_smart_contract_sandbox.py">
       <Link>Agent Runtime\test_smart_contract_sandbox.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_strategy_scenarios.py">
+      <Link>Agent Runtime\test_strategy_scenarios.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_supervisor_coordination.py">
+      <Link>Agent Runtime\test_supervisor_coordination.py</Link>
     </Compile>
     <Compile Include="..\..\tests\benchmarks\benchmark_privacy.py">
       <Link>Benchmarks\benchmark_privacy.py</Link>

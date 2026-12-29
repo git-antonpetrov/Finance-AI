@@ -1,12 +1,15 @@
 """Предоставляет внутренний HTTP API через Unix-сокет или локальный мост контейнера."""
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
+from datetime import UTC, datetime
 import json
+import math
 import os
 from pathlib import Path
 import socket
+from typing import Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
@@ -15,15 +18,23 @@ from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
 from ..agents.supervisor.execution import execute, install_privacy_log_filter, validate_configuration
-from ..jobs.queue import JobError, Jobs
+from ..agents.supervisor.policy import EvidenceSource, Leg, Operation
+from ..jobs.events import ProviderSignal, publish
+from ..jobs.proactive import DelegatedDispatch
+from ..jobs.scheduler import Scheduler
+from ..jobs.queue import DispatchReconciliationPending, JobError, Jobs
 from ..jobs.worker import GramineWorker
-from ..privacy import PrivacyError, PrivacyKeyError, PrivacyStorageError
+from ..privacy import PrivacyEngine, PrivacyError, PrivacyKeyError, PrivacyPrincipal, PrivacyScope, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
 from .auth import Principal, RequestVerifier
-from ..storage import postgres
+from ..storage import activity, authority, goals, memory, postgres
+from ..storage.entitlements import EntitlementError, Entitlements, save_trusted_entitlements
 from ..shared.models import validate_identifier
 from ..agents.supervisor.graph import MAX_MESSAGE_LENGTH
 from ..shared.transport import API_PORT, HOST, uses_loopback
+from ..tools.connectors.gateway import ExternalGateway
+from ..tools.connectors.runtime import DelegatedCall, DynamicRuntime, ProofIssuer
+from src.common.wire.connector import ExternalToolV2
 
 _MAX_BODY = 64 * 1024
 
@@ -52,8 +63,329 @@ class Receipt(BaseModel):
     status: str
 
 
+class StateRequest(BaseModel):
+    """Ограничивает поля подписанного запроса к состоянию владельца."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Выполняет операцию в рабочем потоке с отдельным соединением."""
+        raise NotImplementedError
+
+
+class IngestEvent(StateRequest, ProviderSignal):
+    """Принимает привязку подключения к субъекту после проверки подписи сервера."""
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Сохраняет событие в одной транзакции с задачей."""
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            return publish(Scheduler(db, postgres.resolve_state_cipher(path)), owner, self)
+
+
+class ListSchedules(StateRequest):
+    """Принимает пустой объект без селектора владельца."""
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Читает только метаданные фоновой очереди субъекта."""
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            return {"schedules": Scheduler(db, postgres.resolve_state_cipher(path)).pending(owner)}
+
+
+class CancelSchedule(StateRequest):
+    """Принимает канонический идентификатор задачи."""
+
+    task_id: str = Field(pattern=r"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Не различает чужие, отсутствующие и завершённые задачи."""
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            return {"cancelled": Scheduler(db, postgres.resolve_state_cipher(path)).cancel(owner, self.task_id)}
+
+
+class EntitlementSync(StateRequest):
+    """Принимает только настройки, заверенные пользовательским сервером."""
+
+    snapshot_id: str = Field(pattern=r"\S")
+    version: int = Field(gt=0, lt=2**63)
+    tier: Literal["Free", "Pro", "Max", "Ultra"]
+    modes: dict[str, Literal["disabled", "manual", "automatic"]]
+    expires_at: str
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Сохраняет актуальную версию и возвращает одинаковую квитанцию при повторе."""
+        expiry = datetime.fromisoformat(self.expires_at)
+        if expiry.utcoffset() is None or any(not action.strip() for action in self.modes):
+            raise ValueError
+        settings = Entitlements(self.snapshot_id, self.version, expiry, self.tier, self.modes)
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db, db:
+            save_trusted_entitlements(db, postgres.resolve_state_cipher(path), owner, settings)
+        return {"snapshot_id": self.snapshot_id, "version": self.version}
+
+
+class AuthorityRequest(StateRequest):
+    """Открывает хранилище только для проверенного субъекта."""
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Требует схему полномочий до чтения и записи."""
+        with closing(postgres.open_postgres(path, require_core=True)) as db:
+            return self.apply(authority.AuthorityStore(db, postgres.resolve_state_cipher(path), owner))
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Передаёт запрос в хранилище владельца."""
+        raise NotImplementedError
+
+
+class IssueGrant(AuthorityRequest, authority.Grant):
+    """Принимает заверенные условия одного полномочия."""
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Возвращает постоянный идентификатор полномочия."""
+        return {"grant_id": store.issue(self.model_dump())}
+
+
+class RevokeGrant(AuthorityRequest):
+    """Ограничивает отзыв одним полномочием."""
+
+    grant_id: authority.Identifier
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Фиксирует отзыв без раскрытия условий."""
+        store.revoke(self.grant_id)
+        return {"revoked": True}
+
+
+class EmergencyStop(AuthorityRequest, authority.Stop):
+    """Принимает отдельную подписанную команду остановки или её снятия."""
+
+    active: bool
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Изменяет только указанный запрет."""
+        store.stop(self.model_dump(exclude={"active"}), active=self.active)
+        return {"stop_id": self.stop_id, "active": self.active}
+
+
+class AuthorityList(AuthorityRequest):
+    """Принимает пустой объект без идентификатора клиента."""
+
+    def apply(self, store: authority.AuthorityStore) -> dict:
+        """Возвращает полномочия и остановки владельца."""
+        return {"records": store.records()}
+
+
+class ActivityList(StateRequest):
+    """Ограничивает размер выборки активности владельца без селектора клиента."""
+
+    limit: int = Field(default=100, ge=1, le=1000)
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Возвращает события, агрегаты, квоту Free и сводку тарифа владельца."""
+        with closing(postgres.open_postgres(path, require_core=True)) as db:
+            log = activity.Activity(db, postgres.resolve_state_cipher(path), owner)
+            return {
+                "events": log.history(self.limit),
+                "aggregates": log.aggregates(self.limit),
+                "quota": log.free_quota(),
+                "entitlements": log.entitlement_summary(),
+            }
+
+
+class GoalList(StateRequest):
+    """Ограничивает выборку целей одной страницей владельца."""
+
+    parent_id: str | None = None
+    status: str | None = None
+    limit: int = Field(default=100, ge=0, le=100)
+    offset: int = Field(default=0, ge=0)
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Вычисляет конфликты внутри возвращаемой выборки."""
+        with goals.PostgresGoalStore(path) as store:
+            records = store.list_goals(owner, **self.model_dump(exclude_unset=True))
+        conflicts = goals.detect_goal_conflicts(records)
+        return {
+            "goals": [record.model_dump(mode="json") for record in records],
+            "conflicts": {key: [item.model_dump(mode="json") for item in items] for key, items in conflicts.items()},
+        }
+
+
+class GoalUpsert(StateRequest):
+    """Различает создание, замену и перенос по ревизии и наличию полей."""
+
+    goal_id: str
+    expected_revision: str | None = None
+    parent_id: str | None = None
+    payload: goals.GoalPayload | None = None
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Сохраняет цель без безусловной перезаписи существующей ревизии."""
+        revision = self.expected_revision
+        payload = self.payload
+        with goals.PostgresGoalStore(path) as store:
+            if payload is None:
+                if revision is None or "parent_id" not in self.model_fields_set:
+                    raise ValueError
+                record = store.reparent_goal(owner, self.goal_id, self.parent_id, expected_revision=revision)
+            else:
+                for target in {item.conflicting_goal_id for item in payload.conflicts}:
+                    if store.get_goal(owner, target) is None:
+                        raise goals.GoalNotFoundError
+                payload = _evaluate_goal(payload)
+                if revision is None:
+                    record = store.create_goal(owner, self.goal_id, payload, parent_id=self.parent_id)
+                else:
+                    parent = self.model_dump(include={"parent_id"}, exclude_unset=True)
+                    record = store.update_goal(owner, self.goal_id, payload, expected_revision=revision, **parent)
+        return record.model_dump(mode="json")
+
+
+def _evaluate_goal(payload: goals.GoalPayload) -> goals.GoalPayload:
+    """Вычисляет прогресс и достижимость на один момент без преобразования сумм во float."""
+    progress = payload.progress
+    if progress.status == goals.GoalStatus.CANCELLED:
+        raise ValueError
+    # Ограничивает размер целых чисел при точном преобразовании Decimal во Fraction.
+    for amount in (progress.current_amount, progress.target_amount):
+        if amount is not None and abs(amount.as_tuple().exponent) > _MAX_BODY:
+            raise ValueError
+    if progress.target_amount is not None and progress.current_amount is not None:
+        progress = goals.calculate_goal_progress(
+            progress.current_amount, progress.target_amount, currency=progress.currency, notes=progress.notes,
+            status=progress.status if "status" in progress.model_fields_set else None, updated_at=progress.updated_at,
+        )
+        payload = payload.model_copy(update={"progress": progress})
+    feasibility = goals.assess_goal_feasibility(payload, as_of=payload.updated_at)
+    return payload.model_copy(update={"feasibility": feasibility})
+
+
+class GoalArchive(StateRequest):
+    """Требует токен конкретной инкарнации цели для архивирования."""
+
+    goal_id: str
+    expected_revision: str
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Сохраняет отменённую цель вместе с историей и связями."""
+        with goals.PostgresGoalStore(path) as store:
+            current = store.get_goal(owner, self.goal_id)
+            if current is None:
+                raise goals.GoalNotFoundError
+            if self.expected_revision != current.revision:
+                raise goals.GoalRevisionConflictError
+            now = datetime.now(UTC)
+            progress = current.payload.progress.model_copy(
+                update={"status": goals.GoalStatus.CANCELLED, "updated_at": now}
+            )
+            payload = current.payload.model_copy(update={"progress": progress, "updated_at": now})
+            record = store.update_goal(owner, self.goal_id, payload, expected_revision=self.expected_revision)
+        return record.model_dump(mode="json")
+
+
+class MemoryRequest(StateRequest):
+    """Требует явную область памяти для каждой операции."""
+
+    scope: str
+    agent_id: str | None = None
+    thread_id: str | None = None
+
+
+class MemoryList(MemoryRequest):
+    """Задаёт фильтр и границы страницы памяти."""
+
+    kinds: list[str] | None = None
+    include_stale: bool = True
+    limit: int = Field(default=50, ge=0, le=100)
+    offset: int = Field(default=0, ge=0)
+    summarize: bool = False
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Возвращает записи и по запросу сводку всей выбранной области на один момент."""
+        filters = self.model_dump(exclude={"limit", "offset", "summarize"})
+        now = datetime.now(UTC)
+        with memory.PostgresMemoryStore(path) as store:
+            records = store.list_memories(owner, **filters, limit=self.limit, offset=self.offset, now=now)
+            result = {"memories": [record.model_dump(mode="json") for record in records]}
+            if self.summarize:
+                result["summary"] = store.summarize_memory(owner, **filters, now=now).model_dump(mode="json")
+        return result
+
+
+class MemoryUpsert(MemoryRequest):
+    """Принимает содержимое, происхождение и необязательный срок жизни записи."""
+
+    memory_id: str | None = None
+    kind: str
+    content: dict
+    provenance: memory.MemoryProvenance
+    ttl_seconds: float | None = None
+    expires_at: str | None = None
+    stale_after: str | None = None
+    summary_text: str | None = None
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Записывает память после проверки владельца указанного источника."""
+        fields = self.model_dump()
+        for key in ("expires_at", "stale_after"):
+            if fields[key] is not None:
+                fields[key] = datetime.fromisoformat(fields[key])
+                if fields[key].utcoffset() is None:
+                    raise ValueError
+        with closing(postgres.open_postgres(path, require_core=True)) as db:
+            source = self.provenance.thread_id
+            if source is not None and not db.execute(
+                "SELECT 1 FROM thread_owners WHERE thread_id=%s AND client_id=%s", (source, owner),
+            ).fetchone():
+                raise memory.MemoryAccessError
+            if self.kind == "pending_task" and self.content.get("goal_id") is not None:
+                target = self.content["goal_id"]
+                if not isinstance(target, str):
+                    raise ValueError
+                if not db.execute(
+                    "SELECT 1 FROM goals WHERE goal_id=%s AND client_id=%s", (target, owner),
+                ).fetchone():
+                    raise goals.GoalNotFoundError
+            with memory.PostgresMemoryStore(path, conn=db) as store:
+                record = store.upsert_memory(owner, **fields)
+        return record.model_dump(mode="json")
+
+
+class MemoryDelete(MemoryRequest):
+    """Удаляет только запись из указанной области владельца."""
+
+    memory_id: str
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Скрывает различие между отсутствующей и недоступной записью."""
+        with memory.PostgresMemoryStore(path) as store:
+            if not store.delete_memory(owner, **self.model_dump()):
+                raise memory.MemoryNotFoundError
+        return {"deleted": True}
+
+
+def _state_endpoint(scope: str, model: type[StateRequest]) -> Callable[[Request], Awaitable[dict]]:
+    """Связывает маршрут с одним полномочием и одной схемой подписанного тела."""
+    async def handle(request: Request) -> dict:
+        """Проверяет подпись до разбора JSON и скрывает значения из исключений."""
+        user, body = await _authorize(request, scope, payload=True)
+        try:
+            command = model.model_validate(_parse(body))
+            return await asyncio.to_thread(command.execute, request.app.state.verifier.path, user.client_id)
+        except (goals.GoalNotFoundError, memory.MemoryAccessError, memory.MemoryNotFoundError):
+            raise HTTPException(404, "not_found") from None
+        except (goals.GoalConflictError, EntitlementError):
+            raise HTTPException(409, "conflict") from None
+        except (ValueError, RecursionError, ArithmeticError, goals.GoalCycleError):
+            pass
+        except (goals.GoalStorageError, memory.MemoryStorageError):
+            raise HTTPException(503, "unavailable") from None
+        # Не сохраняет содержимое ошибки валидации в цепочке исключений HTTP.
+        raise HTTPException(422, "invalid_request")
+
+    return handle
+
+
 def _parse(body: bytes) -> dict:
-    """Разбирает плоский объект UTF-8 без повторённых ключей и неоднозначных полей согласия."""
+    """Разбирает объект UTF-8 без повторённых ключей и неоднозначных полей согласия."""
     def unique(pairs: list[tuple[str, object]]) -> dict:
         """Отклоняет повторённые имена, в том числе с альтернативным экранированием."""
         fields = dict(pairs)
@@ -61,12 +393,23 @@ def _parse(body: bytes) -> dict:
             raise ValueError
         return fields
 
-    return json.loads(body.decode("utf-8"), object_pairs_hook=unique)
+    def finite(value: str) -> float:
+        """Отклоняет нестандартные константы и переполнение экспоненты."""
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError
+        return number
+
+    data = json.loads(body.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+    if not isinstance(data, dict):
+        raise ValueError
+    json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return data
 
 
 async def _read_body(request: Request) -> bytes:
     """Принимает ограниченное тело без кодирования и параметров URL."""
-    if request.scope["query_string"] or request.headers.get("content-encoding"):
+    if request.scope["query_string"] or "content-encoding" in request.headers:
         raise HTTPException(400, "invalid_request")
     size = request.headers.get("content-length")
     if size and (not size.isascii() or not size.isdigit() or len(size) > 6 or int(size) > _MAX_BODY):
@@ -86,6 +429,9 @@ async def _read_body(request: Request) -> bytes:
 async def _authorize(request: Request, scope: str, *, payload: bool = False) -> tuple[Principal, bytes]:
     """Проверяет подпись над исходными байтами до разбора прикладного JSON."""
     body = await _read_body(request)
+    path = request.scope["path"].encode("utf-8")
+    if request.scope.get("raw_path", path) != path:
+        raise HTTPException(401, "invalid_context")
     headers = request.headers.getlist("authorization")
     if len(headers) != 1:
         raise HTTPException(401, "invalid_context")
@@ -116,6 +462,88 @@ async def _report_loop(jobs: Jobs) -> None:
         await asyncio.sleep(30)
 
 
+def _build_delegated_executor(
+    path: str,
+    *,
+    gateway_factory: Callable[[], ExternalGateway | None] = ExternalGateway.from_env,
+    evidence_factory: Callable[[], EvidenceSource | None] | None = None,
+    proof_issuer: ProofIssuer | None = None,
+) -> Callable[[DelegatedDispatch], None]:
+    """Собирает fail-closed исполнитель делегированных поручений для фоновой очереди.
+
+    Без независимого издателя доказательств, источника подтверждений и внешнего шлюза
+    исполнитель отклоняет поручение без обращения к провайдерам (эскалация на ручной разбор).
+    """
+    def execute_dispatch(dispatch: DelegatedDispatch) -> None:
+        """Перепроверяет полномочия владельца и передаёт поручение в DynamicRuntime."""
+        if proof_issuer is None or evidence_factory is None:
+            raise authority.AuthorityError("Делегированное исполнение не настроено.")
+        gateway = gateway_factory()
+        evidence = evidence_factory()
+        if gateway is None or evidence is None:
+            raise authority.AuthorityError("Недоступен внешний шлюз или источник подтверждений.")
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db:
+            cipher = postgres.resolve_state_cipher(path)
+            store = authority.AuthorityStore(db, cipher, dispatch.client_id)
+            grant = store.active(dispatch.grant_id)
+            if (
+                grant.action != dispatch.action
+                or grant.agent_id != dispatch.agent_id
+                or grant.currency != dispatch.currency
+            ):
+                raise authority.AuthorityError("Параметры поручения не соответствуют полномочию.")
+            leg = Leg(
+                action=grant.action,
+                agent_id=grant.agent_id,
+                instrument=grant.instrument,
+                source=grant.source,
+                destination=grant.destination,
+                payee=grant.payee,
+                risk=grant.risk,
+                currency=dispatch.currency,
+                grant_id=grant.grant_id,
+                amount=dispatch.amount,
+                entitlement_version=dispatch.entitlement_version,
+            )
+            operation = Operation(
+                operation_id=dispatch.operation_id,
+                registry_version=store.registry.version,
+                action=grant.action,
+                legs=(leg,),
+            )
+        principal = PrivacyPrincipal(dispatch.client_id, PrivacyScope.DIALOG, f"goal:{dispatch.goal_id}")
+        with PrivacyEngine.for_runtime() as privacy:
+            runtime = DynamicRuntime(gateway, privacy, path)
+            candidates = [
+                candidate
+                for candidate in runtime.available(dispatch.client_id).values()
+                if isinstance(candidate, ExternalToolV2)
+                and candidate.delegated_write is True
+                and candidate.effect == "write"
+                and candidate.provider_id == grant.source.provider
+                and candidate.connection_id == grant.source.connection
+                and runtime.select_delegated_write(principal, candidate) == candidate
+            ]
+            if len(candidates) != 1:
+                raise authority.AuthorityError("Не найден однозначный инструмент делегированной записи.")
+            result = runtime.execute_delegated(
+                DelegatedCall(operation, candidates[0]),
+                principal=principal,
+                evidence=evidence,
+                issue_proof=proof_issuer,
+            )
+        status = result.get("status")
+        if status == "operation_completed":
+            return
+        if status in ("operation_uncertain", "reconciliation_required", "pending"):
+            raise DispatchReconciliationPending(
+                requires_manual_review=not bool(result.get("reconciliation_retryable", False))
+            )
+        raise authority.AuthorityError("Делегированная операция не завершена.")
+
+    return execute_dispatch
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Проверяет конфигурацию и открывает единую очередь. При остановке завершает её работников."""
@@ -127,11 +555,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.verifier = verifier
     if uses_loopback() and verifier.enabled and app.state.worker is None:
         raise RuntimeError("Для очереди Gramine требуется заранее запущенный процесс.")
+    delegated_executor = app.state.delegated_executor or _build_delegated_executor(path)
     # В Gramine один поток владеет каналом постоянного дочернего процесса.
     jobs = Jobs(
         path, execute, key_path=os.environ["AGENT_RUNTIME_JOBS_KEY_FILE"],
         workers=1 if uses_loopback() else 2, enabled=verifier.enabled,
         process=app.state.worker,
+        delegated_executor=delegated_executor,
     )
     app.state.jobs = jobs
     jobs.start()
@@ -147,11 +577,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.worker.close()
 
 
-def _create_app(worker: GramineWorker | None = None) -> FastAPI:
+def _create_app(
+    worker: GramineWorker | None = None,
+    *,
+    delegated_executor: Callable[[DelegatedDispatch], None] | None = None,
+) -> FastAPI:
     """Собирает API без схемы, отладочных страниц и перенаправлений."""
     install_privacy_log_filter()
     app = FastAPI(openapi_url=None, redirect_slashes=False, lifespan=_lifespan)
     app.state.worker = worker
+    app.state.delegated_executor = delegated_executor
 
     @app.exception_handler(JobError)
     async def job_error(request: Request, error: JobError) -> JSONResponse:
@@ -228,6 +663,22 @@ def _create_app(worker: GramineWorker | None = None) -> FastAPI:
         """Отменяет ещё не начатую задачу владельца."""
         user, _ = await _authorize(request, "tasks:cancel")
         return await asyncio.to_thread(request.app.state.jobs.cancel, user.client_id, str(task_id))
+
+    app.post("/v1/events/ingest")(_state_endpoint("events:ingest", IngestEvent))
+    app.post("/v1/schedules/list")(_state_endpoint("schedules:read", ListSchedules))
+    app.post("/v1/schedules/cancel")(_state_endpoint("schedules:cancel", CancelSchedule))
+    app.post("/v1/authority/grants")(_state_endpoint("authority:grant", IssueGrant))
+    app.post("/v1/authority/revoke")(_state_endpoint("authority:revoke", RevokeGrant))
+    app.post("/v1/authority/stop")(_state_endpoint("authority:stop", EmergencyStop))
+    app.post("/v1/authority/list")(_state_endpoint("authority:read", AuthorityList))
+    app.post("/v1/activity/list")(_state_endpoint("activity:read", ActivityList))
+    app.post("/v1/entitlements/sync")(_state_endpoint("entitlements:sync", EntitlementSync))
+    app.post("/v1/goals/list")(_state_endpoint("goals:read", GoalList))
+    app.post("/v1/goals/upsert")(_state_endpoint("goals:write", GoalUpsert))
+    app.post("/v1/goals/archive")(_state_endpoint("goals:archive", GoalArchive))
+    app.post("/v1/memory/list")(_state_endpoint("memory:read", MemoryList))
+    app.post("/v1/memory/upsert")(_state_endpoint("memory:write", MemoryUpsert))
+    app.post("/v1/memory/delete")(_state_endpoint("memory:delete", MemoryDelete))
 
     return app
 

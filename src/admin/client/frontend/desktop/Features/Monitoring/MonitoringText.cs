@@ -26,6 +26,12 @@ internal sealed class MonitoringText(bool english)
     public string Reload => english ? "Refresh" : "Обновить";
     public string Runtime => english ? "Runtime" : "Ядро";
     public string Subgraphs => english ? "Subgraphs" : "Подграфы";
+    public string SubgraphName(string name) => name switch
+    {
+        "rag" => "RAG",
+        "strategies" => english ? "Strategies" : "Стратегии",
+        _ => System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(name)
+    };
     public string Cpu => english ? "Processor" : "Процессор";
     public string Traffic => english ? "Network traffic" : "Сетевой трафик";
     public string Counters => english ? "Interface counters" : "Счётчики интерфейсов";

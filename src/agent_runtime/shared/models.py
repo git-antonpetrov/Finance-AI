@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import Literal
 
-Route = Literal["answer", "clarify", "rag", "bank", "invest", "digital", "analytics"]
+Route = Literal["answer", "clarify", "rag", "bank", "invest", "digital", "analytics", "plan"]
 MAX_MESSAGE_LENGTH = 8192
 
 _MAX_IDENTIFIER_LENGTH = 128

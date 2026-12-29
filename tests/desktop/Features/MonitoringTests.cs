@@ -11,6 +11,22 @@ namespace FinancialAdmin.Desktop.Tests;
 /// <summary>Проверяет обзор состояния соединения, легенду индикаторов и все разделы мониторинга.</summary>
 public sealed class MonitoringTests
 {
+    [Fact]
+    public void RuntimeOverviewDoesNotInventMissingRoutes()
+    {
+        var text = new MonitoringText(false);
+        var report = new MonitoringReports.HomeReport("unavailable", false, null);
+        Assert.False(new RuntimeOverviewViewModel(text, report).HasGraphs);
+
+        string[] names = ["rag", "bank", "invest", "digital", "analytics"];
+        var core = new MonitoringReports.CoreMetrics("2026-06-01T12:00:00Z", true, true,
+            "2026-06-01T10:00:00Z", 0, 0, 0, 0, 0, null,
+            names.Select(name => new MonitoringReports.Subgraph(name, 0, 0, null)).ToArray());
+        var runtime = new RuntimeOverviewViewModel(text, report with { Status = "ok", Core = core });
+        Assert.Equal(new[] { "RAG", "Bank", "Invest", "Digital", "Analytics" },
+            runtime.Graphs.Select(row => row.Title));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -79,7 +95,13 @@ public sealed class MonitoringTests
             await model.RefreshAsync();
             window.UpdateLayout();
             var runtime = Assert.IsType<RuntimeOverviewViewModel>(model.Report);
-            Assert.Contains(runtime.Rows, row => row.Title == "RAG");
+            string strategies = english ? "Strategies" : "Стратегии";
+            Assert.Equal(new[] { "RAG", "Bank", "Invest", "Digital", "Analytics", strategies },
+                runtime.Graphs.Select(row => row.Title));
+            Assert.True(runtime.Graphs[^1].Warning);
+            Assert.Contains("37", runtime.Graphs[^1].Value);
+            Assert.Contains("123", runtime.Graphs[^1].Aside);
+            Assert.Contains(view.GetVisualDescendants().OfType<TextBlock>(), block => block.Text == strategies);
 
             var picker = view.FindControl<ComboBox>("SectionPicker")!;
             picker.SelectedIndex = 1;
@@ -786,7 +808,10 @@ public sealed class MonitoringTests
             string data = path switch
             {
                 "/api/local/monitoring" => """
-                    "core":{"healthy":true,"subgraphs":[{"name":"rag"}]}
+                    "core":{"healthy":true,"subgraphs":[
+                        {"name":"rag"},{"name":"bank"},{"name":"invest"},{"name":"digital"},{"name":"analytics"},
+                        {"name":"strategies","processed":37,"errors":2,"average_ms":123}
+                    ]}
                     """,
                 "/api/local/monitoring/resources" => ResourcesPayload ?? """
                     "available":true,

@@ -14,6 +14,19 @@ REPORT_PATH = "/api/v1/rag/runtime-report"
 REQUEST_PATH = "/api/v1/rag/requests"
 TOPICS = ("115-ФЗ", "152-ФЗ", "161-ФЗ", "353-ФЗ", "395-1", "39-ФЗ", "177-ФЗ", "259-ФЗ")
 SUBGRAPHS = ("rag", "bank", "invest", "digital", "analytics")
+REPORT_SUBGRAPHS = (*SUBGRAPHS, "strategies")
+GAP_REQUEST_PATH = "/api/v1/rag/gap-requests"
+GAP_PROTOCOL_VERSION = "rag-gap-v1"
+GAP_CATEGORIES = (
+    "banking_tariff",
+    "investment_instrument",
+    "digital_ruble_rules",
+    "tax_reporting",
+    "macro_rates",
+    "general_finance",
+)
+GAP_SOURCES = (*REPORT_SUBGRAPHS, "knowledge", "supervisor")
+GAP_REASONS = ("rag.empty", "rag.stale", "rag.unavailable", "rag.missing_source")
 
 
 _PROTOCOL = "rag-read-v1"

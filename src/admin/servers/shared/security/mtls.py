@@ -373,9 +373,9 @@ def rag_client_fingerprint(*, driver: bool = False) -> str:
 
 def verify_rag_client_certificate(request: Request, *, redis_conn: Any) -> dict[str, Any]:
     """Требует проверенный Caddy сертификат, выделенный для чтения корпуса."""
-    from src.common.wire.rag import REPORT_PATH, REQUEST_PATH
+    from src.common.wire.rag import GAP_REQUEST_PATH, REPORT_PATH, REQUEST_PATH
 
-    driver = request.url.path not in (REPORT_PATH, REQUEST_PATH)
+    driver = request.url.path not in (GAP_REQUEST_PATH, REPORT_PATH, REQUEST_PATH)
     fingerprint = rag_client_fingerprint(driver=driver)
     if not fingerprint or fingerprint == rag_client_fingerprint(driver=not driver):
         raise HTTPException(status_code=503, detail="Поиск по базе знаний не настроен")

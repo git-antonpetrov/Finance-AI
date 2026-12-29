@@ -50,7 +50,7 @@ internal sealed class RuntimeOverviewViewModel : ReportRows
             Rows.Add(new($"{text.ActiveDialogs} · {core.ActiveDialogs}", $"{text.Running} {core.Running} · {text.Queued} {core.Queued}",
                 Count(core.Processed, core.Errors, core.AverageMs), core.Errors > 0));
             foreach (var graph in core.Subgraphs ?? [])
-                Graphs.Add(new(graph.Name == "rag" ? "RAG" : System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(graph.Name),
+                Graphs.Add(new(text.SubgraphName(graph.Name),
                     $"{text.Processed}   {graph.Processed}", $"{text.Errors}   {graph.Errors}", graph.Errors > 0,
                     Aside: $"{text.Average}   {Duration(graph.AverageMs)}"));
             Rows.AddRange(Graphs);

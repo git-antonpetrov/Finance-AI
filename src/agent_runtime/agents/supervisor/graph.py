@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 import copy
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC
+from functools import partial
 import json
+from pathlib import Path
 from string import hexdigits
 import threading
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
@@ -48,8 +51,23 @@ from ...shared.models import (
     validate_approval,
     validate_identifier,
 )
+from ...storage import postgres
+from ...storage.authority import AuthorityError, AuthorityStore
 from ...storage.checkpointer import PostgresCheckpointSaver
+from ...storage.entitlements import (
+    ACTIONS,
+    ClaimedJobContext,
+    EntitlementError,
+    Entitlements,
+    QuotaExceeded,
+    current_entitlements,
+    execution_mode,
+    permits_activity,
+    reserve_free_consultation,
+    verify_claimed_job,
+)
 from ...storage.thread_owners import InMemoryThreadOwnerStore, ThreadOwnerStore
+from ..analytics.graph import AnalyticsRuntime
 from ..analytics.models import AnalyticsResult, AnalyticsStatus, sanitize_analytics_text
 from ..knowledge.graph import KnowledgeAgent
 from ..knowledge.models import Mode
@@ -62,13 +80,15 @@ from ..knowledge.routing import (
     requires_check,
     valid_question,
 )
+from .coordination import Coordinator, stopped
 from .instructions import EXTERNAL_INSTRUCTION, SUPERVISOR_INSTRUCTION
+from .planning import Plan
 
 if TYPE_CHECKING:
     from src.common.wire.connector import ExternalTool
 
+    from ...privacy.store import StateCipher
     from ...tools.connectors.runtime import DynamicRuntime
-    from ..analytics.graph import AnalyticsRuntime
 
 MAX_DECISION_LENGTH = 16_384
 MAX_REPLY_LENGTH = 3000
@@ -76,9 +96,14 @@ RECURSION_LIMIT = 24
 
 Status = (
     Literal[
+        "plan_completed",
+        "plan_abstained",
+        "plan_error",
+        "plan_limit",
         "answer",
         "clarify",
         "branch_unavailable",
+        "consultation_quota_exhausted",
         "model_error",
         "privacy_rejected",
         "external_result",
@@ -102,6 +127,141 @@ _BRANCH_NAMES: dict[Route, str] = {
 
 _MODEL_ERROR_MESSAGE = "Не удалось обработать запрос с помощью модели."
 
+_DOMAIN_ACTIONS: dict[str, frozenset[str]] = {
+    "bank": frozenset({"transfer_self", "transfer_third_party", "payment", "balance_distribution"}),
+    "digital": frozenset({"transfer_self", "transfer_third_party", "payment", "balance_distribution"}),
+    "invest": frozenset({"investment"}),
+}
+
+
+def _resolve_write_action(tool_id: str | None, domain: str | None) -> str | None:
+    """Связывает инструмент записи с каноническим действием реестра и его доменом."""
+    if not isinstance(tool_id, str) or not isinstance(domain, str):
+        return None
+    allowed_for_domain = _DOMAIN_ACTIONS.get(domain)
+    if not allowed_for_domain:
+        return None
+    candidate = tool_id.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+    if candidate in ACTIONS.actions and candidate in allowed_for_domain:
+        return candidate
+    return None
+
+
+def _allows_write_action(settings: Entitlements, action: str | None) -> bool:
+    """Проверяет разрешение конкретного канонического действия в действующем снимке тарифа."""
+    if action is None:
+        return False
+    return execution_mode(settings, action) != "disabled"
+
+
+class EntitlementGuard:
+    """Проверяет контекст задачи, тарифные ограничения и резерв бесплатных консультаций в PostgreSQL."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        state_cipher: StateCipher,
+        *,
+        job_context: ClaimedJobContext | None = None,
+    ) -> None:
+        """Связывает проверку прав с хранилищем состояния, шифром и контекстом задачи."""
+        self._db_path = db_path
+        self._state_cipher = state_cipher
+        self._default_context = job_context
+
+    def _resolve_context(
+        self,
+        client_id: str | None,
+        override: ClaimedJobContext | Mapping[str, Any] | None,
+    ) -> ClaimedJobContext:
+        """Требует подтверждённый контекст задачи, совпадающий с владельцем."""
+        raw = override if override is not None else self._default_context
+        if raw is None:
+            raise PermissionError("Требуется подтверждённый контекст задачи.")
+        try:
+            ctx = raw if isinstance(raw, ClaimedJobContext) else ClaimedJobContext.from_wire(raw)
+        except EntitlementError as exc:
+            raise PermissionError("Некорректный контекст задачи.") from exc
+        if client_id is None or ctx.owner != client_id:
+            raise PermissionError("Владелец контекста задачи не совпадает.")
+        return ctx
+
+    def schema_available(self) -> bool:
+        """Проверяет наличие схемы настроек и квот версии 4."""
+        with closing(postgres.open_postgres(self._db_path)) as db:
+            return db.entitlements_available
+
+    def verify_context(
+        self,
+        client_id: str | None,
+        override: ClaimedJobContext | Mapping[str, Any] | None = None,
+    ) -> ClaimedJobContext:
+        """Сверяет аренду и поколение задачи с постоянным состоянием PostgreSQL."""
+        ctx = self._resolve_context(client_id, override)
+        with closing(postgres.open_postgres(self._db_path)) as db:
+            try:
+                verify_claimed_job(db, ctx)
+            except (EntitlementError, postgres.OperationalError) as exc:
+                raise PermissionError("Контекст задачи не подтверждён в хранилище.") from exc
+        return ctx
+
+    def load_entitlements(self, client_id: str) -> tuple[bool, Entitlements | None]:
+        """Возвращает признак доступности схемы v4 и действующий снимок тарифа владельца."""
+        with closing(postgres.open_postgres(self._db_path)) as db:
+            if not db.entitlements_available:
+                return False, None
+            with db:
+                try:
+                    return True, current_entitlements(db, self._state_cipher, client_id)
+                except EntitlementError:
+                    return True, None
+
+    def reserve_consultation(self, ctx: ClaimedJobContext) -> None:
+        """Резервирует бесплатную консультацию в короткой транзакции до обращения к модели."""
+        with closing(postgres.open_postgres(self._db_path, require_entitlements=True)) as db, db:
+            reservation = reserve_free_consultation(db, self._state_cipher, ctx.to_consultation())
+            if not reservation.acquired:
+                raise PermissionError("Повторное использование резерва консультации запрещено.")
+
+    def authorize_write_action(
+        self,
+        client_id: str,
+        tool_id: str | None,
+        domain: str | None,
+        db: postgres.Connection | None = None,
+    ) -> None:
+        """Перепроверяет право на каноническое действие записи под блокировкой владельца в PostgreSQL."""
+        action = _resolve_write_action(tool_id, domain)
+        if action is None:
+            raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+
+        def _check_on(conn: postgres.Connection) -> None:
+            if not conn.entitlements_available:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':entitlements:' || %s, 0))",
+                (client_id,),
+            )
+            try:
+                settings = current_entitlements(conn, self._state_cipher, client_id)
+            except EntitlementError as exc:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.") from exc
+            if not _allows_write_action(settings, action):
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            try:
+                AuthorityStore(conn, self._state_cipher, client_id).check_stops(action=action)
+            except AuthorityError as exc:
+                raise PermissionError("Действие остановлено.") from exc
+
+        if db is not None:
+            _check_on(db)
+            return
+        with closing(postgres.open_postgres(self._db_path)) as conn:
+            if not conn.entitlements_available:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            with conn:
+                _check_on(conn)
+
 
 class SupervisorModel(Protocol):
     """Определяет границу вызова модели с отдельной системной инструкцией."""
@@ -121,6 +281,14 @@ class SupervisorModel(Protocol):
         """
 
 
+class _InvalidDecision(Exception):
+    """Запрещает локальное выполнение при нарушении формата ответа модели."""
+
+
+class _InvalidPlan(Exception):
+    """Отделяет ошибку плана от отказа модели с локальным аналитическим резервом."""
+
+
 class _Decision(BaseModel):
     """Проверяет недоверенный выбор модели и текст для диалоговых маршрутов."""
 
@@ -128,6 +296,7 @@ class _Decision(BaseModel):
 
     route: Route | Literal["external"]
     text: str | None = Field(default=None, min_length=1, max_length=MAX_REPLY_LENGTH)
+    plan: Plan | None = None
     knowledge_mode: Mode | None = None
     knowledge_query: str | None = Field(default=None, min_length=1, max_length=400)
     tool_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -137,6 +306,11 @@ class _Decision(BaseModel):
     @model_validator(mode="after")
     def _validate_dialog_text(self) -> "_Decision":
         """Требует непустой текст для ответа или уточнения."""
+        if self.route == "plan":
+            if self.plan is None or self.model_fields_set != {"route", "plan"}:
+                raise ValueError("Ожидается только план чтения.")
+        elif "plan" in self.model_fields_set:
+            raise ValueError("План не относится к этому маршруту.")
         if self.route in ("answer", "clarify") and self.text is None:
             raise ValueError("Для диалогового маршрута нужен текст.")
         if self.route == "external":
@@ -168,6 +342,10 @@ class SupervisorResult:
     analytics_data: dict[str, Any] | None = None
     external_data: dict[str, Any] | None = None
     knowledge_data: dict[str, Any] | None = None
+    plan_data: dict[str, Any] | None = None
+    code: str | None = None
+    reset_at: str | None = None
+    requires_manual_review: bool = False
 
 
 class _GraphInput(TypedDict):
@@ -199,10 +377,12 @@ class Supervisor:
         *,
         suggest_topic: Callable[[str], None] | None = None,
         analytics_runtime: AnalyticsRuntime | None = None,
+        local_analytics_runtime: AnalyticsRuntime | None = None,
         dynamic_runtime: DynamicRuntime | None = None,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         thread_owner_store: ThreadOwnerStore | None = None,
         privacy_engine: PrivacyEngine | None = None,
+        entitlement_guard: EntitlementGuard | None = None,
     ) -> None:
         """Компилирует граф с заданной моделью, подграфами, checkpointer и хранилищем владельцев потоков.
 
@@ -214,11 +394,13 @@ class Supervisor:
             checkpointer: Постоянный или оперативный checkpointer LangGraph.
             thread_owner_store: Постоянное или оперативное хранилище владельцев диалоговых потоков.
             privacy_engine: Общий движок защиты ПДн, секретов и привязок или ``None``.
+            entitlement_guard: Проверка контекста задачи, тарифных ограничений и квоты или ``None``.
         """
         self._model = model
         self._analytics = analytics_runtime
         self._dynamic = dynamic_runtime
         self._suggest_topic = suggest_topic
+        self._entitlement_guard = entitlement_guard
         self._checkpointer: BaseCheckpointSaver[Any] = (
             checkpointer
             if checkpointer is not None
@@ -248,6 +430,24 @@ class Supervisor:
             binder_fn = getattr(self._analytics, "bind_privacy_engine", None)
             if callable(binder_fn):
                 binder_fn(self._privacy_engine)
+
+        self._local_analytics: AnalyticsRuntime | None = None
+        if local_analytics_runtime is not None:
+            self._local_analytics = local_analytics_runtime
+            if getattr(self._local_analytics, "_privacy_engine", None) is None:
+                binder_fn = getattr(self._local_analytics, "bind_privacy_engine", None)
+                if callable(binder_fn):
+                    binder_fn(self._privacy_engine)
+        elif self._analytics is not None:
+            if getattr(self._analytics, "_model", None) is None:
+                self._local_analytics = self._analytics
+            elif isinstance(self._analytics, AnalyticsRuntime):
+                self._local_analytics = AnalyticsRuntime(
+                    self._analytics._store,
+                    None,
+                    clock=self._analytics._clock,
+                    privacy_engine=self._privacy_engine,
+                )
 
         self._thread_locks_guard = threading.Lock()
         self._thread_locks: dict[str, tuple[threading.RLock, int]] = {}
@@ -369,6 +569,7 @@ class Supervisor:
         *,
         client_id: str | None = None,
         thread_id: str | None = None,
+        job_context: ClaimedJobContext | Mapping[str, Any] | None = None,
     ) -> SupervisorResult:
         """Запускает обработку сообщения и при необходимости запрашивает подтверждение внешней операции.
 
@@ -376,13 +577,14 @@ class Supervisor:
             message: Пользовательское сообщение UTF-8 длиной до ``MAX_MESSAGE_LENGTH`` символов.
             client_id: Идентификатор клиента из доверенного контекста запуска или ``None``.
             thread_id: Необязательный идентификатор потока диалога.
+            job_context: Подтверждённый контекст захваченной задачи или ``None``.
 
         Возвращает:
             Структурированный результат ``SupervisorResult``.
 
         Вызывает:
             ValueError: Сообщение, клиент или поток имеют недопустимый формат.
-            PermissionError: Указанный поток уже принадлежит другому клиенту.
+            PermissionError: Указанный поток уже принадлежит другому клиенту или отсутствует контекст задачи.
         """
         if not isinstance(message, str) or len(message) > MAX_MESSAGE_LENGTH or not message.strip():
             raise ValueError(f"Введи непустое сообщение длиной до {MAX_MESSAGE_LENGTH} символов.")
@@ -408,7 +610,7 @@ class Supervisor:
                 raise PermissionError("Идентификатор потока принадлежит другому клиенту.")
 
             return Context().run(
-                self._dispatch_message, message, clean_client_id, resolved_thread_id
+                self._dispatch_message, message, clean_client_id, resolved_thread_id, job_context
             )
 
     def _dispatch_message(
@@ -416,6 +618,7 @@ class Supervisor:
         raw_message: str,
         client_id: str | None,
         thread_id: str,
+        job_context: ClaimedJobContext | Mapping[str, Any] | None = None,
     ) -> SupervisorResult:
         """Проверяет секреты и обезличивает ввод до записи в checkpointer и выбора ветки."""
         dialog_principal = self._dialog_principal(client_id, thread_id)
@@ -458,15 +661,102 @@ class Supervisor:
                     if self._analytics is not None and client_id is not None and self._analytics.can_continue(
                         safe_message, client_id=client_id, thread_id=thread_id,
                     ):
-                        result = self._run_analytics(safe_message, client_id=client_id, thread_id=thread_id)
+                        result = self._run_analytics(
+                            safe_message, client_id=client_id, thread_id=thread_id, local_only=True
+                        )
                         return replace(result, knowledge_data=session.evidence) if session else result
 
                     catalog = self._dynamic.available(client_id) if client_id and self._dynamic else {}
-                    summary = self._analytics is not None and self._analytics.matches_multidomain_summary(safe_message)
+                    summary = (
+                        self._analytics.matches_multidomain_summary(safe_message)
+                        if self._analytics is not None
+                        else AnalyticsRuntime.matches_multidomain_summary(safe_message)
+                    )
                     if summary and not any(tool.domain == "analytics" for tool in catalog.values()):
-                        result = self._run_analytics(safe_message, client_id=client_id, thread_id=thread_id)
+                        result = self._run_analytics(
+                            safe_message, client_id=client_id, thread_id=thread_id, local_only=True
+                        )
                         return replace(result, knowledge_data=session.evidence) if session else result
-                    decision = self._get_decision(safe_message, catalog)
+
+                    entitlements: Entitlements | None = None
+                    if self._entitlement_guard is not None:
+                        schema_v4, entitlements = (
+                            self._entitlement_guard.load_entitlements(client_id)
+                            if client_id is not None
+                            else (self._entitlement_guard.schema_available(), None)
+                        )
+                        is_basic_analytics = (
+                            self._analytics.matches_request(safe_message)
+                            if self._analytics is not None
+                            else AnalyticsRuntime.matches_request(safe_message)
+                        )
+                        if is_basic_analytics and (
+                            entitlements is None or not permits_activity(entitlements, "requested_planning")
+                        ):
+                            result = self._run_analytics(
+                                safe_message, client_id=client_id, thread_id=thread_id, local_only=True
+                            )
+                            return replace(result, knowledge_data=session.evidence) if session else result
+                        if not schema_v4:
+                            return SupervisorResult(
+                                status="branch_unavailable",
+                                route=None,
+                                message=(
+                                    "Консультации, платные функции и финансовые операции "
+                                    "недоступны без схемы тарифов."
+                                ),
+                                thread_id=thread_id,
+                            )
+                        claimed = self._entitlement_guard.verify_context(client_id, job_context)
+                        if entitlements is None:
+                            return SupervisorResult(
+                                status="branch_unavailable",
+                                route=None,
+                                message="Настройки тарифа отсутствуют или истекли.",
+                                thread_id=thread_id,
+                            )
+                        if entitlements.tier == "Free":
+                            try:
+                                self._entitlement_guard.reserve_consultation(claimed)
+                            except QuotaExceeded as exc:
+                                return SupervisorResult(
+                                    status="consultation_quota_exhausted",
+                                    route=None,
+                                    message="Лимит бесплатных консультаций исчерпан.",
+                                    thread_id=thread_id,
+                                    code="consultation_quota_exhausted",
+                                    reset_at=exc.reset_at.astimezone(UTC).isoformat(),
+                                )
+                            catalog = {key: tool for key, tool in catalog.items() if tool.effect == "read"}
+
+                    try:
+                        decision = self._get_decision(safe_message, catalog)
+                    except _InvalidDecision:
+                        return SupervisorResult(
+                            thread_id=thread_id, status="model_error", route=None, message=_MODEL_ERROR_MESSAGE,
+                        )
+                    except _InvalidPlan:
+                        return SupervisorResult(thread_id=thread_id, **stopped("plan_error"))
+                    if decision is not None and decision.plan is not None:
+                        if entitlements is not None and not permits_activity(entitlements, "requested_planning"):
+                            return SupervisorResult(
+                                status="branch_unavailable",
+                                route="plan",
+                                message="Планирование по запросу недоступно на текущем тарифе.",
+                                thread_id=thread_id,
+                            )
+                        payload = stopped("plan_abstained")
+                        if client_id is not None:
+                            payload = Coordinator(
+                                decision.plan, message=safe_message, principal=dialog_principal, catalog=catalog,
+                                dynamic=self._dynamic, analytics=self._analytics,
+                                knowledge=partial(self._knowledge, suggest=False),
+                                entitlements=entitlements,
+                            ).run()
+                        self._sync_branch_checkpoint(
+                            thread_id=thread_id, client_id=client_id, result_payload=payload, as_node="reply",
+                        )
+                        return _result_from_payload(payload, thread_id=thread_id)
                     route = decision.route if decision is not None else None
                     evidence = None
                     if decision and route in ("external", "bank", "digital", "invest", "analytics") and (
@@ -497,13 +787,41 @@ class Supervisor:
                                 thread_id=thread_id,
                                 message="Внешний инструмент недоступен.",
                             )
-                        outcome = self._dynamic.run(
-                            tool,
-                            principal=dialog_principal,
-                            arguments=decision.arguments or {},
-                            allowed_tokens=depersonalized.tokens_used,
-                            cancel_operation_id=decision.cancel_operation_id,
-                        )
+                        run_kwargs: dict[str, Any] = {
+                            "principal": dialog_principal,
+                            "arguments": decision.arguments or {},
+                            "allowed_tokens": depersonalized.tokens_used,
+                            "cancel_operation_id": decision.cancel_operation_id,
+                        }
+                        if tool.effect == "write" and self._entitlement_guard is not None:
+                            if client_id is None:
+                                return SupervisorResult(
+                                    status="branch_unavailable",
+                                    route="external",
+                                    thread_id=thread_id,
+                                    message="Финансовое исполнение недоступно на текущем тарифе.",
+                                )
+                            try:
+                                self._entitlement_guard.authorize_write_action(client_id, tool.tool_id, tool.domain)
+                            except PermissionError:
+                                return SupervisorResult(
+                                    status="branch_unavailable",
+                                    route="external",
+                                    thread_id=thread_id,
+                                    message="Финансовое исполнение недоступно на текущем тарифе.",
+                                )
+                            run_kwargs["authorize"] = partial(
+                                self._entitlement_guard.authorize_write_action, client_id
+                            )
+                        try:
+                            outcome = self._dynamic.run(tool, **run_kwargs)
+                        except PermissionError:
+                            return SupervisorResult(
+                                status="branch_unavailable",
+                                route="external",
+                                thread_id=thread_id,
+                                message="Финансовое исполнение недоступно на текущем тарифе.",
+                            )
                         return SupervisorResult(
                             route="external",
                             thread_id=thread_id,
@@ -561,7 +879,7 @@ class Supervisor:
         result_payload: dict[str, Any],
         as_node: str,
     ) -> None:
-        """Синхронизирует состояние checkpointer с итогом выполнения аналитической ветки."""
+        """Сохраняет итог аналитики или плана, не перезаписывая ожидающее подтверждение."""
         if not isinstance(thread_id, str) or not thread_id:
             return
         config = {"configurable": {"thread_id": thread_id}}
@@ -580,10 +898,11 @@ class Supervisor:
         )
 
     def _run_analytics(
-        self, message: str, *, client_id: str | None, thread_id: str
+        self, message: str, *, client_id: str | None, thread_id: str, local_only: bool = False
     ) -> SupervisorResult:
         """Выполняет чтение аналитики и сохраняет итог в checkpointer."""
-        if self._analytics is None:
+        runtime = self._local_analytics if local_only else self._analytics
+        if runtime is None:
             result_payload = _branch_unavailable_output("analytics")["result_payload"]
             if isinstance(result_payload, dict):
                 self._sync_branch_checkpoint(
@@ -617,7 +936,7 @@ class Supervisor:
                 message="Для аналитики нужен доверенный идентификатор клиента.",
                 thread_id=thread_id,
             )
-        outcome = self._analytics.run(message, client_id=client_id, thread_id=thread_id)
+        outcome = runtime.run(message, client_id=client_id, thread_id=thread_id)
         result_payload = _analytics_payload(outcome)
         self._sync_branch_checkpoint(
             thread_id=thread_id,
@@ -635,6 +954,7 @@ class Supervisor:
         approved: bool,
         operation_id: str | None = None,
         draft_hash: str | None = None,
+        job_context: ClaimedJobContext | Mapping[str, Any] | None = None,
     ) -> SupervisorResult:
         """Возобновляет подтверждённую внешнюю операцию, сверяет её статус или возвращает сохранённый итог.
 
@@ -644,13 +964,14 @@ class Supervisor:
             approved: Явное согласие (``True``) или отклонение (``False``) операции.
             operation_id: Контрольный идентификатор подтверждаемой операции.
             draft_hash: Контрольный SHA-256 хэш проекта операции.
+            job_context: Подтверждённый контекст захваченной задачи или ``None``.
 
         Возвращает:
             Структурированный результат ``SupervisorResult``.
 
         Вызывает:
             ValueError: Поток не найден, реквизиты не совпадают или сервис не настроен.
-            PermissionError: Поток или операция принадлежат другому клиенту.
+            PermissionError: Поток или операция принадлежат другому клиенту либо запрещены тарифом.
         """
         validate_approval(approved)
         clean_thread_id = validate_identifier(thread_id, field_name="thread_id")
@@ -658,18 +979,37 @@ class Supervisor:
         clean_op_id = validate_identifier(operation_id, field_name="operation_id") if operation_id is not None else None
         clean_hash = _validate_optional_hash(draft_hash)
 
+        entitlements: Entitlements | None = None
+        if self._entitlement_guard is not None:
+            schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
+            if approved and not schema_v4:
+                raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            if schema_v4:
+                self._entitlement_guard.verify_context(clean_client_id, job_context)
+
         config = {"configurable": {"thread_id": clean_thread_id}}
         with self._acquire_thread_lock(clean_thread_id):
             if self._dynamic is not None and clean_op_id is not None:
                 principal = self._dialog_principal(clean_client_id, clean_thread_id)
-                outcome = self._dynamic.resume(
-                    clean_op_id,
-                    principal=principal,
-                    draft_hash=clean_hash,
-                    approved=approved,
-                )
+                authorize: Callable[[str, str, postgres.Connection], None] | None = None
+                if approved and self._entitlement_guard is not None:
+                    authorize = partial(self._entitlement_guard.authorize_write_action, clean_client_id)
+                resume_kwargs: dict[str, Any] = {
+                    "principal": principal,
+                    "draft_hash": clean_hash,
+                    "approved": approved,
+                }
+                if authorize is not None:
+                    resume_kwargs["authorize"] = authorize
+                outcome = self._dynamic.resume(clean_op_id, **resume_kwargs)
                 if outcome is not None:
                     return SupervisorResult(route="external", thread_id=clean_thread_id, **outcome)
+            if approved and self._entitlement_guard is not None:
+                schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
+                if not schema_v4 or entitlements is None or not any(
+                    _allows_write_action(entitlements, act) for act in ACTIONS.actions
+                ):
+                    raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
 
             snapshot = self._graph.get_state(config)
             if not snapshot.values and snapshot.created_at is None:
@@ -753,7 +1093,7 @@ class Supervisor:
         decision = _TRANSIENT_DECISION.get()
         if decision is None:
             return reset
-        decision_dict = decision.model_dump(mode="json", exclude={"knowledge_query"})
+        decision_dict = decision.model_dump(mode="json", exclude={"knowledge_query", "plan"})
         if isinstance(decision_dict.get("text"), str):
             active_ctx = get_active_privacy_context()
             if active_ctx is not None:
@@ -787,12 +1127,18 @@ class Supervisor:
             else:
                 raw_decision = self._model.generate(SUPERVISOR_INSTRUCTION, message)
             if not isinstance(raw_decision, str) or len(raw_decision) > MAX_DECISION_LENGTH:
-                return None
-            if catalog:
-                return _Decision.model_validate(decode_json(raw_decision.encode("utf-8")))
-            return _Decision.model_validate_json(raw_decision)
-        except (ModelCallError, ValueError):
+                raise _InvalidDecision
+            data = decode_json(raw_decision.encode("utf-8"))
+            try:
+                return _Decision.model_validate(data)
+            except ValueError as error:
+                if data.get("route") == "plan" or "plan" in data:
+                    raise _InvalidPlan from error
+                raise
+        except ModelCallError:
             return None
+        except ValueError as error:
+            raise _InvalidDecision from error
 
     def _next_node(
         self,
@@ -828,12 +1174,13 @@ class Supervisor:
         outcome = self._analytics.run(state["message"], client_id=client_id, thread_id=state["thread_id"])
         return {"result_payload": _analytics_payload(outcome)}
 
-    def _knowledge(self, owner: str | None, query: str, mode: Mode) -> dict | None:
-        """Связывает чтение с текущим владельцем без передачи контекста исполнительного графа."""
+    def _knowledge(self, owner: str | None, query: str, mode: Mode, *, suggest: bool = True) -> dict | None:
+        """Связывает поиск с владельцем и отключает подачу заявок на пополнение базы в плане чтения."""
         if self._dynamic is None or not owner:
             return None
         model = self._model if callable(getattr(self._model, "generate_structured", None)) else None
-        return KnowledgeAgent(self._dynamic.gateway, owner, self._suggest_topic, model=model).run(query, mode)
+        callback = self._suggest_topic if suggest else None
+        return KnowledgeAgent(self._dynamic.gateway, owner, callback, model=model).run(query, mode)
 
     def _search_rag(self, state: _GraphState) -> _GraphOutput:
         """Запрашивает агента знаний и сохраняет проверенные выдержки."""
@@ -947,6 +1294,7 @@ def _result_from_payload(payload: dict[str, Any], *, thread_id: str | None) -> S
         model_text=payload.get("model_text"),
         hits=hits,
         thread_id=thread_id,
+        requires_manual_review=payload.get("requires_manual_review") is True,
         requires_confirmation=bool(payload.get("requires_confirmation", False)),
         confirmation=copy.deepcopy(payload.get("confirmation")),
         bank_data=copy.deepcopy(payload.get("bank_data")),
@@ -955,6 +1303,9 @@ def _result_from_payload(payload: dict[str, Any], *, thread_id: str | None) -> S
         analytics_data=copy.deepcopy(payload.get("analytics_data")),
         external_data=copy.deepcopy(payload.get("external_data")),
         knowledge_data=copy.deepcopy(payload.get("knowledge_data")),
+        plan_data=copy.deepcopy(payload.get("plan_data")),
+        code=payload.get("code"),
+        reset_at=payload.get("reset_at"),
     )
 
 
