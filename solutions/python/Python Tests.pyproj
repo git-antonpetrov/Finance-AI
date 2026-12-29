@@ -208,6 +208,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_memory_goals.py">
       <Link>Agent Runtime\test_memory_goals.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_proactive.py">
+      <Link>Agent Runtime\test_proactive.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_runtime_import.py">
       <Link>Agent Runtime\test_runtime_import.py</Link>
     </Compile>

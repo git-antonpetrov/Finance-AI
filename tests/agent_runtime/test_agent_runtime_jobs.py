@@ -570,3 +570,71 @@ def test_pipe_exchange_exclusive_and_bounded(failure: str) -> None:
         assert answers[0][0] == "interrupted"
         if failure == "partial":
             assert answers[0][1] == "execution_timeout"
+
+@pytest.mark.parametrize("failure", ["lock", "statement", "authority", "missing", "corrupt", "future", "delivered", "schema"])
+def test_background_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Проверяет доступность диалога после ошибки фонового шага на PostgreSQL."""
+    from contextlib import closing
+    from threading import Event
+
+    from src.agent_runtime.jobs import proactive
+    from src.agent_runtime.jobs.events import AgentSignal, publish
+    from src.agent_runtime.jobs.scheduler import Scheduler
+
+    path = tmp_path / "runtime"
+    attempted = Event()
+    original = proactive.checkpoint
+
+    def checkpoint(store, row):
+        """Один раз задерживает запрос до срабатывания ограничения PostgreSQL."""
+        if not attempted.is_set():
+            attempted.set()
+            if failure == "statement":
+                store.db.execute("SELECT pg_sleep(1)")
+        original(store, row)
+
+    monkeypatch.setattr(proactive, "checkpoint", checkpoint)
+    with _running(path, workers=1) as jobs, closing(pg_support.connect(path)) as other:
+        with other:
+            with jobs._condition:
+                with jobs._db:
+                    store = Scheduler(jobs._db, jobs._state_cipher)
+                    signal = AgentSignal(agent_id="bank", event_id="one", topic="balance", value=1)
+                    task = publish(store, "client", signal)["task_id"]
+                    if failure == "missing":
+                        jobs._db.execute("DELETE FROM outbox")
+                    elif failure == "corrupt":
+                        jobs._db.execute("UPDATE scheduled_tasks SET payload=(SELECT payload FROM outbox)")
+                    elif failure == "schema":
+                        key = jobs._db.execute("SELECT dedup_key FROM outbox").fetchone()[0]
+                        payload = store.seal("client", "outbox", key, {"topic": "balance"})
+                        jobs._db.execute("UPDATE outbox SET payload=%s", (payload,))
+                    elif failure == "future":
+                        jobs._db.execute("UPDATE outbox SET available_at=now()+interval '1 hour'")
+                    elif failure == "delivered":
+                        jobs._db.execute("UPDATE outbox SET delivered_at=now()")
+                if failure == "lock":
+                    other.execute("SELECT * FROM outbox FOR UPDATE")
+                elif failure == "authority":
+                    other.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':entitlements:client', 0))")
+            assert attempted.wait(5)
+            thread = jobs.create("client", "create")["thread_id"]
+            request = jobs.submit("client", "request", thread, message="hi")
+            _wait(jobs, request["task_id"], "succeeded")
+            assert jobs.healthy()
+        deadline = time.monotonic() + 5
+        while True:
+            row = other.execute("SELECT status, fence, due_at FROM scheduled_tasks WHERE task_id=%s", (task,)).fetchone()
+            if failure == "future":
+                assert row["status"] == "queued"
+                assert row["due_at"] == other.execute("SELECT available_at FROM outbox").fetchone()[0]
+                break
+            if row["status"] == "failed":
+                # Без тарифа повторный шаг отклоняется штатной проверкой полномочий.
+                if failure in ("lock", "statement", "authority"):
+                    assert row["fence"] >= 2
+                else:
+                    assert row["fence"] == 1
+                break
+            assert jobs.healthy() and time.monotonic() < deadline
+            time.sleep(0.02)

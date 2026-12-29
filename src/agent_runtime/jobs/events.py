@@ -72,7 +72,7 @@ def publish(store: Scheduler, owner: str, signal: ProviderSignal | AgentSignal) 
     )
     event = _key(owner, *source, signal.event_id)
     db = store.db
-    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (event,))
+    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':event:' || %s,0))", (event,))
     saved = db.execute(
         "SELECT task_id,payload FROM task_events WHERE client_id=%s AND event_id=%s", (owner, event)
     ).fetchone()

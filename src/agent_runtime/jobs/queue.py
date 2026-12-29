@@ -2,7 +2,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hmac
 import json
 import os
@@ -23,6 +23,7 @@ from src.common.wire.rag import SUBGRAPHS
 from . import proactive, worker
 from .scheduler import Scheduler
 from ..privacy import sanitize_log_text
+from ..privacy.errors import PrivacyStorageError
 from ..storage import postgres
 from ..storage.entitlements import ClaimedJobContext, Consultation, finalize_consultation
 
@@ -636,6 +637,23 @@ class Jobs:
         """Захватывает один фоновый шаг и сохраняет контрольную точку в той же транзакции."""
         if not self._db.entitlements_available:
             return False
+        self._db.execute("SAVEPOINT background")
+        try:
+            self._db.execute("SET LOCAL lock_timeout='100ms'")
+            self._db.execute("SET LOCAL statement_timeout='250ms'")
+            completed = self._background_step()
+        except (TimeoutError, postgres.OperationalError) as error:
+            if not proactive.is_timeout(error):
+                raise
+            completed = False
+        if not completed:
+            # Восстанавливает обычные тайм-ауты перед чтением интерактивной очереди.
+            self._db.execute("ROLLBACK TO SAVEPOINT background")
+        self._db.execute("RELEASE SAVEPOINT background")
+        return completed
+
+    def _background_step(self) -> bool:
+        """Отделяет сбой одной записи от потери соединения и остановки очереди."""
         store = Scheduler(self._db, self._state_cipher)
         row = self._db.execute(
             """WITH due AS (
@@ -650,9 +668,18 @@ class Jobs:
         ).fetchone()
         if not row:
             return False
-        self._db.execute("SET LOCAL lock_timeout='100ms'")
-        self._db.execute("SET LOCAL statement_timeout='250ms'")
-        proactive.checkpoint(store, row)
+        self._db.execute("SAVEPOINT background_step")
+        try:
+            proactive.checkpoint(store, row)
+        except (TimeoutError, postgres.OperationalError) as error:
+            if not proactive.is_timeout(error):
+                raise
+            self._db.execute("ROLLBACK TO SAVEPOINT background_step")
+            proactive.reschedule(store, row, store.now() + timedelta(seconds=1))
+        except (InvalidTag, PrivacyStorageError, ValueError):
+            self._db.execute("ROLLBACK TO SAVEPOINT background_step")
+            proactive.reschedule(store, row, None)
+        self._db.execute("RELEASE SAVEPOINT background_step")
         self._interactive = 0
         return True
 

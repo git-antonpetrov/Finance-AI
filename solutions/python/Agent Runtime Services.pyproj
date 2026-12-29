@@ -169,8 +169,17 @@
     <Compile Include="..\..\src\agent_runtime\jobs\__init__.py">
       <Link>Jobs\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\events.py">
+      <Link>Jobs\events.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\proactive.py">
+      <Link>Jobs\proactive.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\jobs\queue.py">
       <Link>Jobs\queue.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\scheduler.py">
+      <Link>Jobs\scheduler.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\jobs\worker.py">
       <Link>Jobs\worker.py</Link>

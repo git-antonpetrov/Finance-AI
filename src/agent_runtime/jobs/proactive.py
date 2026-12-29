@@ -1,10 +1,11 @@
 """Оценивает одно наблюдение без вызова модели, инструментов и внешних сервисов."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ..storage import postgres
 from ..storage.authority import AuthorityError, AuthorityStore
 from ..storage.entitlements import EntitlementError, current_entitlements, execution_mode, permits_activity
+from .events import AgentSignal, ProviderSignal
 from .scheduler import Schedule, Scheduler
 
 
@@ -39,6 +40,29 @@ def evaluate(store: Scheduler, owner: str, plan: Schedule, signal: dict | None) 
         return result
 
 
+def is_timeout(error: TimeoutError | postgres.OperationalError) -> bool:
+    """Отличает тайм-аут блокировки или отмену запроса от разрыва соединения."""
+    return isinstance(error, TimeoutError) or error.pgcode in {"55P03", "57014"}
+
+
+def reschedule(store: Scheduler, row: postgres.Row, due: datetime | None) -> None:
+    """Переносит шаг или закрывает повреждённое задание, сохраняя привязку аренды."""
+    owner, task, fence = row["client_id"], row["task_id"], row["fence"]
+    changed = store.db.execute(
+        """UPDATE scheduled_tasks SET status=%s, due_at=%s, lease_owner=NULL, lease_until=NULL
+           WHERE client_id=%s AND task_id=%s AND fence=%s AND status='running'
+           AND lease_owner=%s AND lease_until>%s""",
+        ("queued" if due else "failed", due or row["due_at"], owner, task, fence, row["lease_owner"], store.now()),
+    ).rowcount
+    if changed and due is None:
+        receipt = f"step:{task}:{fence}"
+        payload = store.seal(owner, "task_events", receipt, {"status": "failed"})
+        store.db.execute(
+            "INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)",
+            (owner, receipt, task, fence, payload),
+        )
+
+
 def checkpoint(store: Scheduler, row: postgres.Row) -> None:
     """Завершает арендованный шаг с проверкой поколения и атомарной квитанцией."""
     db = store.db
@@ -47,19 +71,26 @@ def checkpoint(store: Scheduler, row: postgres.Row) -> None:
     signal = None
     if plan.event:
         message = db.execute(
-            """SELECT payload FROM outbox WHERE client_id=%s AND dedup_key=%s AND delivered_at IS NULL
-               AND available_at<=%s FOR UPDATE""",
-            (owner, plan.event, store.now()),
+            """SELECT payload,available_at FROM outbox WHERE client_id=%s AND dedup_key=%s
+               AND delivered_at IS NULL FOR UPDATE""",
+            (owner, plan.event),
         ).fetchone()
         if not message:
             raise ValueError
+        if message["available_at"] > store.now():
+            reschedule(store, row, message["available_at"])
+            return
         signal = store.read(owner, "outbox", plan.event, message[0])
     elif plan.source_task:
         signal = store.latest(owner, plan.source_task)
+    if signal is not None:
+        model = ProviderSignal if isinstance(signal, dict) and "provider" in signal else AgentSignal
+        signal = model.model_validate(signal).model_dump()
     now = store.now()
     try:
         result = evaluate(store, owner, plan, signal)
     except (TimeoutError, postgres.OperationalError):
+        # Хранилище полномочий скрывает код ошибки после отката к своей точке сохранения.
         result = {"status": "retry" if plan.attempts < 3 else "failed"}
     due = None
     if result["status"] == "retry":

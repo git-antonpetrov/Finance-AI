@@ -114,7 +114,9 @@ class Scheduler:
         ).fetchone()
         if row is None:
             return None
-        event = self.read(owner, "scheduled_tasks", source, row[0])["event"]
+        event = Schedule.model_validate(self.read(owner, "scheduled_tasks", source, row[0])).event
+        if not event:
+            raise ValueError
         message = self.db.execute(
             "SELECT payload FROM outbox WHERE client_id=%s AND dedup_key=%s AND delivered_at IS NOT NULL",
             (owner, event),
