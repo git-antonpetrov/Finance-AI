@@ -110,6 +110,10 @@ jobs:
         timeout-minutes: 10
         run: python tests/smoke/smoke_storage.py
 
+      - name: Verify live user server, edge, and Caddy smoke
+        timeout-minutes: 45
+        run: python tests/smoke/smoke_user_server.py
+
       - name: Verify signed dialogs through Gramine, LiteLLM and RAG in Compose
         timeout-minutes: 35
         run: python tests/smoke/smoke_core.py

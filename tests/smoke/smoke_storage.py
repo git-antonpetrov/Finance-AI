@@ -20,6 +20,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DB = "admin_db"
+USER_DB = "user_db"
 LEGACY_DB = "financial_agent"
 OWNER = "bootstrap_test"
 LEGACY_DOCUMENTS = """
@@ -95,7 +96,7 @@ class Cluster:
         stack.callback(docker, "volume", "rm", self.volume)
         self.network = network
         self.certs = certs
-        roles = (OWNER, "admin_app", "vector_app", "document_app", "rag_api_app", "runtime_app")
+        roles = (OWNER, "admin_app", "vector_app", "document_app", "rag_api_app", "runtime_app", "user_app")
         self.passwords = {name: secrets.token_hex(32) for name in roles}
         self.container = ""
         stack.callback(self.stop)
@@ -113,17 +114,19 @@ class Cluster:
             "POSTGRES_USER": OWNER,
             "POSTGRES_DB": LEGACY_DB if legacy else DB,
             "POSTGRES_PASSWORD": self.passwords[OWNER],
+            "USER_API_ENABLED": "true",
+            "USER_DB_PASSWORD": self.passwords["user_app"],
         }
         args = [
             "--network",
             self.network,
-            "--add-host",
-            "postgres-db:127.0.0.1",
             "-v",
             f"{self.volume}:/var/lib/postgresql/data",
         ]
         if self.network != "none":
             args.extend(["--network-alias", "postgres-db"])
+        else:
+            args.extend(["--add-host", "postgres-db:127.0.0.1"])
         command = []
         if not legacy:
             env.update(
@@ -391,12 +394,42 @@ class Cluster:
         self.sql("SELECT 1", OWNER, failure="rejects connection")
         self.sql("SELECT 1", mode="disable", failure="rejects connection")
         self.sql("SELECT 1", database="postgres", failure="rejects connection")
+        self.verify_user_storage()
         self.sql("SELECT file_limit FROM document_registry.worker_settings", "vector_app")
         for statement in (
             "SELECT * FROM public.system_settings",
             "CREATE TABLE public.unwanted(id int)",
         ):
             self.sql(statement, "vector_app", failure="permission denied")
+
+    def verify_user_storage(self) -> None:
+        """Проверяет отдельную user_db, её права и сохранение состояния."""
+        assert self.sql(
+            "SELECT version FROM user_service.schema_migrations", "user_app", database=USER_DB, mode="socket"
+        ) == "1"
+        assert self.sql(
+            "SELECT to_regclass('user_service.profiles') IS NOT NULL", "user_app", database=USER_DB, mode="socket"
+        ) == "t"
+        self.sql("SELECT 1", "admin_app", database=USER_DB, mode="socket", failure="permission denied")
+        self.sql("SELECT 1", "runtime_app", database=USER_DB, mode="socket", failure="permission denied")
+        self.sql("SELECT 1", "user_app", database=DB, mode="socket", failure="permission denied")
+        self.sql(
+            "INSERT INTO user_service.profiles(subject, login_hash, password_salt, password_hash, profile_ciphertext) "
+            "VALUES ('00000000-0000-4000-8000-000000000001', decode(repeat('01', 32), 'hex'), "
+            "decode(repeat('02', 16), 'hex'), decode(repeat('03', 32), 'hex'), decode(repeat('04', 16), 'hex'))",
+            "user_app", database=USER_DB, mode="socket",
+        )
+        self.stop()
+        self.start()
+        assert self.sql(
+            "SELECT subject FROM user_service.profiles", "user_app", database=USER_DB, mode="socket"
+        ) == "00000000-0000-4000-8000-000000000001"
+        self.sql("INSERT INTO user_service.schema_migrations VALUES (2)", OWNER, database=USER_DB, mode="socket")
+        self.stop()
+        self.start(expected_error="Несовместимая версия схемы user_db")
+        self.stop()
+        self.start(legacy=True)
+        self.sql("DELETE FROM user_service.schema_migrations WHERE version=2", OWNER, database=USER_DB, mode="socket")
 
 
 def main() -> None:
