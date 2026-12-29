@@ -92,6 +92,23 @@ class RuntimeClient:
             raise RuntimeProtocolError("unsupported request")
         if bool(body) == (scope in _NO_BODY):
             raise RuntimeProtocolError("unexpected body")
+        return self._sign(method, path, body, subject, scope, request_id)
+
+    def trusted(self, kind: str, body: bytes, subject: UUID, request_id: UUID) -> RuntimeRequest:
+        """Подписывает только два служебных сообщения из закрытой очереди сервера."""
+        routes = {
+            "entitlements": ("/v1/entitlements/sync", "entitlements:sync"),
+            "event": ("/v1/events/ingest", "events:ingest"),
+        }
+        if kind not in routes or not 0 < len(body) <= 65536:
+            raise RuntimeProtocolError("unsupported trusted request")
+        path, scope = routes[kind]
+        return self._sign("POST", path, body, subject, scope, str(request_id))
+
+    def _sign(
+        self, method: str, path: str, body: bytes, subject: UUID, scope: str, request_id: str | None,
+    ) -> RuntimeRequest:
+        """Создаёт новую подпись после проверки маршрута."""
         if (
             not isinstance(self.key, Ed25519PrivateKey) or type(self.ttl_seconds) is not int
             or not 0 < self.ttl_seconds <= 60

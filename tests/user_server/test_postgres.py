@@ -11,7 +11,7 @@ from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 from cryptography.exceptions import InvalidTag
@@ -31,7 +31,7 @@ from src.agent_runtime.jobs.queue import Jobs
 from src.agent_runtime.storage import postgres
 from src.pki.core import CertificateIssuer, RootCAEngine
 from src.user_edge.app import EdgeSettings, create_edge_app
-from src.user_server import storage
+from src.user_server import entitlements, storage
 from src.user_server.app import create_app
 from src.user_server.identity import IdentityError
 from src.user_server.runtime_client import RuntimeClient
@@ -284,6 +284,38 @@ def test_owner_retries_over_both_sockets(mobile_chain: tuple) -> None:
     assert client.post(f"{dialogs}/{thread}/decisions", headers=headers, json=decision).status_code == 202
     assert client.post("/user/v1/logout", headers=first).status_code == 200
     assert client.get(task, headers=headers).status_code == 401
+
+
+def test_trusted_snapshot_and_outage(mobile_chain: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет Free при регистрации, недоступность ядра, точный повтор и продление эпохи."""
+    client, private, (headers, _) = mobile_chain
+    subject = UUID(client.get("/user/v1/profile", headers=headers).json()["subject"])
+    store = private.app.state.user_store
+    settings = private.app.state.settings
+    call = private.portal.call
+    latest = call(entitlements.current, store.pool, store, subject)
+    assert latest["tier"] == "Free" and latest["modes"] == {} and latest["version"] == 1
+    modes = {"transfer": "manual"}
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = [executor.submit(call, entitlements.prepare, store, subject, "Pro", modes) for _ in range(2)]
+        rid, retry = [future.result() for future in attempts]
+    assert rid == retry
+    assert not call(entitlements.deliver, store, store.settings, rid)
+    with pytest.raises(ValueError):
+        call(entitlements.current, store.pool, store, subject)
+    restarted = storage.UserStore(store.pool, settings)
+    assert call(entitlements.prepare, restarted, subject) == rid
+    assert call(entitlements.deliver, restarted, settings, rid)
+    upgraded = call(entitlements.current, store.pool, restarted, subject)
+    assert upgraded["epoch"] == 2 and upgraded["version"] == 2 and upgraded["modes"] == modes
+    monkeypatch.setattr(entitlements, "_RENEW", entitlements._LIFETIME)
+    renewed = call(entitlements.prepare, restarted, subject)
+    assert renewed != rid and call(entitlements.deliver, restarted, settings, renewed)
+    snapshot = call(entitlements.current, store.pool, restarted, subject)
+    assert snapshot["epoch"] == 2 and snapshot["version"] == 3
+    assert call(entitlements.prepare, restarted, subject, "Free", {}) != renewed
+    with pytest.raises(ValueError):
+        call(entitlements.current, store.pool, restarted, subject)
 
 
 def test_mobile_state_routes_and_denials(mobile_chain: tuple) -> None:

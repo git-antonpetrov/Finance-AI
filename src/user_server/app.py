@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import json
 
 import asyncpg
@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
 
-from . import storage
+from . import entitlements, storage
 from .identity import IdentityError
 from .mobile import current_subject, router
 from .runtime_client import OWNER_ROUTES, RuntimeClient, RuntimeProtocolError, validate_request_id
@@ -87,7 +87,13 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
                 raise RuntimeError("unsupported user schema")
             application.state.user_store = UserStore(pool, config)
             application.state.sessions = SessionService(application.state.user_store)
-            yield
+            worker = asyncio.create_task(entitlements.recover(application.state.user_store, config))
+            try:
+                yield
+            finally:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
         finally:
             await pool.close()
 
