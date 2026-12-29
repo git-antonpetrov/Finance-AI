@@ -15,12 +15,14 @@
 | `src/agent_runtime/privacy` | Обезличивание, восстановление разрешённых данных, проверка идентификаторов и [исходящих запросов](../security/privacy.md) |
 | `src/agent_runtime/storage` | [Миграции](storage.md) (`001_initial.sql`, `002_domains.sql`), соединения с PostgreSQL, контрольные точки LangGraph, блокировки диалогов и привязка владельцев потоков (`thread_owners.py`, таблица `operations.thread_owners`) |
 | `src/agent_runtime/llm`, `shared` | Клиент Vertex AI в `llm`. Общие типы, хелперы маскирования (`shared/models.py`), TLS и адреса локального транспорта в `shared` |
-| `src/connectors` | Общий UDS-шлюз и драйверы по типам (`api/`, `mcp/`, `browser/`, `sandbox/`) — см. [внешние инструменты](connectors.md). Протокол описан в `src/common/wire/connector.py` |
+| `src/user_edge` | [Публичный шлюз мобильного API](user-server.md): разрешённые маршруты, секрет Caddy, проверка сертификата устройства, лимиты. Передаёт запросы в Unix-сокет `user-server` |
+| `src/user_server` | [Пользовательский сервер](user-server.md): устройства и сессии (`identity.py`, `sessions.py`, `mobile.py`), полномочия и настройки (`authority.py`, `entitlements.py`), подпись запросов к ядру (`runtime_client.py`), доказательства делегирования (`evidence.py`, `delegation.py`, `issuer.py`) и команды оператора (`operator.py`) |
+| `src/connectors` | Общий UDS-шлюз и драйверы по типам (`api/`, `mcp/`, `browser/`, `sandbox/`) — см. [внешние инструменты](connectors.md). Протокол описан в `src/common/wire/connector.py`, команды издателя доказательств — в `src/common/wire/user_issuer.py` |
 | `src/infra/storage/postgres` | [Инициализация и миграция БД](storage.md), роли, pg_hba и регистрация сервера pgAdmin |
 | `src/agent_runtime/enclave` | Манифест и сборка [Gramine Direct](gramine.md), seccomp и мост Unix-сокетов |
 | `src/infra/vertex_egress` | Передача TLS к разрешённым узлам Vertex AI и OAuth |
-| `src/infra/caddy` | Раздельные шлюзы: публичный mTLS-вход (`Caddyfile.app` → `caddy-app`) и внутренний шлюз RAG (`Caddyfile.rag` → `caddy-rag`) |
-| `src/pki` | Выпуск сертификатов и отдельный сервис продления для рабочих станций |
+| `src/infra/caddy` | Раздельные шлюзы: публичный mTLS-вход администратора и мобильного API (`Caddyfile.app` → `caddy-app`) и внутренний шлюз RAG (`Caddyfile.rag` → `caddy-rag`) |
+| `src/pki` | Выпуск сертификатов сервисов, рабочих станций и [пользовательских устройств](../security/pki.md#устройства-пользователей), отдельный сервис продления для рабочих станций |
 | `src/common` | Код, который подключают несколько сервисов: протоколы обмена (`wire/`), безопасность и валидация (`security/` — затирание памяти, CRL, проверка доменов и секретов), хранилища (`storage/` — TLS для asyncpg и клиент Redis), журналирование (`logging/` — консольный журнал и безопасные технические детали `log_details.py`) и клиент LLM (`llm/`) |
 | `src/admin/servers/app` | Административный API (`app-server`): вход, JWT, TOTP, RBAC, журнал аудита, управление документами и мониторинг |
 | `src/admin/servers/shared` | Общие доменные модули: работа с документами в `documents/` (`registry.py`, `store.py`, `uploads.py`, `pdf_publication.py`, `minio_client.py`), правовая применимость, общие DB-модели и транспортная безопасность |
@@ -36,6 +38,8 @@
 [Сборщик на хосте](../deploy/monitoring.md) передаёт показатели проекта через каталог `.monitoring`. Только административный API получает его на чтение. Доступ к Docker остаётся у оператора хоста.
 
 Административный клиент обращается к `caddy-app`. После проверки сертификата запрос поступает в `app-server`. Индексацию выполняет `vector-worker`. Knowledge Agent получает материалы через [драйверы API-коннектора](connectors.md#драйверы-знаний) (`rag-connector` → `caddy-rag` → `rag-api`). Рантайм отдельно отправляет [подписанные отчёты и заявки](admin-api.md) через внутренний шлюз `caddy-rag` в `rag-api`. Состояние ядра находится в отдельной базе `runtime_db` того же кластера PostgreSQL. Прямого подключения к административным хранилищам у него нет. См. [топологию](../security/network.md).
+
+Мобильный клиент обращается к тому же `caddy-app` по пути `/user/v1/*`. Запрос проходит через `user-edge` в `user-server`, который определяет владельца по устройству и сессии и подписывает вызов [внутреннего API](runtime-api.md). Данные пользователей хранятся в отдельной базе `user_db`. [Контур](user-server.md) включается профилем Compose `user`.
 
 `root-ca` выполняется однократно, распределяет сертификаты по выделенным томам и сохраняет закрытый ключ центра в `root_ca_data`. Рантайм читает только `agent_runtime_rag_certs`. Ключ чтения корпуса доступен драйверу в `rag_driver_certs`. Согласованный перенос прежней пары описан в [правилах перехода](storage.md).
 

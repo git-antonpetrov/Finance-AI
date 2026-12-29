@@ -169,6 +169,9 @@
     <Compile Include="..\..\src\agent_runtime\api\server.py">
       <Link>API\server.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\api\user_issuer.py">
+      <Link>API\user_issuer.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\enclave\bridge.py">
       <Link>Enclave\bridge.py</Link>
     </Compile>

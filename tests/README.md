@@ -14,6 +14,7 @@
 | `rag/` | Гибридный лексический и семантический поиск, правовые редакции, классификация, структура и метаданные векторов |
 | `privacy/` | Модуль `privacy`: детекция, псевдонимизация, egress-валидатор, раскрытие, сроки действия и привязки подтверждений |
 | `security/` | 2FA/TOTP, JWT, ротация токенов, PKI, Root CA, CRL, TLS/mTLS, шифрование данных в покое и журнал аудита |
+| `user_server/` | Пользовательский контур: `user-edge`, устройства, сессии, полномочия, события, доказательства делегирования и схема `user_db` |
 | `gramine/` | Мост Unix-сокетов, запуск рантайма и воркеров в Gramine Direct |
 | `infra/` | Docker Compose, Caddy, роли PostgreSQL, Redis, оркестратор выпуска, сборщик мониторинга и согласованность зависимостей |
 | `e2e/` | Сквозные сценарии уровней `tier1`–`tier3` |
@@ -55,10 +56,11 @@ dotnet build src/admin/client/frontend/desktop/FinancialAdmin.csproj -c Release
 dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release
 ```
 
-Дымовые сценарии и замеры запускаются из корня репозитория:
+Дымовые сценарии и замеры запускаются из корня репозитория. Для `smoke_user_server.py` сначала [собери образы](../docs/architecture/user-server.md#проверка).
 
 ```bash
 python tests/smoke/smoke_storage.py
 python tests/smoke/smoke_core.py
+python tests/smoke/smoke_user_server.py
 python -m tests.benchmarks.benchmark_privacy
 ```
