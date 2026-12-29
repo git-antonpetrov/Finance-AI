@@ -138,6 +138,45 @@ def _stub_rag_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rag_search, "_registry", AsyncMock(return_value=[]))
 
 
+def test_signed_runtime_report_subgraphs(rag_system, monkeypatch) -> None:
+    """Проверяет совместимость подписанных отчётов и сохранность последнего принятого отчёта."""
+    from src.admin.servers.shared.db.rag_schemas import REPORT_KEY, Core
+
+    client, _, _, cert, key, signer, security = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+    legacy = ["rag", "bank", "invest", "digital", "analytics"]
+    totals = dict(processed=0, errors=0, average_ms=None)
+    report = dict(
+        started_at=datetime.now(UTC).isoformat(), healthy=True, authorized_api=False,
+        active_dialogs=0, queued=0, running=0, **totals,
+    )
+    cache = security.redis_blacklist
+    for names, expected in (
+        (legacy, 200),
+        (["strategies"], 200),
+        ([*legacy, "strategies"], 200),
+        (["strategies", "strategies"], 422),
+        (["unknown"], 422),
+    ):
+        previous = cache.get(REPORT_KEY)
+        report["subgraphs"] = [dict(name=name, **totals) for name in names]
+        body = json.dumps(report).encode().ljust(4096)
+        headers, canonical = _authorized_headers(cert, key, "POST", REPORT_PATH, body)
+        response = client.post(REPORT_PATH, content=body, headers=headers)
+        assert response.status_code == expected
+        if expected == 200:
+            _verify_receipt(signer, response, headers, canonical)
+            core = Core.model_validate_json(cache.get(REPORT_KEY))
+            assert [item.name for item in core.subgraphs] == names
+        else:
+            assert cache.get(REPORT_KEY) == previous
+
+    oversized = body + b" "
+    headers, _ = _authorized_headers(cert, key, "POST", REPORT_PATH, oversized)
+    assert client.post(REPORT_PATH, content=oversized, headers=headers).status_code == 413
+
+
 def test_rag_observation_is_only_updated_by_verified_requests(rag_system, monkeypatch) -> None:
     """Проверяет время входящего запроса на реальном маршруте и исключает утечку данных."""
     from src.admin.servers.app import app as admin_server

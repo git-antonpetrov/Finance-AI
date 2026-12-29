@@ -15,7 +15,7 @@ from src.admin.servers.rag.api.signed import NO_STORE_HEADERS, read_request_body
 from src.admin.servers.shared.db.database import get_db
 from src.admin.servers.shared.db.models import AgentRequest
 from src.admin.servers.shared.db.rag_schemas import REPORT_KEY, REPORT_TTL, Core, RuntimeReport, Subgraph, Totals
-from src.common.wire.rag import REPORT_PATH, REQUEST_PATH, SUBGRAPHS, TOPICS
+from src.common.wire.rag import REPORT_PATH, REPORT_SUBGRAPHS, REQUEST_PATH, TOPICS
 
 _CORPUS = "main"
 
@@ -40,7 +40,7 @@ async def runtime_report(request: Request, db: Annotated[AsyncSession, Depends(g
     try:
         report = RuntimeReport.model_validate_json(body)
         names = [item.name for item in report.subgraphs]
-        if len(names) != len(set(names)) or not set(names).issubset(SUBGRAPHS):
+        if len(names) != len(set(names)) or not set(names).issubset(REPORT_SUBGRAPHS):
             raise ValueError
         if report.started_at.tzinfo is None or report.started_at > now:
             raise ValueError

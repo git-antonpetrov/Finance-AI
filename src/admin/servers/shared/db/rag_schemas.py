@@ -5,7 +5,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.common.wire.rag import SUBGRAPHS
+from src.common.wire.rag import REPORT_SUBGRAPHS
 
 REPORT_KEY = "rag:runtime-report"
 REPORT_TTL = 90
@@ -37,7 +37,7 @@ class RuntimeReport(Totals):
     active_dialogs: _Count
     running: _Count
     queued: _Count
-    subgraphs: list[Subgraph] = Field(max_length=len(SUBGRAPHS))
+    subgraphs: list[Subgraph] = Field(max_length=len(REPORT_SUBGRAPHS))
 
 
 class Core(RuntimeReport):
