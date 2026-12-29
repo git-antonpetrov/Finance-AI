@@ -7,6 +7,12 @@ export PGPASSWORD="${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
 : "${DOCUMENT_DB_PASSWORD:?DOCUMENT_DB_PASSWORD is required}"
 : "${RAG_API_DB_PASSWORD:?RAG_API_DB_PASSWORD is required}"
 : "${RUNTIME_DB_PASSWORD:?RUNTIME_DB_PASSWORD is required}"
+export USER_API_ENABLED="${USER_API_ENABLED:-false}"
+case "$USER_API_ENABLED" in
+    true) : "${USER_DB_PASSWORD:?USER_DB_PASSWORD is required}" ;;
+    false) ;;
+    *) echo "USER_API_ENABLED must be true or false" >&2; exit 1 ;;
+esac
 psql -X -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<'SQL'
 \getenv previous_db POSTGRES_PREVIOUS_DB
 -- На новом томе entrypoint создаёт admin_db. На старом меняем имя с сохранением OID.
@@ -178,6 +184,13 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA
 SELECT format('GRANT UPDATE ON SEQUENCE %s TO runtime_app', pg_get_serial_sequence(tbl, col))
 FROM (VALUES ('operations.bank_operations', 'seq'), ('analytics.analytics_snapshots', 'id')) AS ids(tbl, col) \gexec
 COMMIT;
+\getenv users_enabled USER_API_ENABLED
+\if :users_enabled
+\i /docker-entrypoint-initdb.d/user_server.sql.inc
+\else
+SELECT 'ALTER ROLE user_app NOLOGIN' FROM pg_roles WHERE rolname='user_app'
+    AND shobj_description(oid, 'pg_authid') = 'Finance AI user service v1' \gexec
+\endif
 SQL
 unset PGPASSWORD
 : > /var/run/postgresql/.app_roles_ready

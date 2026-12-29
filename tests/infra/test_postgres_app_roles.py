@@ -18,6 +18,8 @@ def test_hba_only_accepts_application_roles_over_tls() -> None:
         ["hostssl", "runtime_db", "runtime_app", "127.0.0.1/32", "scram-sha-256"],
         ["hostssl", "runtime_db", "runtime_app", "10.90.50.0/24", "scram-sha-256"],
         ["host", "all", "all", "10.90.50.0/24", "reject"],
+        ["hostssl", "user_db", "user_app", "10.90.80.0/24", "scram-sha-256"],
+        ["host", "all", "all", "10.90.80.0/24", "reject"],
         ["hostssl", "admin_db", "admin_app,vector_app,document_app,rag_api_app", "0.0.0.0/0", "scram-sha-256"],
         ["hostssl", "admin_db", "admin_app,vector_app,document_app,rag_api_app", "::/0", "scram-sha-256"],
         ["host", "all", "all", "0.0.0.0/0", "reject"],
@@ -97,6 +99,7 @@ def test_migration_privileges_and_password_handling() -> None:
     [
         "upgrade", "failed", "same_secret", "placeholder", "bad_name", "runtime_same", "runtime_missing",
         "rag_owner", "rag_missing", "rag_placeholder", "rag_same_admin", "rag_same_document",
+        "user_owner", "user_same_runtime", "user_missing", "user_invalid_flag", "user_upgrade",
     ],
 )
 def test_upgrade_keeps_tcp_closed_until_permissions_commit(tmp_path: Path, case: str) -> None:
@@ -137,7 +140,9 @@ def test_upgrade_keeps_tcp_closed_until_permissions_commit(tmp_path: Path, case:
     env = {
         "PATH": str(tmp_path) + os.pathsep + os.defpath,
         "PGDATA": str(pgdata),
-        "POSTGRES_USER": "rag_api_app" if case == "rag_owner" else "owner",
+        "POSTGRES_USER": {"rag_owner": "rag_api_app", "user_owner": "user_app"}.get(case, "owner"),
+        "USER_API_ENABLED": "invalid" if case == "user_invalid_flag" else ("true" if case.startswith("user_") else ""),
+        "USER_DB_PASSWORD": {"user_same_runtime": "test-runtime", "user_missing": ""}.get(case, "test-user"),
         "POSTGRES_DB": "admin_db",
         "POSTGRES_PREVIOUS_DB": "all" if case == "bad_name" else "financial_agent",
         "RUNTIME_DB_PASSWORD": {"runtime_missing": "", "runtime_same": "test-admin"}.get(case, "test-runtime"),
@@ -156,13 +161,17 @@ def test_upgrade_keeps_tcp_closed_until_permissions_commit(tmp_path: Path, case:
     }
     result = subprocess.run(["sh", "-c", wrapper], env=env, text=True, capture_output=True, timeout=10)
     assert all(env[key] not in result.stdout + result.stderr for key in env if key.endswith("PASSWORD") and env[key])
-    assert ready.exists() == (case == "upgrade")
-    assert (result.returncode == 0) == (case == "upgrade")
-    if case in ("failed", "upgrade"):
+    success = case in ("upgrade", "user_upgrade")
+    assert ready.exists() == success
+    assert (result.returncode == 0) == success
+    if case in ("failed", "upgrade", "user_upgrade"):
         events = log.read_text().splitlines()
         assert "listen_addresses=''" in events[0]
         assert events[1] == "migrate"
         assert events[2].endswith("stop")
-        assert events[3:] == (["public"] if case == "upgrade" else [])
+        assert events[3:] == (["public"] if success else [])
+    elif case in ("user_invalid_flag", "user_missing"):
+        events = log.read_text().splitlines()
+        assert len(events) == 2 and events[-1].endswith("stop")
     else:
         assert not log.exists()

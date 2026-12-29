@@ -17,12 +17,12 @@ if [ "$POSTGRES_PREVIOUS_DB" = admin_db ]; then
 fi
 [ "${#POSTGRES_PREVIOUS_DB}" -le 63 ] || { echo "Слишком длинное имя базы" >&2; exit 1; }
 case "$POSTGRES_PREVIOUS_DB" in
-    [!a-z_]*|*[!a-z0-9_]*|all|sameuser|samerole|samegroup|replication|postgres|template0|template1|runtime_db|bank_db|invest_db|digital_db)
+    [!a-z_]*|*[!a-z0-9_]*|all|sameuser|samerole|samegroup|replication|postgres|template0|template1|runtime_db|user_db|bank_db|invest_db|digital_db)
         echo "Некорректное имя прикладной базы PostgreSQL" >&2
         exit 1 ;;
 esac
 case "$POSTGRES_USER" in
-    admin_app|rag_api_app|vector_app|document_app|runtime_app|bank_app|invest_app|digital_app)
+    admin_app|rag_api_app|vector_app|document_app|runtime_app|user_app|bank_app|invest_app|digital_app)
         echo "Требуется отдельная роль владельца кластера PostgreSQL" >&2
         exit 1 ;;
 esac
@@ -43,7 +43,7 @@ validate_database_passwords() {
     done
 }
 validate_database_passwords "$POSTGRES_PASSWORD" "$ADMIN_DB_PASSWORD" "$VECTOR_DB_PASSWORD" \
-    "$RUNTIME_DB_PASSWORD" "$DOCUMENT_DB_PASSWORD" "$RAG_API_DB_PASSWORD"
+    "$RUNTIME_DB_PASSWORD" "$DOCUMENT_DB_PASSWORD" "$RAG_API_DB_PASSWORD" "${USER_DB_PASSWORD:-}"
 
 PGDATA="${PGDATA:-/var/lib/postgresql/data}"
 mkdir -p /var/run/postgresql /tmp/pg_certs
