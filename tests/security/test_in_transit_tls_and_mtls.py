@@ -49,7 +49,7 @@ def test_docker_compose_network_microsegmentation():
     assert "caddy-app" in services
     assert "caddy-rag" in services
     caddy_app_nets = list(services["caddy-app"].get("networks", {}).keys())
-    assert set(caddy_app_nets) == {"edge_net", "admin_net"}
+    assert set(caddy_app_nets) == {"edge_net", "admin_net", "user_net"}
     caddy_rag_nets = list(services["caddy-rag"].get("networks", {}).keys())
     assert set(caddy_rag_nets) == {"agent_runtime_net", "connectors_net", "rag_api_net"}
 
@@ -65,9 +65,10 @@ def test_docker_compose_network_microsegmentation():
     assert services["chromadb"].get("networks") == ["data_net"]
     assert services["redis"].get("networks") == ["data_net"]
 
-    # 7. PostgreSQL подключен к изолированным data_net и runtime_pg_net
-    assert services["postgres-db"].get("networks") == ["data_net", "runtime_pg_net"]
-    assert networks["runtime_pg_net"]["internal"] is True
+    # 7. PostgreSQL подключен к изолированным data_net, runtime_pg_net и user_pg_net
+    assert services["postgres-db"].get("networks") == ["data_net", "runtime_pg_net", "user_pg_net"]
+    for name in ("runtime_pg_net", "user_net", "user_pg_net"):
+        assert networks[name]["internal"] is True, f"Сеть {name} должна быть внутренней"
 
     # 8. Admin Server и RAG API изолированы от edge_net и друг от друга
     admin_nets = set(services["app-server"].get("networks", []))

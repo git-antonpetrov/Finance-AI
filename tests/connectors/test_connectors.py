@@ -428,7 +428,7 @@ def test_provider_catalog_boundary(
 
 
 def test_connector_isolation() -> None:
-    """Разрешает каждому коннектору запись только в собственный том сокета."""
+    """Разрешает каждому коннектору запись только в собственный том сокета и чтение канала проверки."""
     compose = yaml.safe_load((Path(__file__).parents[2] / "docker-compose.yml").read_text(encoding="utf8"))
     services = compose["services"]
     for kind in KINDS:
@@ -439,6 +439,7 @@ def test_connector_isolation() -> None:
         knowledge = ["rag_driver_socket:/app/rag:ro", "tavily_driver_socket:/app/tavily:ro"] if kind == "api" else []
         banks = [f"{bank}_driver_socket:/app/{bank}:ro" for bank in BANK_PROVIDERS] if kind == "browser" else []
         assert entry["volumes"] == [
+            "user_check_socket:/app/user-check:ro",
             f"connector_{kind}_socket:/app/run",
             *knowledge,
             f"connector_{kind}_drivers:/app/drivers:ro",
