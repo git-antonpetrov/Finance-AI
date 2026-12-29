@@ -459,13 +459,14 @@ class Jobs:
                 raise JobError(409, "not_cancellable")
             db.execute("UPDATE job_tasks SET status='cancelled', payload=NULL WHERE task_id=%s", (task_id,))
             if db.core_available:
-                db.execute(
+                updated = db.execute(
                     """UPDATE scheduled_tasks
                        SET status='cancelled', lease_owner=NULL, lease_until=NULL
                        WHERE client_id=%s AND task_id=%s AND status='queued'""",
                     (client_id, task_id),
                 )
-                Activity(db, self._state_cipher, client_id).terminal(task_id, "cancelled", None)
+                if updated.rowcount == 1:
+                    Activity(db, self._state_cipher, client_id).terminal(task_id, "cancelled", None)
             return self.get(client_id, task_id)
 
     def _claim_scheduled_task(self, row: postgres.Row, client_id: str) -> ClaimedJobContext:

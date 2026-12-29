@@ -1,5 +1,7 @@
 """Хранит зашифрованные события вызовов и завершения задач в журнале владельца."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 import json
@@ -16,7 +18,8 @@ _AGENTS = (*SUBGRAPHS, "supervisor")
 _SAFE_REASONS = frozenset({
     "access_denied", "invalid_request", "privacy_rejected", "branch_unavailable",
     "consultation_quota_exhausted", "plan_limit", "model_error", "lease_expired",
-    "reconciliation_required", "plan_abstained", "plan_error",
+    "execution_timeout", "result_too_large", "rag_error", "bank_error", "invest_error", "digital_error",
+    "analytics_error", "reconciliation_required", "plan_abstained", "plan_error",
 })
 
 
@@ -27,6 +30,22 @@ class Activity:
     db: Connection
     cipher: StateCipher
     owner: str
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Открывает транзакцию или ограничивает откат точкой сохранения вызывающего кода."""
+        if not self.db.in_transaction:
+            with self.db:
+                yield
+            return
+        self.db.execute("SAVEPOINT activity_write")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK TO SAVEPOINT activity_write")
+            raise
+        finally:
+            self.db.execute("RELEASE SAVEPOINT activity_write")
 
     def _append(self, key: str, task: str | None, event: dict[str, Any]) -> None:
         """Добавляет запись без изменения прежних событий и без сохранения текста запроса."""
@@ -70,7 +89,7 @@ class Activity:
 
     def reserve(self, task: str | None, level: str, agent: str, model: str, limit: int) -> str | None:
         """Сериализует попытки владельца за скользящую минуту, включая оборванные вызовы."""
-        with self.db:
+        with self._write_tx():
             self.db.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':usage:' || %s, 0))",
                 (self.owner,),
@@ -154,17 +173,18 @@ class Activity:
         return totals
 
     def free_quota(self) -> dict[str, Any] | None:
-        """Читает остаток Free с резервами и момент сброса в транзакции вызывающего кода."""
+        """Читает остаток Free с резервами и момент сброса в одной транзакции."""
         if not self.db.entitlements_available:
             return None
-        try:
-            if current_entitlements(self.db, self.cipher, self.owner).tier != "Free":
+        with self._write_tx():
+            try:
+                if current_entitlements(self.db, self.cipher, self.owner).tier != "Free":
+                    return None
+            except EntitlementError:
                 return None
-        except EntitlementError:
-            return None
-        row = self.db.execute(
-            """WITH today AS (SELECT (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date AS d)
-               SELECT COALESCE(reserved + consumed, 0), (d + 1)::timestamp AT TIME ZONE 'Europe/Moscow'
-               FROM today LEFT JOIN consultation_counters ON quota_day=d AND client_id=%s""", (self.owner,),
-        ).fetchone()
-        return {"remaining": max(0, FREE_DAILY_LIMIT - row[0]), "reset_at": row[1].isoformat()}
+            row = self.db.execute(
+                """WITH today AS (SELECT (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date AS d)
+                   SELECT COALESCE(reserved + consumed, 0), (d + 1)::timestamp AT TIME ZONE 'Europe/Moscow'
+                   FROM today LEFT JOIN consultation_counters ON quota_day=d AND client_id=%s""", (self.owner,),
+            ).fetchone()
+            return {"remaining": max(0, FREE_DAILY_LIMIT - row[0]), "reset_at": row[1].isoformat()}

@@ -96,34 +96,53 @@ def _rate(value: object) -> Decimal | None:
     return None
 
 
-def usage_fields(response: object, model: str) -> dict[str, str | int | None]:
-    """Считает стоимость по фактическим счётчикам LiteLLM и версии тарифа модели.
+MODEL_PATTERN = r"vertex_ai/gemini-[a-z0-9][a-z0-9.-]{0,110}"
+Prices = dict[str, tuple[str, str, Decimal, Decimal]]
 
-    Читает AGENT_RUNTIME_LLM_PRICES_JSON с ключами точных имён моделей.
-    Ставки input_per_million и output_per_million задаются десятичными строками
-    или целыми числами в валюте currency. При неполных данных возвращает cost=None.
-    """
+
+def prices_from_env() -> Prices:
+    """Проверяет все тарифы до запуска и сохраняет точные десятичные ставки."""
+    raw = os.getenv("AGENT_RUNTIME_LLM_PRICES_JSON")
+    if raw is None:
+        return {}
+    error = "Проверь AGENT_RUNTIME_LLM_PRICES_JSON."
+    try:
+        entries = decode_json(raw.encode("utf-8"))
+    except ValueError:
+        raise ValueError(error) from None
+    if not entries:
+        raise ValueError(error)
+    prices: Prices = {}
+    for model, price in entries.items():
+        if not re.fullmatch(MODEL_PATTERN, model) or not isinstance(price, dict):
+            raise ValueError(error)
+        version = price.get("version")
+        currency = price.get("currency")
+        prompt = _rate(price.get("input_per_million"))
+        completion = _rate(price.get("output_per_million"))
+        if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", version):
+            raise ValueError(error)
+        if not isinstance(currency, str) or not re.fullmatch("[A-Z]{3}", currency):
+            raise ValueError(error)
+        if prompt is None or completion is None:
+            raise ValueError(error)
+        prices[model] = version, currency, prompt, completion
+    return prices
+
+
+def usage_fields(response: object, model: str, prices: Prices | None = None) -> dict[str, str | int | None]:
+    """Считает стоимость по фактическим счётчикам LiteLLM и проверенной версии тарифа."""
     usage = _field(response, "usage")
     inputs = _tokens(usage, "prompt_tokens")
     outputs = _tokens(usage, "completion_tokens")
     result: dict[str, str | int | None] = {
         "input_tokens": inputs, "output_tokens": outputs, "cost": None, "currency": None, "price_version": None,
     }
-    try:
-        prices = decode_json(os.environ.get("AGENT_RUNTIME_LLM_PRICES_JSON", "").encode("utf-8"))
-    except ValueError:
+    if prices is None:
+        prices = prices_from_env()
+    if model not in prices:
         return result
-    price = prices.get(model)
-    if not isinstance(price, dict):
-        return result
-    version = price.get("version")
-    currency = price.get("currency")
-    prompt = _rate(price.get("input_per_million"))
-    completion = _rate(price.get("output_per_million"))
-    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", version):
-        return result
-    if not isinstance(currency, str) or not re.fullmatch("[A-Z]{3}", currency) or prompt is None or completion is None:
-        return result
+    version, currency, prompt, completion = prices[model]
     result.update(currency=currency, price_version=version)
     if inputs is not None and outputs is not None:
         with localcontext() as context:
