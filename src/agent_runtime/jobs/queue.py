@@ -25,6 +25,7 @@ from .scheduler import Scheduler
 from ..privacy import sanitize_log_text
 from ..privacy.errors import PrivacyStorageError
 from ..storage import postgres
+from ..storage.activity import Activity
 from ..storage.entitlements import ClaimedJobContext, Consultation, finalize_consultation
 
 _INTERACTIVE_BURST = 8
@@ -152,10 +153,10 @@ class Jobs:
                 ).fetchone()
                 if not lease[0]:
                     raise postgres.OperationalError("Очередь уже запущена.")
-                with self._db:
-                    self._setup()
                 if self._db.core_available:
                     self._state_cipher = postgres.resolve_state_cipher(self._path)
+                with self._db:
+                    self._setup()
                 if self._threads and self._db.entitlements_available:
                     self._listener = Thread(target=self._listen, name="jobs-notifications")
                     self._listener.start()
@@ -204,6 +205,9 @@ class Jobs:
                 (task_id, dedup_key),
             ).fetchone()
             if row is not None:
+                Activity(self._db, self._state_cipher, row["client_id"]).terminal(
+                    task_id, "interrupted", "reconciliation_required"
+                )
                 fenced.append(row)
         if not self._db.entitlements_available:
             return
@@ -461,6 +465,7 @@ class Jobs:
                        WHERE client_id=%s AND task_id=%s AND status='queued'""",
                     (client_id, task_id),
                 )
+                Activity(db, self._state_cipher, client_id).terminal(task_id, "cancelled", None)
             return self.get(client_id, task_id)
 
     def _claim_scheduled_task(self, row: postgres.Row, client_id: str) -> ClaimedJobContext:
@@ -559,6 +564,9 @@ class Jobs:
                             replace(job_context.to_consultation(), fence=int(fenced["fence"])),
                             delivered=False,
                         )
+                    Activity(self._db, self._state_cipher, job_context.owner).terminal(
+                        job_context.task_id, "interrupted", "lease_expired"
+                    )
                     self._total.record("interrupted", duration)
                     return False
                 updated = self._db.execute(
@@ -605,6 +613,10 @@ class Jobs:
                            WHERE client_id=%s AND task_id=%s AND status='running' AND fence=%s""",
                         (sched_status, job_context.owner, job_context.task_id, job_context.fencing_generation),
                     )
+                reason = parsed_payload.get("status") if isinstance(parsed_payload, dict) else safe_error
+                Activity(self._db, self._state_cipher, job_context.owner).terminal(
+                    job_context.task_id, status, reason, route
+                )
             else:
                 updated = self._db.execute(
                     """UPDATE job_tasks SET status=%s, error=%s, payload=%s

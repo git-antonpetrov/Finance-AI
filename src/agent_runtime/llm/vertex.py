@@ -1,16 +1,23 @@
 """Подключает модель Gemini в Vertex AI напрямую через LiteLLM и Google ADC."""
 
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
+import hashlib
+import json
 from importlib import import_module
 import logging
 import os
 import re
+from threading import Lock
 from types import ModuleType
 from typing import Any, get_args
 
 import httpx
 
-from ..agents.supervisor.planning import plan_schema
+from . import routing
+from ..agents.supervisor.planning import MAX_MODEL_CALLS, plan_schema
+from ..storage import postgres
+from ..storage.activity import Activity
 from ..privacy.engine import get_active_privacy_context, validate_active_llm_egress
 from ..privacy.egress import EgressValidator
 from ..shared.models import ModelCallError, Route
@@ -101,6 +108,11 @@ class VertexModel:
         self._config = config
         self._egress_validator = egress_validator
         self._sdk = _load_litellm()
+        self._lock = Lock()
+        self._calls = 0
+        self._context_left = int(os.getenv("AGENT_RUNTIME_CONTEXT_TOKENS", "131072"))
+        self._frequency = int(os.getenv("AGENT_RUNTIME_CALLS_PER_MINUTE", "30"))
+        self._compact = replace(config, model=os.getenv("CLASSIFIER_MODEL_NAME", config.model))
 
     def generate(self, instruction: str, message: str) -> str:
         """Возвращает JSON-текст завершённого ответа маршрутизатора или вызывает ModelCallError.
@@ -171,24 +183,91 @@ class VertexModel:
                 response_schema=response_schema,
             )
 
+        context = get_active_privacy_context()
         try:
-            with httpx.Client(timeout=_TIMEOUT_SECONDS, verify=True, follow_redirects=False, trust_env=False) as http:
-                response = self._complete(_http_handler(http), instruction, message, response_schema=response_schema)
-            if len(response.choices) != 1 or response.choices[0].finish_reason != "stop":
-                raise ModelCallError(_REQUEST_ERROR)
-            reply = response.choices[0].message
-            if (
-                reply.role != "assistant"
-                or not isinstance(reply.content, str)
-                or reply.tool_calls
-                or getattr(reply, "function_call", None)
-            ):
-                raise ModelCallError(_REQUEST_ERROR)
-            return reply.content
+            if context is None:
+                return self._request(instruction, message, response_schema, self._config, "L2", None, None)
+            with closing(postgres.open_postgres(postgres.state_locator(), require_core=True)) as db:
+                principal = context.principal
+                activity = Activity(db, context.engine.state_cipher, principal.owner_client_id)
+                task = activity.running_task(principal.scope_id) if principal.scope.value == "dialog" else None
+                external = response_schema == _default_route_schema(external=True)
+                if external or response_schema == _default_route_schema():
+                    request = json.loads(message)["request"] if external else message
+                    local = routing.local_route(request)
+                    if local:
+                        activity.trace(task, "L0", "local_reply")
+                        return local
+                    if len(request.encode()) <= 2048:
+                        compact, schema = routing.classifier()
+                        version = db.execute(
+                            "SELECT max(version) FROM entitlement_versions WHERE client_id=%s", (activity.owner,),
+                        ).fetchone()[0] if db.entitlements_available else None
+                        key = hashlib.sha256(json.dumps([
+                            "social-v1", principal.scope.value, principal.scope_id, version, self._compact.model,
+                            self._config.model, compact, schema, instruction, message, response_schema,
+                        ], sort_keys=True).encode()).hexdigest()
+                        label = activity.cached_label(key)
+                        if label is None:
+                            validate_active_llm_egress(instruction=compact, message=request, response_schema=schema)
+                            label = self._request(compact, request, schema, self._compact, "L1", activity, task, key)
+                        else:
+                            activity.trace(task, "L1", "cache_hit")
+                        reply = routing.local_reply(label)
+                        if reply:
+                            return reply
+                return self._request(instruction, message, response_schema, self._config, "L2", activity, task)
         except Exception:
             raise ModelCallError(_REQUEST_ERROR) from None
         finally:
             self._sdk.error_logs.clear()
+
+    def _request(
+        self, instruction: str, message: str, schema: dict[str, Any], config: VertexModelConfig,
+        level: str, activity: Activity | None, task: str | None, key: str | None = None,
+    ) -> str:
+        """Резервирует бюджет до отправки и учитывает фактические токены даже при отказе."""
+        output = 64 if level == "L1" else _MAX_OUTPUT_TOKENS
+        # Резервирует по одному токену на байт UTF-8 и запас на служебные поля.
+        budget = len(json.dumps([instruction, message, schema], ensure_ascii=False).encode()) + output + 128
+        agent = routing.agent_for(schema)
+        with self._lock:
+            if budget > self._context_left or self._calls >= MAX_MODEL_CALLS:
+                if activity:
+                    reason = "context_limit" if budget > self._context_left else "call_limit"
+                    activity.trace(task, level, reason, agent)
+                raise ModelCallError(_REQUEST_ERROR)
+            self._calls += 1
+            self._context_left -= budget
+        call = activity.reserve(task, level, agent, config.model, self._frequency) if activity else None
+        if activity and not call:
+            raise ModelCallError(_REQUEST_ERROR)
+        response = None
+        label = None
+        reason = "provider_error"
+        try:
+            with httpx.Client(timeout=_TIMEOUT_SECONDS, verify=True, follow_redirects=False, trust_env=False) as http:
+                response = self._complete(
+                    _http_handler(http), instruction, message, response_schema=schema,
+                    model=config.model, output=output,
+                )
+            if len(response.choices) != 1 or response.choices[0].finish_reason != "stop":
+                raise ModelCallError(_REQUEST_ERROR)
+            reply = response.choices[0].message
+            if (
+                reply.role != "assistant" or not isinstance(reply.content, str) or reply.tool_calls
+                or getattr(reply, "function_call", None)
+            ):
+                raise ModelCallError(_REQUEST_ERROR)
+            if level == "L1":
+                label = routing.parse_label(reply.content)
+                reason = "needs_planning" if label == "other" else "social_reply"
+                return label
+            reason = "structured_response"
+            return reply.content
+        finally:
+            if activity and call:
+                activity.finish(task, call, reason, routing.usage_fields(response, config.model), key, label)
 
     def _complete(
         self,
@@ -197,11 +276,13 @@ class VertexModel:
         message: str,
         *,
         response_schema: dict[str, Any] | None = None,
+        model: str | None = None,
+        output: int = _MAX_OUTPUT_TOKENS,
     ):
         """Передаёт LiteLLM параметры модели и схему решения без инструментов."""
         schema = response_schema or _default_route_schema()
         return self._sdk.completion(
-            model=self._config.model,
+            model=model or self._config.model,
             vertex_project=self._config.project,
             vertex_location=self._config.location,
             messages=[{"role": "user", "content": message}],
@@ -209,7 +290,7 @@ class VertexModel:
             extra_body={
                 "systemInstruction": {"parts": [{"text": instruction}]},
                 "generationConfig": {
-                    "maxOutputTokens": _MAX_OUTPUT_TOKENS,
+                    "maxOutputTokens": output,
                     "responseMimeType": "application/json",
                     "responseJsonSchema": schema,
                 },
