@@ -1,5 +1,6 @@
 """Хранит диалоги и ограниченную очередь запросов одного экземпляра внутреннего API."""
 
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from src.common.wire.rag import SUBGRAPHS
 
 from . import proactive, worker
+from .proactive import DelegatedDispatch
 from .scheduler import Scheduler
 from ..privacy import sanitize_log_text
 from ..privacy.errors import PrivacyStorageError
@@ -111,6 +113,7 @@ class Jobs:
         timeout: float = 300,
         enabled: bool = True,
         process: worker.GramineWorker | None = None,
+        delegated_executor: Callable[[DelegatedDispatch], None] | None = None,
     ) -> None:
         """Задаёт базовый путь ключей, обработчик, лимиты активных задач и таймаут в секундах."""
         target = Path(path)
@@ -119,6 +122,7 @@ class Jobs:
         self._path = target
         self._key_path = Path(key_path) if key_path is not None else Path(f"{target}.jobs.key")
         self._execute = execute
+        self._delegated_executor = delegated_executor
         if process is not None and workers != 1:
             raise ValueError("Обработчик Gramine требует единственного владельца канала.")
         self._process = process
@@ -646,8 +650,16 @@ class Jobs:
         except (OSError, postgres.PostgresError):
             return
 
-    def _background(self) -> bool:
-        """Захватывает один фоновый шаг и сохраняет контрольную точку в той же транзакции."""
+    @dataclass(frozen=True)
+    class _DispatchClaim:
+        """Отделяет неизменное поручение от поколения аренды текущего исполнителя."""
+
+        dispatch: DelegatedDispatch
+        fence: int
+        lease_owner: str
+
+    def _background(self) -> bool | _DispatchClaim:
+        """Возвращает поручение для исполнения после фиксации либо признак обработки наблюдения."""
         if not self._db.entitlements_available:
             return False
         self._db.execute("SAVEPOINT background")
@@ -665,25 +677,38 @@ class Jobs:
         self._db.execute("RELEASE SAVEPOINT background")
         return completed
 
-    def _background_step(self) -> bool:
+    def _background_step(self) -> bool | _DispatchClaim:
         """Отделяет сбой одной записи от потери соединения и остановки очереди."""
         store = Scheduler(self._db, self._state_cipher)
         row = self._db.execute(
             """WITH due AS (
-                   SELECT client_id,task_id FROM scheduled_tasks WHERE starts_with(dedup_key,'bg:')
+                   SELECT client_id,task_id FROM scheduled_tasks
+                   WHERE (starts_with(dedup_key,'bg:') OR (%s AND starts_with(dedup_key,'dispatch:')))
                    AND ((status='queued' AND due_at<=now()) OR (status='running' AND lease_until<=now()))
                    ORDER BY priority DESC,due_at,client_id,task_id LIMIT 1 FOR UPDATE SKIP LOCKED
                )
                UPDATE scheduled_tasks t SET status='running',fence=fence+1,lease_owner=%s,
-                      lease_until=now() + interval '5 seconds'
+                      lease_until=now() + CASE WHEN starts_with(t.dedup_key,'dispatch:')
+                                               THEN interval '30 seconds' ELSE interval '5 seconds' END
                FROM due WHERE (t.client_id,t.task_id)=(due.client_id,due.task_id) RETURNING t.*""",
-            (str(uuid4()),),
+            (self._delegated_executor is not None, str(uuid4())),
         ).fetchone()
         if not row:
             return False
         self._db.execute("SAVEPOINT background_step")
+        claim = None
         try:
-            proactive.checkpoint(store, row)
+            if row["dedup_key"].startswith("dispatch:"):
+                owner, task = row["client_id"], row["task_id"]
+                dispatch = DelegatedDispatch.model_validate(store.read(owner, "scheduled_tasks", task, row["payload"]))
+                if (
+                    dispatch.client_id != owner or dispatch.operation_id != task
+                    or row["dedup_key"] != f"dispatch:{dispatch.source_task}:{dispatch.source_fence}"
+                ):
+                    raise ValueError
+                claim = self._DispatchClaim(dispatch, row["fence"], row["lease_owner"])
+            else:
+                proactive.checkpoint(store, row)
         except (TimeoutError, postgres.OperationalError) as error:
             if not proactive.is_timeout(error):
                 raise
@@ -694,7 +719,40 @@ class Jobs:
             proactive.reschedule(store, row, None)
         self._db.execute("RELEASE SAVEPOINT background_step")
         self._interactive = 0
-        return True
+        return claim or True
+
+    def _deliver(self, claim: _DispatchClaim) -> None:
+        """Вызывает доверенный обработчик вне транзакции и фиксирует только исход доставки.
+
+        После обрыва аренду получает другой обработчик с тем же ключом операции.
+        Исполнитель обязан заново проверить полномочия и сверить начатую операцию.
+        """
+        if self._delegated_executor is None:
+            return
+        dispatch = claim.dispatch
+        try:
+            self._delegated_executor(dispatch)
+            status = "done"
+        except Exception:
+            # Не повторяет неоднозначную отправку по исключению обработчика.
+            status = "failed"
+        owner, task = dispatch.client_id, dispatch.operation_id
+        with self._condition, self._db:
+            changed = self._db.execute(
+                """UPDATE scheduled_tasks SET status=%s, lease_owner=NULL, lease_until=NULL
+                   WHERE client_id=%s AND task_id=%s AND fence=%s AND lease_owner=%s
+                   AND status='running' AND lease_until>clock_timestamp()""",
+                (status, owner, task, claim.fence, claim.lease_owner),
+            ).rowcount
+            if changed != 1:
+                return
+            store = Scheduler(self._db, self._state_cipher)
+            key = f"dispatch:{task}:{claim.fence}"
+            payload = store.seal(owner, "task_events", key, {"status": status})
+            self._db.execute(
+                "INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)",
+                (owner, key, task, claim.fence, payload),
+            )
 
     def _worker(self) -> None:
         """Отделяет захват задания от выполнения, не удерживая БД при ожидании модели."""
@@ -706,9 +764,9 @@ class Jobs:
                     if self._stop.is_set() or not self._process_ready():
                         return
                     with self._db:
-                        if self._interactive >= _INTERACTIVE_BURST and self._background():
-                            continue
-                        row = self._db.execute(
+                        burst = self._interactive >= _INTERACTIVE_BURST
+                        background = burst and self._background()
+                        row = None if background else self._db.execute(
                             """WITH queued AS (
                                    SELECT * FROM job_tasks WHERE status='queued'
                                    ORDER BY queue_seq LIMIT 1 FOR UPDATE
@@ -736,15 +794,20 @@ class Jobs:
                             else:
                                 if self._db.core_available:
                                     job_context = self._claim_scheduled_task(row, params["client_id"])
-                        elif self._interactive < _INTERACTIVE_BURST and self._background():
-                            continue
-                    if not row:
+                        elif not burst:
+                            background = self._background()
+                    if background is True:
+                        continue
+                    if not row and not background:
                         self._condition.wait(timeout=0.25)
                         continue
-                    if params is None:
+                    if row and params is None:
                         self._interactive += 1
                         self._total.record("failed", 0.0)
                         continue
+                if isinstance(background, self._DispatchClaim):
+                    self._deliver(background)
+                    continue
                 start = time.monotonic()
                 wire_context = job_context.to_wire() if job_context is not None else None
                 if self._process is None:

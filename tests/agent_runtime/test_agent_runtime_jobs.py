@@ -638,3 +638,146 @@ def test_background_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, f
                 break
             assert jobs.healthy() and time.monotonic() < deadline
             time.sleep(0.02)
+
+
+def _queue_dispatch(jobs: Jobs) -> str:
+    """Создаёт одно защищённое поручение штатным методом планировщика."""
+    from src.agent_runtime.jobs import proactive
+    from src.agent_runtime.jobs.scheduler import Schedule, Scheduler
+
+    with jobs._db as db:
+        store = Scheduler(db, jobs._state_cipher)
+        row = db.execute("SELECT 'client' AS client_id, 'parent' AS task_id, 1 AS fence").fetchone()
+        plan = Schedule(activity="replanning", grant_id="g", agent_id="bank", action="payment")
+        result = {"plan_version": 1, "version": 1, "alternatives": {"daily": "2.55"}, "measurement": {"currency": "RUB"}}
+        for _ in range(2):
+            proactive._enqueue_dispatch(store, row, plan, "private-goal", result)
+        rows = db.execute("SELECT task_id,payload FROM scheduled_tasks WHERE dedup_key='dispatch:parent:1'").fetchall()
+        assert len(rows) == 1 and b"private-goal" not in rows[0]["payload"]
+        return rows[0]["task_id"]
+
+
+@pytest.mark.parametrize("burst", [False, True])
+def test_dispatch_after_claim_commit(tmp_path: Path, burst: bool) -> None:
+    """Проверяет освобождение блокировки и видимость аренды другой сессии на обоих путях."""
+    from contextlib import closing
+    from threading import Event
+    from src.agent_runtime.jobs.queue import _INTERACTIVE_BURST
+
+    path = tmp_path / "runtime"
+    calls = []
+    entered, release = Event(), Event()
+
+    def dispatch(request):
+        """Остаётся в вызове до проверки состояния потоком теста."""
+        calls.append((request, jobs._db.in_transaction))
+        entered.set()
+        release.wait(5)
+
+    with _running(path, enabled=False) as disabled:
+        task = _queue_dispatch(disabled)
+        with disabled._db as db:
+            assert disabled._background() is False
+            assert list(db.execute("SELECT status,fence FROM scheduled_tasks").fetchone()) == ["queued", 0]
+    with _running(path, enabled=False, delegated_executor=dispatch) as jobs, closing(pg_support.connect(path)) as other:
+        jobs._interactive = _INTERACTIVE_BURST if burst else 0
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(jobs._worker)
+            try:
+                assert entered.wait(5)
+                assert jobs._condition.acquire(timeout=1)
+                try:
+                    assert jobs._interactive == 0
+                    assert len(calls) == 1 and calls[0][1] is False
+                    assert calls[0][0].operation_id == task and calls[0][0].amount == "2.55"
+                    assert other.execute("SELECT status FROM scheduled_tasks").fetchone()[0] == "running"
+                finally:
+                    jobs._condition.release()
+            finally:
+                jobs._stop.set()
+                release.set()
+            future.result(timeout=5)
+        assert not jobs.failed
+        assert list(other.execute("SELECT status,lease_owner,lease_until FROM scheduled_tasks").fetchone()) == [
+            "done", None, None,
+        ]
+        assert other.execute("SELECT count(*) FROM task_events").fetchone()[0] == 1
+
+
+def test_dispatch_lost_lease_cannot_settle(tmp_path: Path) -> None:
+    """Заменяет работающего исполнителя после истечения аренды и проверяет обе квитанции."""
+    from threading import Event
+
+    entered, release = Event(), Event()
+    deliveries = []
+
+    def dispatch(request):
+        """Задерживает первый вызов до перехвата аренды."""
+        deliveries.append(request)
+        if len(deliveries) == 1:
+            entered.set()
+            release.wait(5)
+
+    with _running(tmp_path / "runtime", enabled=False, delegated_executor=dispatch) as jobs:
+        task = _queue_dispatch(jobs)
+        with jobs._db as db:
+            stale = jobs._background()
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(jobs._deliver, stale)
+            try:
+                assert entered.wait(5)
+                with jobs._condition, jobs._db:
+                    db.execute("UPDATE scheduled_tasks SET lease_until=now()-interval '1 second'")
+                    current = jobs._background()
+                    assert current.fence == stale.fence + 1 and current.lease_owner != stale.lease_owner
+                    before = dict(db.execute("SELECT * FROM scheduled_tasks").fetchone())
+            finally:
+                release.set()
+            first.result(timeout=5)
+        assert dict(db.execute("SELECT * FROM scheduled_tasks").fetchone()) == before
+        assert not db.execute("SELECT 1 FROM task_events").fetchone()
+        jobs._deliver(current)
+        assert deliveries == [stale.dispatch, stale.dispatch]
+        assert list(db.execute("SELECT status,lease_owner,lease_until FROM scheduled_tasks").fetchone()) == [
+            "done", None, None,
+        ]
+        assert [list(row) for row in db.execute("SELECT task_id,fence FROM task_events")] == [[task, current.fence]]
+
+
+@pytest.mark.parametrize("crash", ["queued", "claimed", "delivered", "settled"])
+def test_dispatch_restart(tmp_path: Path, crash: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет перезапуск на четырёх границах и откат незавершённой записи квитанции."""
+    from src.agent_runtime.jobs.scheduler import Scheduler
+
+    path = tmp_path / "runtime"
+    calls = []
+
+    def interrupt(*args):
+        """Прерывает запись после смены статуса до фиксации квитанции."""
+        raise RuntimeError
+
+    with _running(path, enabled=False, delegated_executor=calls.append) as jobs:
+        task = _queue_dispatch(jobs)
+        if crash != "queued":
+            with jobs._db as db:
+                claim = jobs._background()
+            if crash == "delivered":
+                with monkeypatch.context() as patch, pytest.raises(RuntimeError):
+                    patch.setattr(Scheduler, "seal", interrupt)
+                    jobs._deliver(claim)
+                assert not db.execute("SELECT 1 FROM task_events").fetchone()
+            if crash == "settled":
+                jobs._deliver(claim)
+    with _running(path, enabled=False, delegated_executor=calls.append) as restarted:
+        with restarted._db as db:
+            if crash in {"claimed", "delivered"}:
+                assert restarted._background() is False
+                db.execute("UPDATE scheduled_tasks SET lease_until=now()-interval '1 second'")
+            recovered = restarted._background()
+        if crash == "settled":
+            assert recovered is False
+        else:
+            restarted._deliver(recovered)
+        assert [item.operation_id for item in calls] == [task] * (2 if crash == "delivered" else 1)
+        assert db.execute("SELECT status FROM scheduled_tasks").fetchone()[0] == "done"
+        assert db.execute("SELECT count(*) FROM task_events").fetchone()[0] == 1

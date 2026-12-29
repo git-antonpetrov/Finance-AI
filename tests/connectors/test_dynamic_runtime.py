@@ -1,8 +1,10 @@
 """Проверяет динамический маршрут штатного сервиса и привязки подтверждений к каталогу."""
 
+import base64
 from contextlib import closing
 import json
 import os
+import time
 from tests.helpers import pg_support
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -12,13 +14,22 @@ from fastapi.testclient import TestClient
 import pytest
 
 from src.agent_runtime.agents.supervisor import execution
+from src.agent_runtime.agents.supervisor.coordination import execute_transfer_pair
+from src.agent_runtime.agents.supervisor.policy import PolicyEngine
+from src.agent_runtime.jobs import proactive
+from src.agent_runtime.jobs.queue import Jobs
+from src.agent_runtime.jobs.scheduler import Schedule, Scheduler
+from src.agent_runtime.storage.authority import AuthorityStore
 from src.agent_runtime.api import server as service
 from src.agent_runtime.storage import postgres
-from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
+from src.agent_runtime.tools.connectors.runtime import DelegatedCall, DynamicRuntime
 from src.agent_runtime.tools.connectors.gateway import ExternalDenied, ExternalGateway, ExternalUncertain
 from src.agent_runtime.privacy import PrivacyEngine, PrivacyPrincipal, PrivacyScope
 from src.agent_runtime.privacy.models import EntityCategory
-from src.common.wire.connector import DelegationProof, DelegationVerifier, ExternalTool, WireResult, decode_json
+from src.common.wire.connector import (
+    DelegationClaims, DelegationProof, DelegationVerifier, ExternalTool, ExternalToolV2, WireResult,
+    canonical_json, decode_json, intent_digest,
+)
 from src.connectors import service as connector_service
 from tests.agent_runtime.test_agent_runtime import _seed_entitlement_and_job
 from tests.agent_runtime.test_agent_runtime_service import (
@@ -28,6 +39,7 @@ from tests.agent_runtime.test_agent_runtime_service import (
     _sync_entitlements,
     issuer as issuer,
 )
+from tests.agent_runtime.test_authority import Provider, TERMS, _prepare
 from tests.connectors.test_connectors import _delegate, _public, _publish
 
 
@@ -209,8 +221,9 @@ def test_recheck_after_draft_consumption(tmp_path: Path) -> None:
         )
         refs = {name: draft["confirmation"][name] for name in ("operation_id", "draft_hash")}
         assert runtime.resume(**refs, principal=principal, approved=True)["status"] == "operation_rejected"
-        result = runtime.resume(**refs, principal=principal, approved=True, authorize=guard)
-        assert result["status"] == "operation_rejected"
+        with pytest.raises(PermissionError):
+            runtime.resume(**refs, principal=principal, approved=True, authorize=guard)
+        assert runtime.resume(**refs, principal=principal, approved=True, authorize=Mock())["status"] == "operation_rejected"
         assert guard.call_count == 3
         assert not gateway.path.exists()
 
@@ -280,20 +293,29 @@ def test_signed_decision_across_restart(
             if index == downgrade:
                 _sync_entitlements(client, issuer, tier="Free", version=2)
             if downgrade == 0:
-                expected = "operation_rejected"
+                expected = "operation_uncertain" if index == 1 else "operation_completed"
                 if index == 1:
                     _sync_entitlements(client, issuer, tier="Pro", modes={"payment": "manual"}, version=3)
             if downgrade == 1:
                 expected = "operation_uncertain"
             receipt = client.post(path, headers=_signed(issuer, path, "operations:decide", body), content=body)
+            if downgrade == 0 and index == 0:
+                task_path = "/v1/tasks/" + receipt.json()["task_id"]
+                deadline = time.monotonic() + 40
+                while True:
+                    task = client.get(task_path, headers=_signed(issuer, task_path, "tasks:read")).json()
+                    if task["status"] not in {"queued", "running"}:
+                        break
+                    assert time.monotonic() < deadline
+                    time.sleep(0.1)
+                assert task["status"] == "failed" and task["error"] == "access_denied"
+                assert not calls.exists()
+                continue
             result = _result(client, issuer, receipt.json()["task_id"])
             assert result["status"] == expected, result
             assert "79991112233" not in str(result)
             if downgrade == 1 and index:
                 assert result["requires_manual_review"]
-    if downgrade == 0:
-        assert not calls.exists()
-        return
     methods = ("execute",) if downgrade == 1 else ("execute", "get_status")
     assert calls.read_text().splitlines() == [f"{method} {refs['operation_id']}" for method in methods]
 
@@ -451,6 +473,14 @@ def test_invalid_draft_never_sends(tmp_path: Path, reason: str) -> None:
             patch.object(runtime, "_save", wraps=runtime._save) as save,
             patch.object(privacy._store, "_is_expired", return_value=reason == "expired"),
         ):
+            if reason == "revoked":
+                with pytest.raises(PermissionError):
+                    runtime.resume(**refs, principal=principal, approved=True, authorize=guard)
+                save.assert_not_called()
+                assert not gateway.path.exists()
+                retry = runtime.resume(**refs, principal=principal, approved=True, authorize=Mock())
+                assert retry["status"] == "operation_uncertain"
+                return
             result = runtime.resume(**refs, principal=principal, approved=True, authorize=guard)
             assert result["status"] == "operation_rejected"
             assert all(call.args[0]["status"] != "sending" for call in save.call_args_list)
@@ -503,3 +533,254 @@ def test_status_poll_is_exclusive_and_releases_owner(tmp_path: Path) -> None:
             for _ in range(2):
                 assert runtime.resume(**options)["status"] == "operation_completed"
             assert remote.call_count == 1
+
+
+def _delegated_tool(connection: str = "primary") -> ExternalToolV2:
+    """Описывает полный набор платёжных реквизитов из одной части операции."""
+    text = {"type": "string"}
+    account = {"type": "object", "additionalProperties": False,
+               "properties": dict.fromkeys(("provider", "connection", "account"), text)}
+    schema = {
+        "type": "object", "additionalProperties": False,
+        "properties": dict(action=text, instrument=text, amount=text, currency=text, payee=text,
+                           source=account, destination=account),
+    }
+    return ExternalToolV2(**(_tool().model_dump() | dict(
+        connection_id=connection, provider_id="bank", delegated_write=True, input_schema=schema,
+    )))
+
+
+@pytest.fixture
+def delegated():
+    """Использует отдельный ключ доказательств и проверяет подпись у границы провайдера."""
+    with PrivacyEngine.for_runtime() as privacy, closing(postgres.open_postgres(postgres.state_locator())) as db:
+        store = AuthorityStore(db, privacy.state_cipher, "alice")
+        operation = _prepare(store, "transfer_self")
+        gateway = Mock(spec=ExternalGateway)
+        runtime = DynamicRuntime(gateway, privacy, postgres.state_locator())
+        signer = Ed25519PrivateKey.generate()
+        verifier = DelegationVerifier(_public(signer), store.is_active)
+        requests = []
+
+        def issue(request, grant):
+            """Формирует новое доказательство для точного намерения."""
+            claims = DelegationClaims(
+                sub=request.client_id, provider_id=request.provider_id, connection_id=request.connection_id,
+                tool_id=request.tool_id, instrument=grant.instrument, action=grant.action, grant_id=grant.grant_id,
+                grant_version=grant.grant_version, expires_at=int(time.time()) + 60, intent_digest=intent_digest(request),
+            )
+            proof = DelegationProof(
+                claims=claims, signature=base64.b64encode(signer.sign(canonical_json(claims.model_dump()))).decode(),
+            )
+            verifier.verify(request, proof)
+            requests.append(request)
+            return proof
+
+        tool = _delegated_tool()
+        gateway.available.return_value = {tool.tool_id: tool}
+        kwargs = dict(principal=PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread"),
+                      evidence=Provider(), issue_proof=issue)
+        yield runtime, store, DelegatedCall(operation, tool), kwargs, requests
+
+
+@pytest.mark.parametrize("scenario", [
+    "execute_denied", "status_denied", "reused", "sending", "response", "rollback", "cancelled", "missing",
+])
+def test_delegated_recovery(delegated, scenario: str) -> None:
+    """Проверяет обрывы по обе стороны вызова и совместную фиксацию состояния и лимита."""
+    runtime, store, call, kwargs, requests = delegated
+    remote = runtime.gateway.call
+    query = "SELECT status FROM limit_reservations WHERE reservation_id='op:0'"
+    success = WireResult(operation_id="op", status="succeeded", data={})
+    remote.return_value = success
+    if scenario in {"reused", "missing"}:
+        assert PolicyEngine(store, kwargs["evidence"]).evaluate(call.operation).status == "reserved"
+        if scenario == "missing":
+            runtime.gateway.available.return_value = {}
+            assert runtime.execute_delegated(call, **kwargs)["requires_manual_review"]
+            remote.assert_not_called()
+            assert store.db.execute(query).fetchone()[0] == "reserved"
+            return
+    if scenario in {"execute_denied", "cancelled"}:
+        remote.side_effect = [ExternalDenied() if scenario == "execute_denied" else
+                              WireResult(operation_id="op", status="cancelled", data={})]
+        result = runtime.execute_delegated(call, **kwargs)
+        assert result["external_data"]["status"] == ("rejected" if scenario == "execute_denied" else "cancelled")
+        assert store.db.execute(query).fetchone()[0] == "released"
+        assert runtime.execute_delegated(call, **kwargs) == result
+        assert remote.call_count == 1
+        return
+    if scenario == "rollback":
+        with patch.object(runtime, "_save", side_effect=RuntimeError), pytest.raises(RuntimeError):
+            runtime.execute_delegated(call, **kwargs)
+        assert not store.db.execute(query).fetchone()
+        remote.assert_not_called()
+        return
+    if scenario == "status_denied":
+        remote.side_effect = [ExternalUncertain(), ExternalDenied(), ExternalDenied(), ExternalDenied()]
+        for _ in range(5):
+            assert runtime.execute_delegated(call, **kwargs)["requires_manual_review"]
+        assert [c.kwargs["method"] for c in remote.call_args_list] == ["execute"] + ["get_status"] * 3
+        assert store.db.execute(query).fetchone()[0] == "reserved"
+        return
+    if scenario in {"sending", "response"}:
+        target = "_send_delegated" if scenario == "sending" else "_settle_delegated"
+        with patch.object(runtime, target, side_effect=RuntimeError), pytest.raises(RuntimeError):
+            runtime.execute_delegated(call, **kwargs)
+        assert store.db.execute(query).fetchone()[0] == "reserved"
+        state, _ = runtime._read("op", kwargs["principal"])
+        assert state["status"] == "sending" and state["reservation_keys"] == ["op:0"]
+    restarted = DynamicRuntime(runtime.gateway, runtime.privacy, runtime.path)
+    assert restarted.execute_delegated(call, **kwargs)["status"] == "operation_completed"
+    assert store.db.execute(query).fetchone()[0] == "committed"
+    assert remote.call_args.kwargs["method"] == "get_status" and remote.call_args.kwargs["proof"] is None
+    assert len(requests) == (1 if scenario == "response" else 0)
+
+
+@pytest.mark.parametrize("scenario", ["denied", "rejected", "uncertain", "stopped", "missing", "unapproved"])
+def test_independent_compensation(delegated, scenario: str) -> None:
+    """Разрешает обратный перевод только после доказанного отказа второй части."""
+    runtime, store, first, kwargs, requests = delegated
+    op, tool = first.operation, first.tool
+    second = DelegatedCall(op.model_copy(update={"operation_id": "next"}), tool)
+    leg = op.legs[0]
+    reverse = leg.model_copy(update={"source": leg.destination, "destination": leg.source, "grant_id": "reverse"})
+    if scenario != "unapproved":
+        store.issue(reverse.model_dump(exclude={"amount", "distribution_grant_id", "entitlement_version"}) | TERMS)
+    undo = DelegatedCall(op.model_copy(update={"operation_id": "undo", "legs": (reverse,)}), _delegated_tool("secondary"))
+    gateway = runtime.gateway
+
+    def send(target, *, operation_id, **params):
+        """Вызывает остановку после успеха первой части или теряет ответ второй."""
+        if operation_id == "next":
+            gateway.available.return_value = {tool.tool_id: undo.tool}
+            if scenario == "stopped":
+                store.stop({"stop_id": "stop"}, active=True)
+            if scenario == "uncertain":
+                raise ExternalUncertain()
+            if scenario == "denied":
+                raise ExternalDenied()
+            return WireResult(operation_id=operation_id, status="rejected", data={})
+        return WireResult(operation_id=operation_id, status="succeeded", data={})
+
+    gateway.call.side_effect = send
+    result = execute_transfer_pair(runtime, first, second, None if scenario == "missing" else undo, **kwargs)
+    keys = dict(store.db.execute("SELECT reservation_id,status FROM limit_reservations").fetchall())
+    assert keys["op:0"] == "committed"
+    assert keys["next:0"] == ("reserved" if scenario == "uncertain" else "released")
+    if scenario in {"denied", "rejected"}:
+        assert result["compensation"]["operation_id"] == "undo"
+        assert keys["undo:0"] == "committed"
+        assert [request.operation_id for request in requests] == ["op", "next", "undo"]
+        assert len({c.kwargs["proof"].signature for c in gateway.call.call_args_list}) == 3
+        assert execute_transfer_pair(runtime, first, second, undo, **kwargs) == result
+        changed = DelegatedCall(undo.operation.model_copy(update={"operation_id": "other"}), undo.tool)
+        assert execute_transfer_pair(runtime, first, second, changed, **kwargs)["requires_manual_review"]
+        assert gateway.call.call_count == 3
+    else:
+        assert result["requires_manual_review"]
+        assert gateway.call.call_count == 2 and "undo:0" not in keys
+
+
+def test_delegated_atomic_settlement(delegated) -> None:
+    """Откатывает закрытие обоих резервов при обрыве записи результата."""
+    runtime, store, first, kwargs, _ = delegated
+    leg = first.operation.legs[0]
+    terms = leg.model_dump(exclude={"amount", "distribution_grant_id", "entitlement_version"})
+    store.issue(terms | TERMS | {"grant_id": "distribution", "action": "balance_distribution"})
+    operation = first.operation.model_copy(update={
+        "action": "balance_distribution", "legs": (leg.model_copy(update={"distribution_grant_id": "distribution"}),),
+    })
+    call = DelegatedCall(operation, first.tool)
+    remote = runtime.gateway.call
+    remote.return_value = WireResult(operation_id="op", status="succeeded", data={})
+    save = runtime._save
+
+    def interrupt(state, *args, **options):
+        """Прерывает транзакцию после обновления статуса операции."""
+        payload = save(state, *args, **options)
+        if state["status"] == "succeeded":
+            raise RuntimeError
+        return payload
+
+    with patch.object(runtime, "_save", side_effect=interrupt), pytest.raises(RuntimeError):
+        runtime.execute_delegated(call, **kwargs)
+    query = "SELECT status FROM limit_reservations"
+    assert [row[0] for row in store.db.execute(query)] == ["reserved", "reserved"]
+    assert runtime._read("op", kwargs["principal"])[0]["status"] == "sending"
+    assert runtime.execute_delegated(call, **kwargs)["status"] == "operation_completed"
+    assert [row[0] for row in store.db.execute(query)] == ["committed", "committed"]
+    assert [item.kwargs["method"] for item in remote.call_args_list] == ["execute", "get_status"]
+
+
+def test_delegated_revocation_during_issue(delegated) -> None:
+    """Остановка между выдачей доказательства и вызовом исключает отправку."""
+    runtime, store, call, kwargs, _ = delegated
+    issue = kwargs["issue_proof"]
+
+    def stop(request, grant):
+        """Проверяет несовпадение версии, владельца и остановку после подписи."""
+        proof = issue(request, grant)
+        assert not store.is_active(proof.claims.model_copy(update={"grant_version": 2}))
+        assert not store.is_active(proof.claims.model_copy(update={"sub": "other"}))
+        store.stop({"stop_id": "pause"}, active=True)
+        assert not store.is_active(proof.claims)
+        return proof
+
+    kwargs["issue_proof"] = stop
+    assert runtime.execute_delegated(call, **kwargs)["status"] == "operation_rejected"
+    runtime.gateway.call.assert_not_called()
+    assert store.db.execute("SELECT status FROM limit_reservations").fetchone()[0] == "released"
+
+
+@pytest.mark.parametrize("phase", ["checkpoint", "claim", "sending", "response"])
+def test_restart_dispatch_through_runtime(delegated, phase: str) -> None:
+    """Восстанавливает доставку по устойчивому идентификатору на четырёх границах сбоя."""
+    runtime, store, first, kwargs, _ = delegated
+    remote = runtime.gateway.call
+    outcomes = []
+
+    class Interrupted(BaseException):
+        """Моделирует потерю процесса без записи результата доставки."""
+
+    def deliver(dispatch: proactive.DelegatedDispatch) -> None:
+        """Восстанавливает условия из доверенного плана и проверяет задание до допуска."""
+        leg = first.operation.legs[0]
+        assert (dispatch.client_id, dispatch.agent_id, dispatch.grant_id) == (store.owner, leg.agent_id, leg.grant_id)
+        assert (dispatch.amount, dispatch.currency, dispatch.action) == (leg.amount, leg.currency, leg.action)
+        operation = first.operation.model_copy(update={"operation_id": dispatch.operation_id})
+        current = DynamicRuntime(runtime.gateway, runtime.privacy, runtime.path)
+        outcomes.append(current.execute_delegated(DelegatedCall(operation, first.tool), **kwargs))
+
+    with closing(Jobs(runtime.path, dict, enabled=False, delegated_executor=deliver)) as jobs:
+        jobs.start()
+        with jobs._db as db:
+            scheduler = Scheduler(db, jobs._state_cipher)
+            row = db.execute("SELECT 'alice' AS client_id, 'parent' AS task_id, 1 AS fence").fetchone()
+            plan = Schedule(activity="replanning", grant_id="g", agent_id="agent", action="transfer_self")
+            result = {"plan_version": 1, "version": 1, "alternatives": {"daily": "0.40"},
+                      "measurement": {"currency": "RUB"}}
+            proactive._enqueue_dispatch(scheduler, row, plan, "goal", result)
+            key = db.execute("SELECT task_id FROM scheduled_tasks").fetchone()[0]
+        remote.return_value = WireResult(operation_id=key, status="succeeded", data={})
+        if phase != "checkpoint":
+            with db:
+                claim = jobs._background()
+            if phase in {"sending", "response"}:
+                target = "_send_delegated" if phase == "sending" else "_settle_delegated"
+                with patch.object(DynamicRuntime, target, side_effect=Interrupted), pytest.raises(Interrupted):
+                    jobs._deliver(claim)
+                assert db.execute("SELECT status FROM limit_reservations").fetchone()[0] == "reserved"
+
+    with closing(Jobs(runtime.path, dict, enabled=False, delegated_executor=deliver)) as jobs:
+        jobs.start()
+        with jobs._db as db:
+            db.execute("UPDATE scheduled_tasks SET lease_until=now()-interval '1 second' WHERE status='running'")
+            claim = jobs._background()
+        jobs._deliver(claim)
+        assert db.execute("SELECT count(*) FROM task_events").fetchone()[0] == 1
+        assert db.execute("SELECT status FROM limit_reservations").fetchone()[0] == "committed"
+        assert [item["status"] for item in outcomes] == ["operation_completed"]
+        expected = {"sending": ["get_status"], "response": ["execute", "get_status"]}.get(phase, ["execute"])
+        assert [c.kwargs["method"] for c in remote.call_args_list] == expected
+        assert {c.kwargs["operation_id"] for c in remote.call_args_list} == {key}

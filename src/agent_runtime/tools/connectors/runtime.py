@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -11,14 +12,20 @@ import secrets
 from typing import Any
 from uuid import uuid4
 
-from src.common.wire.connector import ExternalTool, ExternalToolV2, WireResult, canonical_json, validate_payload
+from src.common.wire.connector import (
+    DelegationProof, DriverRequestV2, ExternalTool, ExternalToolV2, WireResult, canonical_json, intent_digest,
+    validate_payload,
+)
 
 from . import reconciliation, selection
 from .gateway import ExternalDenied, ExternalGateway, ExternalUncertain
+from ...agents.supervisor.policy import EvidenceSource, Operation, PolicyEngine
 from ...privacy import TOKEN_REGEX, PrivacyEngine, PrivacyError, PrivacyPrincipal, PrivacyScope, TrustZone
 from ...privacy.models import SAFE_PLACEHOLDERS, EntityCategory
 from ...privacy.policies import permits_tool_token
 from ...storage import postgres
+from ...storage.authority import AuthorityError, AuthorityStore, Grant
+from ...storage.entitlements import current_entitlements, execution_mode
 
 _TABLE = "runtime_connector_operations"
 _PENDING = frozenset({"sending", "uncertain", "pending"})
@@ -55,6 +62,18 @@ def _owner(principal: PrivacyPrincipal) -> str:
 
 class _Changed(ValueError):
     """Другая обработка успела изменить состояние операции."""
+
+
+@dataclass(frozen=True)
+class DelegatedCall:
+    """Связывает одну независимо сверяемую операцию с точным снимком инструмента."""
+
+    operation: Operation
+    tool: ExternalToolV2
+    sequence_digest: str | None = None
+
+
+ProofIssuer = Callable[[DriverRequestV2, Grant], DelegationProof]
 
 
 class DynamicRuntime:
@@ -212,7 +231,8 @@ class DynamicRuntime:
                     return _failure()
                 source = original[0]
                 if (
-                    source["draft"]["tool_id"] != tool.tool_id or source["draft"]["digest"] != tool.digest
+                    source.get("delegated")
+                    or source["draft"]["tool_id"] != tool.tool_id or source["draft"]["digest"] != tool.digest
                     or source["draft"]["cancel_operation_id"] or source["status"] not in _PENDING
                 ):
                     return _failure()
@@ -268,6 +288,8 @@ class DynamicRuntime:
                 return None
             state, previous = saved
             draft = state["draft"]
+            if state.get("delegated"):
+                return _failure()
             expected_hash = hashlib.sha256(canonical_json(draft)).hexdigest()
             if not draft_hash or not secrets.compare_digest(expected_hash, draft_hash):
                 return _failure()
@@ -320,6 +342,7 @@ class DynamicRuntime:
         tool_id = tool.tool_id
         client_id = principal.owner_client_id
         checking = state["status"] in _PENDING
+        consumed = False
         if checking and not tool.supports_status:
             return reconciliation.escalate(uncertain)
         try:
@@ -345,6 +368,7 @@ class DynamicRuntime:
                     domain=tool.domain, draft_hash=hashlib.sha256(canonical_json(draft)).hexdigest(),
                     resolved_details=arguments,
                 )
+                consumed = True
                 claimed = dict(state, status="sending")
             with db:
                 if authorize is not None:
@@ -352,7 +376,13 @@ class DynamicRuntime:
                 previous = self._save(claimed, principal, previous, transaction=db)
         except _Changed:
             raise
-        except (PermissionError, ValueError, PrivacyError):
+        except PermissionError:
+            if checking:
+                return reconciliation.escalate(uncertain)
+            if consumed:
+                self._reject(state, principal, previous)
+            raise
+        except (ValueError, PrivacyError):
             return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
 
         try:
@@ -383,8 +413,158 @@ class DynamicRuntime:
                 self._save(dict(state, status=status, result=result), principal, previous, transaction=db)
             return result
         except ExternalDenied:
-            return uncertain if checking else self._reject(state, principal, previous)
+            return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
         except _Changed:
+            raise
+        except PermissionError:
+            if checking:
+                return reconciliation.escalate(uncertain)
             raise
         except (ExternalUncertain, PrivacyError, ValueError):
             return uncertain
+
+    def execute_delegated(
+        self, call: DelegatedCall, *, principal: PrivacyPrincipal, evidence: EvidenceSource,
+        issue_proof: ProofIssuer,
+    ) -> dict:
+        """Отправляет одну часть плана однократно. Повтор читает только статус того же поручения."""
+        try:
+            return self._execute_delegated(call, principal, evidence, issue_proof)
+        except (AuthorityError, PermissionError):
+            return _failure()
+
+    def _execute_delegated(
+        self, call: DelegatedCall, principal: PrivacyPrincipal, evidence: EvidenceSource, issue_proof: ProofIssuer,
+    ) -> dict:
+        """Удерживает блокировку операции, освобождая транзакцию до обращения к провайдеру."""
+        operation, tool = call.operation, call.tool
+        owner, key = principal.owner_client_id, operation.operation_id
+        uncertain = reconciliation.escalate(_result(tool.tool_id, key, "uncertain", {}))
+        if len(operation.legs) != 1:
+            return _failure()
+        leg = operation.legs[0]
+        if (leg.source.provider, leg.source.connection) != (tool.provider_id, tool.connection_id):
+            return _failure()
+        draft = {
+            "operation_id": key, "tool_id": tool.tool_id, "digest": tool.digest, "kind": tool.kind,
+            "provider_id": tool.provider_id, "connection_id": tool.connection_id,
+            "operation": operation.model_dump(mode="json"), "sequence_digest": call.sequence_digest,
+        }
+        with closing(postgres.open_postgres(self.path)) as db:
+            if not db.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(current_schema() || ':operation:' || %s, 0))",
+                (key,),
+            ).fetchone()[0]:
+                return uncertain
+            saved = self._read(key, principal)
+            if saved:
+                state, previous = saved
+                if not state.get("delegated") or state["draft"] != draft:
+                    return uncertain
+                if state["status"] not in _PENDING:
+                    return state["result"]
+            store = AuthorityStore(db, self.privacy.state_cipher, owner)
+            available = self.select_delegated_write(principal, tool)
+            if saved:
+                if available is None:
+                    return uncertain
+                checking = True
+            else:
+                with db:
+                    decision = PolicyEngine(store, evidence).evaluate(operation)
+                    if decision.status != "reserved":
+                        return _failure()
+                    checking = decision.reused
+                    if available is None and not checking:
+                        raise AuthorityError("Инструмент недоступен.")
+                    state = {
+                        "draft": draft, "delegated": True, "status": "sending",
+                        "reservation_keys": list(decision.reservations), "decision_id": decision.decision_id,
+                    }
+                    previous = self._save(state, principal, transaction=db)
+                if available is None:
+                    return uncertain
+            if checking:
+                claimed = reconciliation.claim_check(state)
+                if claimed is None:
+                    return uncertain
+                previous = self._save(claimed, principal, previous)
+                state = claimed
+            return self._send_delegated(
+                call, principal, store, state, previous, checking, issue_proof, uncertain,
+            )
+
+    def _send_delegated(
+        self, call: DelegatedCall, principal: PrivacyPrincipal, store: AuthorityStore,
+        state: dict, previous: bytes, checking: bool, issue_proof: ProofIssuer, uncertain: dict,
+    ) -> dict:
+        """Сверяет точное намерение и атомарно закрывает резервы только по конечному исходу."""
+        tool, operation = call.tool, call.operation
+        key, leg = operation.operation_id, operation.legs[0]
+        proof = None
+        arguments = {}
+        if not checking:
+            try:
+                grant = store.active(leg.grant_id)
+                arguments = leg.model_dump(mode="json", exclude_none=True, exclude={
+                    "grant_id", "distribution_grant_id", "entitlement_version", "agent_id", "risk",
+                })
+                validate_payload(tool.input_schema, arguments)
+                request = DriverRequestV2(
+                    protocol=2, mode="delegated", tool_id=tool.tool_id, client_id=store.owner,
+                    provider_id=tool.provider_id, connection_id=tool.connection_id, digest=tool.digest,
+                    operation_id=key, arguments=arguments,
+                )
+                digest = intent_digest(request)
+                if not callable(issue_proof):
+                    raise AuthorityError()
+                proof = issue_proof(request, grant)
+                if (
+                    not isinstance(proof, DelegationProof) or proof.claims.intent_digest != digest
+                    or proof.claims.tool_id != tool.tool_id or proof.claims.grant_id != grant.grant_id
+                ):
+                    raise AuthorityError()
+                with store.atomic():
+                    settings = current_entitlements(store.db, store.cipher, store.owner)
+                    if (
+                        settings.version != leg.entitlement_version or not store.is_active(proof.claims)
+                        or execution_mode(settings, leg.action) != "automatic"
+                        or execution_mode(settings, operation.action) != "automatic"
+                    ):
+                        raise AuthorityError()
+                    if leg.distribution_grant_id:
+                        store.active(leg.distribution_grant_id)
+            except (ValueError, OSError, PrivacyError, ExternalUncertain):
+                return self._settle_delegated(store, principal, state, previous, "rejected", {}, denied=True)
+        try:
+            reply = self.gateway.call(
+                tool, client_id=store.owner, arguments=arguments, operation_id=key,
+                method="get_status" if checking else "execute", proof=proof,
+            )
+            if reply.operation_id != key:
+                return uncertain
+            status, data = reply.status, self._safe_data(reply, principal)
+        except ExternalDenied:
+            if checking:
+                return uncertain
+            status, data = "rejected", {}
+        except (ExternalUncertain, PrivacyError, ValueError, OSError):
+            return uncertain
+        if status in {"pending", "uncertain"}:
+            return uncertain
+        return self._settle_delegated(store, principal, state, previous, status, data)
+
+    def _settle_delegated(
+        self, store: AuthorityStore, principal: PrivacyPrincipal, state: dict, previous: bytes,
+        status: str, data: dict, *, denied: bool = False,
+    ) -> dict:
+        """Связывает подтверждённый результат с расходом или освобождением всей суммы."""
+        if status not in {"succeeded", "cancelled", "rejected"}:
+            raise AuthorityError()
+        draft = state["draft"]
+        result = _failure() if denied else _result(draft["tool_id"], draft["operation_id"], status, data)
+        with store.db:
+            for key in state["reservation_keys"]:
+                store.finalize(key, committed=status == "succeeded")
+            self._save(dict(state, status=status, result=result), principal, previous, transaction=store.db)
+        return result

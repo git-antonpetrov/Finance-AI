@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import socketserver
-from threading import Thread
+from threading import Thread, get_ident
 import time
 from unittest.mock import Mock
 
@@ -99,9 +99,11 @@ def test_delegated_driver_boundary(
     delegated = _delegate(confirmed, issuer)
     signature = delegated["authorization"]["proof"]["signature"]
     active_version = 7
+    verification_threads = []
 
     def is_active(claims) -> bool:
         """Имитирует доступный реестр, отзыв и отказ проверки без записи секрета в журнал."""
+        verification_threads.append(get_ident())
         if active_version is None:
             raise OSError(signature)
         return claims.grant_version == active_version
@@ -111,6 +113,7 @@ def test_delegated_driver_boundary(
 
     async def dispatch(directory, channel, method, call, origins):
         """Проверяет границу службы и сериализацию реального драйвера."""
+        assert get_ident() not in verification_threads
         assert isinstance(call, DriverRequestV2)
         route, message = driver_envelope(channel, method, call, origins)
         assert route == {"api": f"/v2/{method}", "mcp": "/mcp", "browser": "/v2/scenario"}[channel]

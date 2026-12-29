@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, localcontext
 import json
 import re
@@ -12,6 +12,8 @@ from typing import Annotated, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from src.common.wire.connector import DelegationClaims
 
 from ..privacy import PrivacyError
 from ..privacy.store import StateCipher
@@ -68,6 +70,7 @@ class Grant(Scope):
     """Закрепляет область полномочия и лимиты в одной валюте."""
 
     grant_id: Identifier
+    grant_version: int = Field(default=1, gt=0)
     valid_from: str
     expires_at: str
     per_operation: str
@@ -178,7 +181,7 @@ class AuthorityStore:
             key = grant.grant_id
             existing = self._existing(key)
             if existing is not None:
-                if existing != grant.model_dump():
+                if Grant.model_validate(existing) != grant:
                     raise AuthorityError()
                 return key
             if datetime.fromisoformat(grant.expires_at) <= self.now():
@@ -289,16 +292,73 @@ class AuthorityStore:
             or not datetime.fromisoformat(grant.valid_from) <= self.now() < datetime.fromisoformat(grant.expires_at)
         ):
             raise AuthorityError()
-        for stop_id, payload in self.db.execute(
-            """SELECT grant_id,payload FROM authority_grants
-               WHERE client_id=%s AND starts_with(grant_id,'stop:') AND revoked_at IS NULL""",
-            (self.owner,),
-        ):
-            if Stop.model_validate(self._read("authority_grants", stop_id, payload)).matches(grant):
-                raise AuthorityError()
+        self.check_stops(action=grant.action, agent_id=grant.agent_id)
         return grant
 
+    def check_stops(self, *, action: str | None = None, agent_id: str | None = None) -> None:
+        """Запрещает пересечение с активной остановкой даже без выданного полномочия."""
+        with self.atomic():
+            for key, payload in self.db.execute(
+                """SELECT grant_id,payload FROM authority_grants
+                   WHERE client_id=%s AND starts_with(grant_id,'stop:') AND revoked_at IS NULL""",
+                (self.owner,),
+            ):
+                stop = Stop.model_validate(self._read("authority_grants", key, payload))
+                if (action is None or stop.action in (None, action)) and (
+                    agent_id is None or stop.agent_id in (None, agent_id)
+                ):
+                    raise AuthorityError()
+
+    def is_active(self, claims: DelegationClaims) -> bool:
+        """Проверяет область и версию подписанного полномочия перед вызовом."""
+        if not isinstance(claims, DelegationClaims) or claims.sub != self.owner:
+            return False
+        try:
+            with self.atomic():
+                grant = self._active(claims.grant_id)
+                return (
+                    grant.grant_version == claims.grant_version and grant.action == claims.action
+                    and grant.instrument == claims.instrument and grant.source.provider == claims.provider_id
+                    and grant.source.connection == claims.connection_id and claims.expires_at > self.now().timestamp()
+                )
+        except (AuthorityError, postgres.PostgresError):
+            return False
+
+    def headroom(self, grant_id: str) -> Decimal:
+        """Возвращает доступную сумму следующей операции без создания резерва."""
+        with self.atomic(), localcontext() as ctx:
+            ctx.prec = 60
+            grant = self._active(grant_id)
+            day = self.db.execute("SELECT (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date").fetchone()[0]
+            return self._remaining(grant, day)
+
+    def _remaining(self, grant: Grant, day: date) -> Decimal:
+        """Вычитает расходы и открытые резервы текущего дня и месяца."""
+        daily = monthly = Decimal(0)
+        for reservation, payload, booked in self.db.execute(
+            """SELECT reservation_id,payload,(created_at AT TIME ZONE 'Europe/Moscow')::date
+               FROM limit_reservations WHERE client_id=%s AND grant_id=%s AND status<>'released'
+               AND created_at >= %s::timestamp AT TIME ZONE 'Europe/Moscow'""",
+            (self.owner, grant.grant_id, day.replace(day=1)),
+        ):
+            data = self._read("limit_reservations", reservation, payload)
+            if data["grant_id"] != grant.grant_id:
+                raise AuthorityError()
+            used = money(data["amount"])
+            monthly += used
+            if booked == day:
+                daily += used
+        return max(Decimal(0), min(
+            money(grant.per_operation), money(grant.per_day) - daily, money(grant.per_month) - monthly,
+        ))
+
     def reserve(self, grant_id: str, key: str, amount: Decimal | str, fingerprint: str = "") -> str:
+        """Возвращает совместимый статус без признака новой записи."""
+        return self.reserve_once(grant_id, key, amount, fingerprint)[0]
+
+    def reserve_once(
+        self, grant_id: str, key: str, amount: Decimal | str, fingerprint: str = "",
+    ) -> tuple[str, bool]:
         """Резервирует сумму операции в московских сутках и месяце под блокировкой.
 
         Возвращает исходный статус при совпадении ключа и всех параметров.
@@ -309,7 +369,6 @@ class AuthorityStore:
             value = money(amount)
             if not isinstance(key, str) or not key.strip() or "|" in key or len(key) > 256:
                 raise AuthorityError()
-            grant = self._active(grant_id)
             previous = self.db.execute(
                 """SELECT grant_id,status,payload FROM limit_reservations
                    WHERE client_id=%s AND reservation_id=%s FOR UPDATE""",
@@ -324,25 +383,12 @@ class AuthorityStore:
                     or data["fingerprint"] != fingerprint
                 ):
                     raise AuthorityError()
-                return previous["status"]
+                return previous["status"], False
+            grant = self._active(grant_id)
             created, day = self.db.execute(
                 "SELECT t, (t AT TIME ZONE 'Europe/Moscow')::date FROM clock_timestamp() AS t"
             ).fetchone()
-            daily = monthly = value
-            for reservation, payload, date in self.db.execute(
-                """SELECT reservation_id,payload,(created_at AT TIME ZONE 'Europe/Moscow')::date
-                   FROM limit_reservations WHERE client_id=%s AND grant_id=%s AND status<>'released'
-                   AND created_at >= %s::timestamp AT TIME ZONE 'Europe/Moscow'""",
-                (self.owner, grant_id, day.replace(day=1)),
-            ):
-                data = self._read("limit_reservations", reservation, payload)
-                if data["grant_id"] != grant_id:
-                    raise AuthorityError()
-                used = money(data["amount"])
-                monthly += used
-                if date == day:
-                    daily += used
-            if value > money(grant.per_operation) or daily > money(grant.per_day) or monthly > money(grant.per_month):
+            if value > self._remaining(grant, day):
                 raise AuthorityError()
             payload = self._seal(
                 "limit_reservations", key, {"grant_id": grant_id, "amount": str(value), "fingerprint": fingerprint}
@@ -353,7 +399,7 @@ class AuthorityStore:
                    VALUES (%s,%s,'total',%s,%s,'reserved',%s,%s)""",
                 (self.owner, grant_id, key, key, payload, created),
             )
-            return "reserved"
+            return "reserved", True
 
     def finalize(self, key: str, *, committed: bool) -> bool:
         """Подтверждает расход или освобождает резерв после сверки. Повтор возвращает False."""

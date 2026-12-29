@@ -71,6 +71,7 @@ class Decision:
     status: Literal["denied", "confirmation_required", "reserved"]
     decision_id: str
     reservations: tuple[str, ...] = ()
+    reused: bool = False
 
 
 class _Pause(Exception):
@@ -105,10 +106,11 @@ class PolicyEngine:
         store = self.store
         with store.atomic():
             keys = ()
+            reused = False
             try:
                 with store.atomic(), localcontext() as ctx:
                     ctx.prec = 60
-                    keys = self._check(operation)
+                    keys, reused = self._check(operation)
                 status = "reserved"
             except _Pause:
                 status = "confirmation_required"
@@ -117,9 +119,9 @@ class PolicyEngine:
             decision_id = store.record(
                 {"operation": operation.model_dump(mode="json"), "status": status, "reservations": keys}
             )
-            return Decision(status, decision_id, keys)
+            return Decision(status, decision_id, keys, reused)
 
-    def _check(self, operation: Operation) -> tuple[str, ...]:
+    def _check(self, operation: Operation) -> tuple[tuple[str, ...], bool]:
         """Сверяет версию, режим, область каждого полномочия и суммарные лимиты."""
         store = self.store
         if self.evidence is None or operation.registry_version != store.registry.version:
@@ -186,13 +188,16 @@ class PolicyEngine:
             raise AuthorityError()
         digest = sha256(operation.model_dump_json().encode()).hexdigest()
         keys = []
+        creation = set()
         for index, (grant_id, total) in enumerate(sorted(totals.items())):
             key = f"{operation.operation_id}:{index}"
-            if store.reserve(grant_id, key, total, digest) != "reserved":
+            status, created = store.reserve_once(grant_id, key, total, digest)
+            creation.add(created)
+            if status != "reserved" or len(creation) != 1:
                 raise AuthorityError()
             keys.append(key)
         if store.now() >= expires:
             raise AuthorityError()
         if manual:
             raise _Pause()
-        return tuple(keys)
+        return tuple(keys), False in creation

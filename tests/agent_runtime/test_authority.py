@@ -5,10 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from threading import Barrier
 
 import pytest
 
+from src.agent_runtime.agents.supervisor.graph import EntitlementGuard
 from src.agent_runtime.agents.supervisor.policy import Capability, Leg, Operation, Ownership, PolicyEngine
 from src.agent_runtime.privacy.store import StateCipher
 from src.agent_runtime.storage import postgres
@@ -94,7 +96,7 @@ def _prepare(store: AuthorityStore, action: str = "payment", tier: str = "Ultra"
     """Создаёт доверенную версию и по одному полномочию для каждого типа действия."""
     settings = Entitlements("snapshot", 1, EXPIRY, tier, dict.fromkeys(ACTIONS.actions | {action}, mode))
     with store.db:
-        save_trusted_entitlements(store.db, CIPHER, store.owner, settings)
+        save_trusted_entitlements(store.db, store.cipher, store.owner, settings)
     distribution = action == "balance_distribution"
     kind = "transfer_self" if distribution else action
     leg = Leg(
@@ -280,3 +282,54 @@ def test_sanitization_and_savepoint(store: AuthorityStore) -> None:
     db.core_available = False
     with pytest.raises(postgres.OperationalError):
         store.records()
+
+
+def test_stops_without_grants(store: AuthorityStore) -> None:
+    """Применяет остановку к ручному подтверждению даже без полномочия."""
+    settings = Entitlements("snapshot", 1, EXPIRY, "Pro", {"payment": "manual"})
+    with store.db:
+        save_trusted_entitlements(store.db, store.cipher, store.owner, settings)
+    guard = EntitlementGuard("runtime", store.cipher)
+    stop = dict(stop_id="pause", action="payment", agent_id="bank")
+    store.stop(stop, active=True)
+    store.check_stops(action="transfer_self")
+    store.check_stops(action="payment", agent_id="other")
+    with pytest.raises(PermissionError):
+        guard.authorize_write_action(store.owner, "test.payment", "bank")
+    store.stop(stop, active=False)
+    guard.authorize_write_action(store.owner, "test.payment", "bank")
+
+
+def test_reserve_once_after_revocation(store: AuthorityStore) -> None:
+    """Повтор читает прежнее состояние без повторного допуска и сверяет все параметры."""
+    _prepare(store)
+    assert store.headroom("g") == Decimal("1.00")
+    assert store.reserve_once("g", "key", "1", "hash") == ("reserved", True)
+    assert store.reserve("g", "other", "0.75") == "reserved"
+    assert store.headroom("g") == Decimal("0.25")
+    store.revoke("g")
+    assert store.reserve_once("g", "key", "1.00", "hash") == ("reserved", False)
+    for args in [("other", "key", "1", "hash"), ("g", "key", "2", "hash"), ("g", "key", "1", "other")]:
+        with pytest.raises(AuthorityError):
+            store.reserve_once(*args)
+    with pytest.raises(AuthorityError):
+        store.reserve("g", "new", "0.01")
+
+
+@pytest.mark.parametrize("scenario", ["mixed", "committed", "released"])
+def test_policy_reuse_and_atomic_denial(store: AuthorityStore, scenario: str) -> None:
+    """Не оставляет новых резервов при смешанном или уже закрытом наборе."""
+    op = _prepare(store, "balance_distribution")
+    policy = PolicyEngine(store, Provider())
+    if scenario == "mixed":
+        store.reserve("g", "op:1", "0.80", sha256(op.model_dump_json().encode()).hexdigest())
+    else:
+        fresh = policy.evaluate(op)
+        assert fresh.status == "reserved" and not fresh.reused
+        duplicate = policy.evaluate(op)
+        assert duplicate.reused and duplicate.reservations == fresh.reservations
+        store.finalize("op:1", committed=scenario == "committed")
+    assert policy.evaluate(op).status == "denied"
+    assert store.db.execute("SELECT count(*) FROM limit_reservations").fetchone()[0] == (
+        1 if scenario == "mixed" else 2
+    )

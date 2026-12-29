@@ -109,7 +109,7 @@ def create_app(
         call = await parse_call(request)
         _, verified = current_catalog()
         try:
-            tool = verify_request(verified, call, method, verifier=verifier)
+            tool = await asyncio.to_thread(verify_request, verified, call, method, verifier=verifier)
             command = call.driver_request() if isinstance(call, WireRequestV2) else call
         except ValueError:
             raise HTTPException(403, "operation_not_allowed") from None
@@ -158,7 +158,7 @@ def main() -> None:
         os.environ["CONNECTOR_KIND"], os.environ["AGENT_RUNTIME_CONNECTOR_KEY"],
         Path(os.environ.get("CONNECTOR_CATALOG", "/app/catalog/catalog.json")),
         Path(os.environ.get("CONNECTOR_DRIVER_DIR", "/app/drivers")),
-        os.environ.get("CONNECTOR_BROWSER_ORIGINS", ""),
+        os.environ.get("CONNECTOR_BROWSER_ORIGINS", ""), verifier=None,
     )
     serve(app, Path(os.environ.get("CONNECTOR_SOCKET", "/app/run/connector.sock")))
 

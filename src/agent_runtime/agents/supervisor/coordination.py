@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from hashlib import sha256
 import json
 from operator import add
 from typing import Annotated, Any, Literal, TypedDict
@@ -10,11 +12,11 @@ from typing import Annotated, Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send
 
-from src.common.wire.connector import ExternalTool, validate_payload
+from src.common.wire.connector import ExternalTool, canonical_json, validate_payload
 
 from ...privacy import PrivacyPrincipal
 from ...storage.entitlements import Entitlements, permits_activity
-from ...tools.connectors.runtime import DynamicRuntime
+from ...tools.connectors.runtime import DelegatedCall, DynamicRuntime, ProofIssuer
 from ..analytics.graph import AnalyticsRuntime
 from ..banking import graph as banking
 from ..digital_ruble import graph as digital
@@ -22,6 +24,7 @@ from ..investments import graph as investments
 from ..knowledge.models import Mode
 from ..knowledge.routing import choose_mode, consultation, requires_check, valid_question
 from ..strategies.graph import compare
+from .policy import EvidenceSource
 from .planning import MAX_WAVES, Plan, Task, TaskResult, result
 
 
@@ -241,3 +244,56 @@ class Coordinator:
         except PlanLimit:
             return stopped("plan_limit")
         return state["output"]
+
+
+def execute_transfer_pair(
+    runtime: DynamicRuntime, first: DelegatedCall, second: DelegatedCall, compensation: DelegatedCall | None,
+    *, principal: PrivacyPrincipal, evidence: EvidenceSource, issue_proof: ProofIssuer,
+) -> dict:
+    """Сверяет две части по порядку. Обратный перевод требует собственного допуска и доказательства."""
+    manual = {"status": "operation_uncertain", "requires_manual_review": True}
+    calls = (first, second)
+    if (
+        first.operation.operation_id == second.operation.operation_id
+        or any(len(call.operation.legs) != 1 for call in calls)
+        or first.operation.legs[0].action != "transfer_self"
+    ):
+        return manual
+
+    # Фиксирует все части до первой отправки, чтобы повтор не мог подменить обратный перевод.
+    sequence = sha256(canonical_json({
+        "steps": [
+            {"operation": item.operation.model_dump(mode="json"), "tool": item.tool.model_dump(mode="json")}
+            for item in (first, second, compensation) if item is not None
+        ],
+    })).hexdigest()
+
+    def execute(call: DelegatedCall) -> dict:
+        """Каждый шаг проходит полную политику, включая проверку актуальных остановок."""
+        return runtime.execute_delegated(
+            replace(call, sequence_digest=sequence), principal=principal, evidence=evidence, issue_proof=issue_proof,
+        )
+
+    initial = execute(first)
+    if initial["status"] != "operation_completed":
+        return initial
+    outcome = execute(second)
+    if outcome["status"] == "operation_completed":
+        return outcome
+    if (
+        outcome.get("external_data", {}).get("status") != "rejected" or compensation is None
+        or len(compensation.operation.legs) != 1
+        or compensation.operation.operation_id in {call.operation.operation_id for call in calls}
+    ):
+        return manual
+    original, reverse = first.operation.legs[0], compensation.operation.legs[0]
+    if (
+        reverse.action != "transfer_self" or reverse.source != original.destination
+        or reverse.destination != original.source or reverse.currency != original.currency
+        or reverse.amount != original.amount or reverse.grant_id == original.grant_id
+    ):
+        return manual
+    restored = execute(compensation)
+    if restored["status"] != "operation_completed":
+        return manual
+    return dict(outcome, compensation=restored["external_data"])

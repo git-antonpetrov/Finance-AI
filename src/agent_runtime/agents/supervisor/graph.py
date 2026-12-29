@@ -52,6 +52,7 @@ from ...shared.models import (
     validate_identifier,
 )
 from ...storage import postgres
+from ...storage.authority import AuthorityError, AuthorityStore
 from ...storage.checkpointer import PostgresCheckpointSaver
 from ...storage.entitlements import (
     ACTIONS,
@@ -247,6 +248,10 @@ class EntitlementGuard:
                 raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.") from exc
             if not _allows_write_action(settings, action):
                 raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
+            try:
+                AuthorityStore(conn, self._state_cipher, client_id).check_stops(action=action)
+            except AuthorityError as exc:
+                raise PermissionError("Действие остановлено.") from exc
 
         if db is not None:
             _check_on(db)

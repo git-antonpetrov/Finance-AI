@@ -262,3 +262,69 @@ def test_expired_snapshot_fails_closed(state) -> None:
         save_trusted_entitlements(db, cipher, "alice", Entitlements("2", 2, expiry, "Max", {}))
         db.execute("SELECT pg_sleep(1)")
         assert proactive.evaluate(store, "alice", Schedule(), None) == {"status": "denied"}
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_dispatch_checkpoint_atomicity_and_headroom(state, reserved: bool) -> None:
+    """Проверяет остаток лимита и совместный откат расчёта и дочернего поручения."""
+    from src.agent_runtime.storage.goals import PostgresGoalStore
+
+    db, cipher = state
+    now = db.execute("SELECT now()").fetchone()[0] - timedelta(days=2)
+    deadline = now + timedelta(days=10)
+    scope = dict(agent_id="bank", action="payment", grant_id="g")
+    with db:
+        store = Scheduler(db, cipher, lambda: now)
+        goals = PostgresGoalStore(conn=db, state_cipher=cipher)
+        authority = AuthorityStore(db, cipher, "alice")
+        save_trusted_entitlements(db, cipher, "alice", _settings("Ultra", mode="automatic"))
+        authority.issue(dict(
+            **scope, instrument="card", source=dict(provider="a", connection="c", account="b"),
+            payee="p", risk="low", currency="RUB", valid_from="2020-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z", per_operation="50", per_day="50", per_month="500",
+        ))
+        if reserved:
+            authority.reserve("g", "previous", "41")
+        plan = Schedule(source_task="goal:reserve", interval=43200, activity="replanning", **scope)
+        task = store.enqueue("alice", plan)
+
+        def observe(amount: str) -> None:
+            """Фиксирует измерение через штатный шаг с проверкой поколения."""
+            save = goals.update_goal if goals.get_goal("alice", "reserve") else goals.create_goal
+            save("alice", "reserve", {
+                "title": "Резерв",
+                "horizon": {"horizon_type": "short", "deadline": deadline},
+                "progress": {"status": "active", "current_amount": amount, "target_amount": "200",
+                             "currency": "RUB", "updated_at": now},
+            })
+            row = db.execute(
+                """UPDATE scheduled_tasks SET status='running',lease_owner='w',fence=fence+1,
+                   lease_until=now()+interval '5 seconds' WHERE task_id=%s RETURNING *""", (task,),
+            ).fetchone()
+            proactive.checkpoint(store, row)
+
+        observe("100")
+    now += timedelta(days=1)
+    query = "SELECT * FROM scheduled_tasks WHERE starts_with(dedup_key,'dispatch:')"
+    with pytest.raises(RuntimeError), db:
+        observe("101")
+        assert len(db.execute(query).fetchall()) == (0 if reserved else 1)
+        raise RuntimeError
+    assert not db.execute(query).fetchone()
+    with db:
+        assert goals.get_latest_plan_version("alice", "forecast:" + task) is None
+        observe("101")
+        child = db.execute(query).fetchone()
+        key = f"step:{task}:2"
+        receipt = db.execute("SELECT payload FROM task_events WHERE event_id=%s", (key,)).fetchone()[0]
+        result = store.read("alice", "task_events", key, receipt)
+        if reserved:
+            assert child is None and result["decision"] == "manual_review"
+            return
+        assert child["dedup_key"] == f"dispatch:{task}:2" and child["status"] == "queued"
+        request = proactive.DelegatedDispatch.model_validate(
+            store.read("alice", "scheduled_tasks", child["task_id"], child["payload"])
+        )
+        assert request.plan_version == result["plan_version"] == 1
+        assert request.amount == "10.00" and request.goal_id == "reserve" and request.source_fence == 2
+        assert request.operation_id == child["task_id"] and child["due_at"] == now

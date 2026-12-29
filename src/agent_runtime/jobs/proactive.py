@@ -4,13 +4,52 @@ from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from math import ceil
+from uuid import uuid4
 
 from ..storage import postgres
-from ..storage.authority import AuthorityError, AuthorityStore
+from ..storage.authority import AuthorityError, AuthorityStore, StrictRecord
 from ..storage.entitlements import EntitlementError, current_entitlements, execution_mode, permits_activity
 from ..storage.goals import GoalStatus, GoalStorageError, PostgresGoalStore
 from .events import AgentSignal, ProviderSignal
 from .scheduler import Schedule, Scheduler
+
+
+class DelegatedDispatch(StrictRecord):
+    """Передаёт расчёт на повторную авторизацию с неизменным ключом операции."""
+
+    client_id: str
+    operation_id: str
+    source_task: str
+    source_fence: int
+    goal_id: str
+    plan_version: int
+    entitlement_version: int
+    grant_id: str
+    agent_id: str
+    action: str
+    amount: str
+    currency: str
+
+
+def _enqueue_dispatch(
+    store: Scheduler, row: postgres.Row, plan: Schedule, goal_id: str, result: dict
+) -> None:
+    """Фиксирует одно поручение на версию расчёта в транзакции контрольной точки."""
+    owner, task, fence = row["client_id"], row["task_id"], row["fence"]
+    child = str(uuid4())
+    dispatch = DelegatedDispatch(
+        client_id=owner, operation_id=child, source_task=task, source_fence=fence,
+        goal_id=goal_id, plan_version=result["plan_version"], entitlement_version=result["version"],
+        grant_id=plan.grant_id, agent_id=plan.agent_id, action=plan.action,
+        amount=result["alternatives"]["daily"], currency=result["measurement"]["currency"],
+    )
+    payload = store.seal(owner, "scheduled_tasks", child, dispatch.model_dump())
+    store.db.execute(
+        """INSERT INTO scheduled_tasks (client_id,task_id,dedup_key,status,due_at,payload)
+           VALUES (%s,%s,%s,'queued',%s,%s) ON CONFLICT (client_id,dedup_key) DO NOTHING""",
+        (owner, child, f"dispatch:{task}:{fence}", store.now(), payload),
+    )
+    store.notify()
 
 
 def _last_measurement(store: Scheduler, owner: str, task: str) -> dict | None:
@@ -88,8 +127,9 @@ def _forecast(store: Scheduler, owner: str, task: str, plan: Schedule, goal_id: 
         result.update(decision="proposal", alternatives={"single": str(deficit), "daily": str(daily), "days": days})
         if plan.activity == "proposals":
             return result
-        grant = AuthorityStore(store.db, store.cipher, owner).active(plan.grant_id)
-        limit = min(Decimal(grant.per_operation), Decimal(grant.per_day), Decimal(grant.per_month))
+        authority = AuthorityStore(store.db, store.cipher, owner)
+        grant = authority.active(plan.grant_id)
+        limit = authority.headroom(plan.grant_id)
         if (
             any(not conflict.resolved for conflict in goal.payload.conflicts)
             or grant.currency != progress.currency or daily > limit
@@ -268,6 +308,8 @@ def checkpoint(store: Scheduler, row: postgres.Row) -> None:
     if result.get("decision") == "strategy":
         try:
             _record_strategy(store, owner, task, goal_id, result)
+            if result["decision"] == "strategy":
+                _enqueue_dispatch(store, row, plan, goal_id, result)
         except GoalStorageError as error:
             raise ValueError("Не удалось сохранить расчёт.") from error
     receipt = f"step:{task}:{fence}"
