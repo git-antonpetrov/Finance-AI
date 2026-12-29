@@ -5,9 +5,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from redis.exceptions import RedisError
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -15,13 +16,23 @@ from src.admin.servers.rag.api.signed import NO_STORE_HEADERS, read_request_body
 from src.admin.servers.shared.db.database import get_db
 from src.admin.servers.shared.db.models import AgentRequest
 from src.admin.servers.shared.db.rag_schemas import REPORT_KEY, REPORT_TTL, Core, RuntimeReport, Subgraph, Totals
-from src.common.wire.rag import REPORT_PATH, REPORT_SUBGRAPHS, REQUEST_PATH, TOPICS
+from src.common.wire.rag import (
+    GAP_CATEGORIES,
+    GAP_PROTOCOL_VERSION,
+    GAP_REASONS,
+    GAP_REQUEST_PATH,
+    GAP_SOURCES,
+    REPORT_PATH,
+    REPORT_SUBGRAPHS,
+    REQUEST_PATH,
+    TOPICS,
+)
 
 _CORPUS = "main"
 
 router = APIRouter(tags=["RAG Runtime"])
 
-__all__ = ["Core", "RuntimeReport", "Subgraph", "Totals", "router"]
+__all__ = ["Core", "RuntimeReport", "StructuredGapRequest", "Subgraph", "Totals", "router"]
 
 
 class TopicRequest(BaseModel):
@@ -29,6 +40,49 @@ class TopicRequest(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
     topic: str
+
+
+class StructuredGapRequest(BaseModel):
+    """Задаёт строго ограниченный структурированный запрос о пробеле знаний без сырого текста."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    version: str
+    category: str
+    source: str
+    reason_code: str
+
+    @field_validator("version")
+    @classmethod
+    def _validate_version(cls, value: str) -> str:
+        """Проверяет поддерживаемую версию протокола пробелов знаний."""
+        if value != GAP_PROTOCOL_VERSION:
+            raise ValueError("Неподдерживаемая версия протокола")
+        return value
+
+    @field_validator("category")
+    @classmethod
+    def _validate_category(cls, value: str) -> str:
+        """Проверяет допустимую категорию пробела знаний."""
+        if value not in GAP_CATEGORIES:
+            raise ValueError("Недопустимая категория пробела")
+        return value
+
+    @field_validator("source")
+    @classmethod
+    def _validate_source(cls, value: str) -> str:
+        """Проверяет допустимый источник сигнала о пробеле знаний."""
+        if value not in GAP_SOURCES:
+            raise ValueError("Недопустимый источник пробела")
+        return value
+
+    @field_validator("reason_code")
+    @classmethod
+    def _validate_reason_code(cls, value: str) -> str:
+        """Проверяет допустимый код причины пробела знаний."""
+        if value not in GAP_REASONS:
+            raise ValueError("Недопустимый код причины пробела")
+        return value
 
 
 @router.post(REPORT_PATH)
@@ -99,3 +153,58 @@ async def suggest_document(request: Request, db: Annotated[AsyncSession, Depends
                 )
             )
     return sign_response(JSONResponse({"ok": True}), nonce, canonical)
+
+
+@router.post(GAP_REQUEST_PATH)
+async def report_knowledge_gap(request: Request, db: Annotated[AsyncSession, Depends(get_db)]) -> Response:
+    """Принимает подписанный структурированный сигнал о пробеле знаний и дедуплицирует ожидающую заявку."""
+    body = await read_request_body(request, 512)
+    nonce, canonical = await verified_request(request, body)
+    try:
+        gap = StructuredGapRequest.model_validate_json(body)
+    except ValueError:
+        raise HTTPException(
+            status_code=422, detail="Некорректная заявка о пробеле знаний", headers=NO_STORE_HEADERS
+        ) from None
+
+    gap_key = f"{gap.category}:{gap.source}:{gap.reason_code}"
+    canonical_doc_name = f"gap:{gap_key}"
+    deduplicated = False
+    try:
+        async with db.begin():
+            if db.get_bind().dialect.name == "postgresql":
+                await db.execute(select(func.pg_advisory_xact_lock(func.hashtext("rag-gap:" + gap_key))))
+            pending = await db.execute(
+                select(AgentRequest.id)
+                .where(
+                    AgentRequest.agent_name == _CORPUS,
+                    AgentRequest.document_name_ru == canonical_doc_name,
+                    AgentRequest.status == "pending",
+                )
+                .limit(1)
+            )
+            if pending.first() is None:
+                db.add(
+                    AgentRequest(
+                        agent_name=_CORPUS,
+                        document_name_ru=canonical_doc_name,
+                        document_name_en=canonical_doc_name,
+                        justification_ru=(
+                            f"Структурированный пробел знаний ({gap.version}): "
+                            f"category={gap.category}, source={gap.source}, reason={gap.reason_code}."
+                        ),
+                        justification_en=(
+                            f"Structured knowledge gap ({gap.version}): "
+                            f"category={gap.category}, source={gap.source}, reason={gap.reason_code}."
+                        ),
+                        status="pending",
+                    )
+                )
+            else:
+                deduplicated = True
+    except (SQLAlchemyError, OSError):
+        raise HTTPException(
+            status_code=503, detail="Сохранение заявки о пробеле знаний недоступно", headers=NO_STORE_HEADERS
+        ) from None
+
+    return sign_response(JSONResponse({"ok": True, "deduplicated": deduplicated}), nonce, canonical)

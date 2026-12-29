@@ -16,10 +16,19 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from src.common.wire.rag import REPORT_PATH, REQUEST_PATH, receipt_payload, request_payload, response_receipt
+from src.common.wire.rag import (
+    GAP_PROTOCOL_VERSION,
+    GAP_REQUEST_PATH,
+    REPORT_PATH,
+    REQUEST_PATH,
+    receipt_payload,
+    request_payload,
+    response_receipt,
+)
 from tests.helpers.crypto_material import create_test_ca_and_client_cert
 from tests.helpers.memory_redis import MemoryRedis
 
@@ -290,3 +299,115 @@ def _raise_replay_error(*args, **kwargs):
 def _empty_redis_reply(*args, **kwargs) -> None:
     """Имитирует неоднозначный пустой ответ Redis о статусе отзыва."""
     return None
+
+
+class _UnavailableDatabase:
+    """Имитирует недоступность базы данных при открытии транзакции сохранения заявки."""
+
+    def __init__(self, error: Exception):
+        """Сохраняет исключение, которое должно возникнуть при старте транзакции."""
+        self._error = error
+
+    @asynccontextmanager
+    async def begin(self):
+        """Вызывает заданную ошибку доступности БД."""
+        raise self._error
+        yield
+
+
+def test_signed_structured_gap_persists_and_deduplicates(rag_system) -> None:
+    """Проверяет приём подписанного структурированного пробела, квитанцию и дедупликацию."""
+    client, engine, models, cert, key, signer, _ = rag_system
+    payload = {
+        "version": GAP_PROTOCOL_VERSION,
+        "category": "banking_tariff",
+        "source": "bank",
+        "reason_code": "rag.empty",
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    headers_first, canonical_first = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    first = client.post(GAP_REQUEST_PATH, content=body, headers=headers_first)
+    assert first.status_code == 200
+    assert first.json() == {"ok": True, "deduplicated": False}
+    _verify_receipt(signer, first, headers_first, canonical_first)
+    assert client.post(GAP_REQUEST_PATH, content=body, headers=headers_first).status_code == 409
+
+    headers_second, canonical_second = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    second = client.post(GAP_REQUEST_PATH, content=body, headers=headers_second)
+    assert second.status_code == 200
+    assert second.json() == {"ok": True, "deduplicated": True}
+    _verify_receipt(signer, second, headers_second, canonical_second)
+
+    with Session(engine) as session:
+        record = session.query(models.AgentRequest).one()
+        assert record.agent_name == "main"
+        assert record.status == "pending"
+        assert record.document_name_ru == "gap:banking_tariff:bank:rag.empty"
+        assert record.document_name_en == "gap:banking_tariff:bank:rag.empty"
+        assert GAP_PROTOCOL_VERSION in record.justification_ru
+        assert GAP_PROTOCOL_VERSION in record.justification_en
+
+
+def test_signed_structured_gap_rejects_invalid_extra_and_oversized(rag_system) -> None:
+    """Отклоняет неизвестные поля, сырые запросы, неверные значения перечислимых полей и тело > 512 Б."""
+    client, engine, models, cert, key, _, _ = rag_system
+    valid = {
+        "version": GAP_PROTOCOL_VERSION,
+        "category": "tax_reporting",
+        "source": "knowledge",
+        "reason_code": "rag.missing_source",
+    }
+    invalid_payloads = [
+        valid | {"version": "rag-gap-v2"},
+        valid | {"category": "unknown_category"},
+        valid | {"source": "unknown_source"},
+        valid | {"reason_code": "rag.unknown"},
+        valid | {"query": "какой тариф по карте Ивана"},
+        valid | {"raw_query": "ИНН 7701234567"},
+        valid | {"user_id": "u-123"},
+        {k: v for k, v in valid.items() if k != "reason_code"},
+    ]
+    for candidate in invalid_payloads:
+        body = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+        headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+        response = client.post(GAP_REQUEST_PATH, content=body, headers=headers)
+        assert response.status_code == 422
+        assert response.headers["Cache-Control"] == "no-store"
+
+    oversized = json.dumps(valid).encode("utf-8").ljust(513)
+    headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, oversized)
+    too_large = client.post(GAP_REQUEST_PATH, content=oversized, headers=headers)
+    assert too_large.status_code == 413
+    assert too_large.headers["Cache-Control"] == "no-store"
+
+    with Session(engine) as session:
+        assert session.query(models.AgentRequest).count() == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("SELECT 1", {}, Exception("db down")),
+        OSError("connection refused"),
+    ],
+)
+def test_signed_structured_gap_returns_503_when_db_unavailable(rag_system, monkeypatch, error) -> None:
+    """Возвращает 503 и запрещает кэширование при недоступности базы данных."""
+    rag_server = import_module("src.admin.servers.rag.api.app")
+    shared_db = import_module("src.admin.servers.shared.db.database")
+    client, _, _, cert, key, _, _ = rag_system
+    monkeypatch.setitem(rag_server.app.dependency_overrides, shared_db.get_db, lambda: _UnavailableDatabase(error))
+
+    body = json.dumps(
+        {
+            "version": GAP_PROTOCOL_VERSION,
+            "category": "macro_rates",
+            "source": "supervisor",
+            "reason_code": "rag.unavailable",
+        }
+    ).encode("utf-8")
+    headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    response = client.post(GAP_REQUEST_PATH, content=body, headers=headers)
+    assert response.status_code == 503
+    assert response.headers["Cache-Control"] == "no-store"
