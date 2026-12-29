@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from tests.smoke.smoke_dynamic import _REQUEST, RuntimeClient
+from tests.smoke.smoke_dynamic import _REQUEST, RuntimeClient, sync_entitlements
 
 if TYPE_CHECKING:
     from tests.smoke.smoke_core import CoreStack
@@ -142,6 +142,7 @@ asyncio.run(read_requests())
 def run_scenario(stack: CoreStack) -> None:
     """Проверяет пополнение пустого корпуса и поиск документа до и после перезапуска ядра."""
     api = _ComposeClient(stack)
+    sync_entitlements(api, ["client-1"])
     _check_missing_document(stack, api)
     hit = _seed_corpus(stack)
     create = api.sign("client-1", "/v1/dialogs", "dialogs:create", expected=201)
