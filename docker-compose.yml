@@ -21,6 +21,25 @@ x-connector: &connector
   <<: *driver
   network_mode: none
 
+# Профиль seccomp для Chromium из https://github.com/microsoft/playwright/blob/ae935a43d9e376e4759548f6b3c6905c7b282333/utils/docker/seccomp_profile.json
+# SHA256 исходника cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849.
+# Для chroot снято условие CAP_SYS_CHROOT, чтобы Chromium мог вызвать его в своём пространстве имён.
+# SHA256 локального файла (LF) 888d853d34ce54f0f84e7e0f3c9c60ab3b55afd7db9cb4054fddf91f63ac8f8c.
+x-bank-driver: &bank-driver
+  <<: *driver
+  build:
+    context: .
+    dockerfile: src/connectors/browser/Dockerfile
+  init: true
+  security_opt: ["no-new-privileges:true", "seccomp=./src/connectors/browser/seccomp.json"]
+  mem_limit: 1g
+  cpus: 1.0
+  pids_limit: 192
+  ipc: private
+  shm_size: 256m
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=256m,mode=700,uid=10001,gid=10001
+
 services:
 
   root-ca:
@@ -826,6 +845,120 @@ services:
       - tavily_driver_socket:/app/run
       - ./.secrets/connectors/api:/app/catalog:ro
 
+  digital-demo-driver:
+    <<: *driver
+    profiles: ["connectors"]
+    command: ["python", "-m", "src.connectors.sandbox.driver"]
+    network_mode: none
+    environment:
+      - CONNECTOR_KIND=digital_demo
+      - CONNECTOR_SOCKET=/app/drivers/digital_demo.sock
+      - CONNECTOR_CATALOG=/app/catalog/catalog.json
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+    volumes:
+      - connector_sandbox_drivers:/app/drivers
+      - ./.secrets/connectors/sandbox:/app/catalog:ro
+
+  tinvest-mcp-driver:
+    <<: *driver
+    profiles: ["tinvest"]
+    command: ["python", "-m", "src.connectors.mcp.tinvest_driver"]
+    networks: [tinvest_mcp_net]
+    environment:
+      - CONNECTOR_KIND=tinvest_mcp
+      - CONNECTOR_SOCKET=/app/drivers/tinvest_mcp.sock
+      - CONNECTOR_CATALOG=/app/catalog/catalog.json
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+      - TINVEST_TOKEN_DIR=/app/tokens
+      - TINVEST_CA_FILE=${TINVEST_CA_FILE:-}
+    volumes:
+      - connector_mcp_drivers:/app/drivers
+      - ./.secrets/connectors/mcp:/app/catalog:ro
+      - ./.secrets/tinvest/tokens:/app/tokens:ro
+      - ./.secrets/tinvest/ca:/app/ca:ro
+
+  tbank-web-driver:
+    <<: *bank-driver
+    profiles: ["tbank"]
+    command: ["python", "-m", "src.connectors.browser.bank_driver", "tbank_web"]
+    networks: [tbank_web_net]
+    environment:
+      - CONNECTOR_KIND=tbank_web
+      - CONNECTOR_SOCKET=/app/drivers/tbank_web.sock
+      - CONNECTOR_CATALOG=/app/catalog/catalog.json
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+      - BROWSER_PROFILE_DIR=/app/profiles
+      - BROWSER_KEY_FILE=/app/keys/profile.key
+    volumes:
+      - tbank_web_driver_socket:/app/drivers
+      - ./.secrets/connectors/browser:/app/catalog:ro
+      - ./.secrets/banks/tbank_web/profiles:/app/profiles
+      - ./.secrets/banks/tbank_web/keys:/app/keys:ro
+
+  sber-web-driver:
+    <<: *bank-driver
+    profiles: ["sber"]
+    command: ["python", "-m", "src.connectors.browser.bank_driver", "sber_web"]
+    networks: [sber_web_net]
+    environment:
+      - CONNECTOR_KIND=sber_web
+      - CONNECTOR_SOCKET=/app/drivers/sber_web.sock
+      - CONNECTOR_CATALOG=/app/catalog/catalog.json
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+      - BROWSER_PROFILE_DIR=/app/profiles
+      - BROWSER_KEY_FILE=/app/keys/profile.key
+    volumes:
+      - sber_web_driver_socket:/app/drivers
+      - ./.secrets/connectors/browser:/app/catalog:ro
+      - ./.secrets/banks/sber_web/profiles:/app/profiles
+      - ./.secrets/banks/sber_web/keys:/app/keys:ro
+
+  alfa-web-driver:
+    <<: *bank-driver
+    profiles: ["alfa"]
+    command: ["python", "-m", "src.connectors.browser.bank_driver", "alfa_web"]
+    networks: [alfa_web_net]
+    environment:
+      - CONNECTOR_KIND=alfa_web
+      - CONNECTOR_SOCKET=/app/drivers/alfa_web.sock
+      - CONNECTOR_CATALOG=/app/catalog/catalog.json
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+      - BROWSER_PROFILE_DIR=/app/profiles
+      - BROWSER_KEY_FILE=/app/keys/profile.key
+    volumes:
+      - alfa_web_driver_socket:/app/drivers
+      - ./.secrets/connectors/browser:/app/catalog:ro
+      - ./.secrets/banks/alfa_web/profiles:/app/profiles
+      - ./.secrets/banks/alfa_web/keys:/app/keys:ro
+
+  vtb-web-driver:
+    <<: *bank-driver
+    profiles: ["vtb"]
+    command: ["python", "-m", "src.connectors.browser.bank_driver", "vtb_web"]
+    networks: [vtb_web_net]
+    environment:
+      - CONNECTOR_KIND=vtb_web
+      - CONNECTOR_SOCKET=/app/drivers/vtb_web.sock
+      - CONNECTOR_CATALOG=/app/catalog/catalog.json
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+      - BROWSER_PROFILE_DIR=/app/profiles
+      - BROWSER_KEY_FILE=/app/keys/profile.key
+    volumes:
+      - vtb_web_driver_socket:/app/drivers
+      - ./.secrets/connectors/browser:/app/catalog:ro
+      - ./.secrets/banks/vtb_web/profiles:/app/profiles
+      - ./.secrets/banks/vtb_web/keys:/app/keys:ro
+
+  connector-sandbox:
+    <<: *connector
+    environment:
+      - CONNECTOR_KIND=sandbox
+      - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
+    volumes:
+      - connector_sandbox_socket:/app/run
+      - connector_sandbox_drivers:/app/drivers:ro
+      - ./.secrets/connectors/sandbox:/app/catalog:ro
+
   connector-api:
     <<: *connector
     environment:
@@ -847,6 +980,10 @@ services:
     volumes:
       - connector_browser_socket:/app/run
       - connector_browser_drivers:/app/drivers:ro
+      - tbank_web_driver_socket:/app/tbank_web:ro
+      - sber_web_driver_socket:/app/sber_web:ro
+      - alfa_web_driver_socket:/app/alfa_web:ro
+      - vtb_web_driver_socket:/app/vtb_web:ro
       - ./.secrets/connectors/browser:/app/catalog:ro
 
   connector-mcp:
@@ -949,6 +1086,7 @@ services:
       - connector_api_socket:/app/connectors/api:ro
       - connector_mcp_socket:/app/connectors/mcp:ro
       - connector_browser_socket:/app/connectors/browser:ro
+      - connector_sandbox_socket:/app/connectors/sandbox:ro
       - agent_runtime_rag_certs:/app/certs:ro
       - ./data:/app/data:ro
     healthcheck:
@@ -1028,6 +1166,16 @@ networks:
       config:
         - subnet: 10.90.70.0/24
           gateway: 10.90.70.1
+  tinvest_mcp_net:
+    driver: bridge
+  tbank_web_net:
+    driver: bridge
+  sber_web_net:
+    driver: bridge
+  alfa_web_net:
+    driver: bridge
+  vtb_web_net:
+    driver: bridge
   tavily_net:
     driver: bridge
   vertex_net:
@@ -1067,7 +1215,13 @@ volumes:
   agent_runtime_jobs_key:
   connector_api_socket:
   connector_mcp_socket:
+  connector_sandbox_socket:
+  connector_sandbox_drivers:
   connector_browser_socket:
   connector_api_drivers:
   connector_mcp_drivers:
   connector_browser_drivers:
+  tbank_web_driver_socket:
+  sber_web_driver_socket:
+  alfa_web_driver_socket:
+  vtb_web_driver_socket:

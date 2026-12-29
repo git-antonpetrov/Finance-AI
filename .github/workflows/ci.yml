@@ -62,7 +62,8 @@ jobs:
           port=$(docker port "$pg" 5432/tcp | cut -d: -f2)
           export TEST_POSTGRES_DSN="postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:$port/postgres"
           unset POSTGRES_PASSWORD
-          python -m pytest
+          # Драйвер банка проверяется отдельно в test-bank-browser с Chromium и профилем seccomp.
+          python -m pytest --ignore=tests/connectors/test_bank_driver.py
 
       - name: Verify ChromaDB index after container recreation
         timeout-minutes: 5
@@ -72,6 +73,7 @@ jobs:
         run: |
           docker build -t faa-runtime-smoke:local -t faa-direct-check:local -f src/agent_runtime/Dockerfile .
           docker build -t faa-connector-smoke:local -f src/connectors/Dockerfile .
+          docker build -t faa-browser-smoke:local -f src/connectors/browser/Dockerfile .
 
       - name: Verify Gramine Direct, TLS egress and signed connector updates
         timeout-minutes: 20
@@ -86,6 +88,38 @@ jobs:
       - name: Verify signed dialogs through Gramine, LiteLLM and RAG in Compose
         timeout-minutes: 35
         run: python tests/smoke/smoke_core.py
+
+  test-bank-browser:
+    name: Bank driver tests in sandboxed Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build browser driver and test-only layer
+        run: |
+          docker build -t faa-browser:local -f src/connectors/browser/Dockerfile .
+          docker build --build-arg TEST_HTTPX2 -t faa-browser-tests:local - <<'EOF'
+          FROM faa-browser:local
+          USER root
+          ARG TEST_HTTPX2
+          RUN python -m pip install --no-cache-dir pytest==9.2.0 "$TEST_HTTPX2"
+          USER 10001:10001
+          RUN python -c "import playwright.async_api"
+          EOF
+
+      - name: Run bank driver tests without network access
+        run: |
+          docker run --rm --init --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --security-opt seccomp=./src/connectors/browser/seccomp.json \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=700,uid=10001,gid=10001 \
+            --ipc private --shm-size 256m --pids-limit 192 --memory 1g --cpus 1 \
+            -v "$PWD/pytest.ini:/app/pytest.ini:ro" \
+            -v "$PWD/scripts/security/build_provider_catalog.py:/app/scripts/security/build_provider_catalog.py:ro" \
+            -v "$PWD/tests/connectors/test_bank_driver.py:/app/tests/connectors/test_bank_driver.py:ro" \
+            faa-browser-tests:local python -m pytest --noconftest \
+            -o cache_dir=/tmp/pytest_cache tests/connectors/test_bank_driver.py
 
   build-desktop-macos:
     name: macOS desktop client

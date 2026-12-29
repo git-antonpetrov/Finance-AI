@@ -1,12 +1,13 @@
 """Преобразует разрешённый вызов в протокол локального исполнителя выбранного типа.
 
 Драйвер сопоставляет утверждённый tool_id со своим списком допустимых операций.
-Его Unix-сокет задаётся подписанным provider_id в отдельном томе данного типа.
+Его Unix-сокет задаётся подписанным provider_id в томе канала или конкретного поставщика.
 Ни пользователь, ни модель не управляют адресом, методом RPC или сценарием.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 import re
@@ -16,7 +17,8 @@ from typing import Any
 import httpx
 
 from src.common.wire.connector import (
-    MAX_WIRE_BYTES, DriverRequestV2, WireRequest, WireResult, canonical_json, decode_json,
+    BANK_PROVIDERS, MAX_WIRE_BYTES, PROVIDER_KINDS, DriverRequestV2, WireRequest, WireResult, canonical_json,
+    VerifiedCatalog, decode_json, provider_action, provider_schemas, validate_payload, validate_result, verify_driver,
 )
 
 
@@ -33,12 +35,26 @@ def browser_origins(setting: str) -> dict[str, str]:
 
 def driver_envelope(
     kind: str, method: str, request: WireRequest | DriverRequestV2, origins: dict[str, str],
+    *, snapshot: VerifiedCatalog | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Формирует команду без подстановки аргументов в пути, имена методов и источники."""
     if type(request) not in (WireRequest, DriverRequestV2):
         raise ValueError("Драйвер принимает только очищенную команду.")
     data = request.model_dump()
     version = "v2" if isinstance(request, DriverRequestV2) else "v1"
+    if kind == "sandbox" or request.provider_id in PROVIDER_KINDS:
+        if PROVIDER_KINDS.get(request.provider_id) != kind or not isinstance(request, DriverRequestV2):
+            raise ValueError("Поставщик требует протокол v2.")
+        action = provider_action(request.provider_id, request.tool_id, request.client_id, request.connection_id)
+        if snapshot is not None:
+            verify_driver(snapshot, request, method)
+        else:
+            if request.mode != "read" or method != "execute" or action not in {"accounts", "portfolio", "simulate"}:
+                raise ValueError("Для действия требуется проверенная привязка.")
+            _, inputs, _ = provider_schemas(request.provider_id, action)
+            validate_payload(inputs, request.arguments)
+        if kind == "sandbox":
+            return "/v2/execute", data
     if kind == "api":
         if isinstance(request, DriverRequestV2) and request.provider_id in {"rag", "tavily"}:
             # Встроенный драйвер повторно сверяет конверт чтения с каталогом на общем маршруте.
@@ -81,20 +97,24 @@ def parse_response(raw: bytes, kind: str, operation_id: str) -> WireResult:
 
 async def call_driver(
     directory: Path, kind: str, method: str, request: WireRequest | DriverRequestV2, origins: dict[str, str],
+    *, snapshot: VerifiedCatalog | None = None,
 ) -> WireResult:
     """Обращается к закрытому сокету без перенаправлений, автоматического повтора и распаковки."""
-    if kind == "api" and request.provider_id in {"rag", "tavily"}:
+    if (
+        (kind == "api" and request.provider_id in {"rag", "tavily"})
+        or (kind == "browser" and request.provider_id in BANK_PROVIDERS)
+    ):
         directory = directory.parent / request.provider_id
     address = directory / f"{request.provider_id}.sock"
     info = address.lstat()
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("Небезопасный сокет исполнителя.")
-    path, message = driver_envelope(kind, method, request, origins)
+    path, message = driver_envelope(kind, method, request, origins, snapshot=snapshot)
     body = canonical_json(message)
     if len(body) > MAX_WIRE_BYTES:
         raise ValueError("Превышен размер запроса к драйверу.")
     transport = httpx.AsyncHTTPTransport(uds=str(address), retries=0)
-    async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=10) as client:
+    async with asyncio.timeout(10), httpx.AsyncClient(transport=transport, trust_env=False, timeout=10) as client:
         async with client.stream(
             "POST", "http://localhost" + path, content=body,
             headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
@@ -106,4 +126,7 @@ async def call_driver(
                 if len(raw) + len(chunk) > MAX_WIRE_BYTES:
                     raise ValueError("Превышен размер ответа исполнителя.")
                 raw.extend(chunk)
-            return parse_response(bytes(raw), kind, request.operation_id)
+            result = parse_response(bytes(raw), kind, request.operation_id)
+            if snapshot is not None:
+                validate_result(verify_driver(snapshot, request, method), request, result)
+            return result

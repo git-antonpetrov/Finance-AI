@@ -76,6 +76,12 @@
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\models.py">
       <Link>Agents\Digital Ruble\models.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\planning.py">
+      <Link>Agents\Digital Ruble\planning.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\program.py">
+      <Link>Agents\Digital Ruble\program.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\smart_contracts\__init__.py">
       <Link>Agents\Digital Ruble\Smart Contracts\__init__.py</Link>
     </Compile>
@@ -147,6 +153,9 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\supervisor\policy.py">
       <Link>Agents\Supervisor\policy.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\supervisor\tool_loop.py">
+      <Link>Agents\Supervisor\tool_loop.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\api\__init__.py">
       <Link>API\__init__.py</Link>

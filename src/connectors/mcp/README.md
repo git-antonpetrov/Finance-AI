@@ -1,6 +1,6 @@
 # MCP-драйверы (`src/connectors/mcp`)
 
-Каталог для локальных драйверов коннектора `connector-mcp`.
+Драйвер [tinvest_driver.py](tinvest_driver.py) проверяет подписанную привязку владельца и читает отдельный файл токена при каждом вызове. [Клиент](client.py) обращается к `https://invest-public-api.tbank.ru/mcp`, согласует версию MCP и проверяет список инструментов. Поддержаны `invest_list_accounts` и `invest_get_portfolio` для открытого счёта из полученного списка. Доступны только `execute` и режим `read` протокола v2. Внешний сервер не получает внутренний конверт `_meta`.
 
 ## Контракт взаимодействия
 
@@ -17,7 +17,7 @@
       "name": "<tool_id>",
       "arguments": {},
       "_meta": {
-        "method": "execute | status | cancel",
+        "method": "execute | get_status | cancel",
         "request": {}
       }
     }

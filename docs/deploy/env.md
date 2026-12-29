@@ -42,6 +42,10 @@
 | `AGENT_RUNTIME_RAG_CLIENT_KEY` | В окружении CLI/контейнера. Путь к PEM-файлу закрытого ключа этого сертификата (`/app/certs/rag_runtime.key`) |
 | `AGENT_RUNTIME_RAG_SERVER_CERT` | В окружении CLI/контейнера. Путь к доверенному PEM-сертификату ключа подписи админ-сервера (`/app/certs/admin_server.crt`) |
 
+Для [подключения банков и брокера](../architecture/connectors.md#подключение-поставщиков) используй значения `CONNECTOR_BROWSER_ORIGINS` из `.env.example`. При пустом списке браузерный вызов блокируется. Если для брокера требуется дополнительный доверенный CA, положи проверенный PEM в `.secrets/tinvest/ca` и укажи в `TINVEST_CA_FILE` путь внутри контейнера, например `/app/ca/broker.pem`. По умолчанию действует системное хранилище CA.
+
+Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`, `BROWSER_PROFILE_DIR=/app/profiles`, `BROWSER_KEY_FILE=/app/keys/profile.key`. В `.env` не помещают токены, ключи профилей и содержимое банковских сессий.
+
 Пользовательский поиск требует профиль `connectors`, ключ `AGENT_RUNTIME_CONNECTOR_KEY` и [подписанный каталог](../architecture/connectors.md). В Compose API читает отпечаток драйвера из `/certs/rag_driver.sha256`. Вне Compose его можно указать в `RAG_DRIVER_CERT_SHA256` или задать путь к файлу через `RAG_DRIVER_CERT_SHA256_FILE`. Ключи служебного канала и драйвера хранятся в [разных томах](../security/pki.md).
 
 ### Внутренний API и состояние

@@ -155,3 +155,80 @@ def test_web_search_and_extract(monkeypatch):
     with pytest.raises(ValueError):
         driver.execute("web_extract", {"url": "http://example.org"})
     assert calls == ["/search", "/extract", "/extract"]
+
+
+def test_web_rejects_unavailable_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Не отправляет запрос без ключа и не выдаёт ошибки источника за пустой результат."""
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("unavailable")
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=httpx.ByteStream(b"{"))
+
+    _transport(monkeypatch, web_driver, handle)
+    args = {"query": "Новости"}
+    with pytest.raises(ValueError):
+        web_driver.WebDriver("").execute("web_search", args)
+    assert not calls
+    driver = web_driver.WebDriver("fixture")
+    with pytest.raises(httpx.ReadTimeout):
+        driver.execute("web_search", args)
+    with pytest.raises(ValueError):
+        driver.execute("web_search", args)
+    assert calls == ["/search", "/search"]
+
+
+@pytest.mark.parametrize("method", ["search", "extract"])
+@pytest.mark.parametrize("outcome", ["success", "error", "timeout"])
+def test_signed_tavily_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, outcome: str) -> None:
+    """Проверяет единственный маршрут Tavily от подписанного каталога до контролируемого HTTP-ответа."""
+    signer = Ed25519PrivateKey.generate()
+    public = base64.b64encode(signer.public_key().public_bytes_raw()).decode()
+    tools = declarations("owner")
+    assert {t["tool_id"]: t["knowledge_action"] for t in tools if t["provider_id"] == "tavily"} == {
+        "web.search": "web_search", "web.extract": "web_extract",
+    }
+    catalog = dict(kind="api", revision=1, protocol=1, expires_at=int(time.time()) + 120, tools=tools)
+    raw = canonical_json(catalog)
+    path = tmp_path / "catalog.json"
+    path.write_bytes(canonical_json({"catalog": catalog, "signature": base64.b64encode(signer.sign(raw)).decode()}))
+    url = "https://example.org/page"
+    args = {"query": "news"} if method == "search" else {"url": url}
+    command = dict(
+        tool_id="web." + method, provider_id="tavily", connection_id="tavily", operation_id="call",
+        digest=hashlib.sha256(raw).hexdigest(), arguments=args, client_id="owner", confirmed=False,
+    )
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Сверяет точный адрес, параметры и отсутствие данных внутренней команды."""
+        calls.append(str(request.url))
+        assert request.method == "POST" and request.headers["authorization"] == "Bearer fixture"
+        assert json.loads(request.content) == (
+            {"query": "news", "max_results": 5, "search_depth": "basic"} if method == "search"
+            else {"urls": [url], "extract_depth": "basic"}
+        )
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("fixture")
+        if outcome == "error":
+            return httpx.Response(503, text="fixture")
+        data = canonical_json({"results": [{"url": url, "content": "excerpt", "raw_content": "page"}]})
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=httpx.ByteStream(data))
+
+    _transport(monkeypatch, web_driver, handle)
+    app = knowledge.create_app("tavily", public, path, web_driver.WebDriver("fixture"))
+    assert {route.path for route in app.routes} == {"/health", "/v1/execute"}
+    client = TestClient(app)
+    for invalid in ({"tool_id": "tavily." + method}, {"client_id": "other"}, {"digest": "0" * 64}):
+        assert client.post("/v1/execute", json=dict(command, **invalid)).status_code == 403
+    assert not calls
+    reply = client.post("/v1/execute", json=command)
+    assert calls == ["https://api.tavily.com/" + method]
+    if outcome == "success":
+        assert reply.status_code == 200 and reply.json()["status"] == "succeeded"
+        snippet = "excerpt" if method == "search" else "page"
+        assert reply.json()["data"] == {"status": "ok", "hits": [{"source_url": url, "title": url, "snippet": snippet}]}
+    else:
+        assert reply.status_code == 502 and reply.json() == {"detail": "source_unavailable"}

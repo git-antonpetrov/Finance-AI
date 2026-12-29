@@ -32,7 +32,7 @@ from src.common.wire.connector import (
     WireResult,
     canonical_json,
     decode_json,
-    validate_payload,
+    validate_result,
     verify_catalog,
     verify_request,
 )
@@ -244,6 +244,35 @@ class ExternalGateway:
                     db.execute("UPDATE connector_sends SET cancelled=1 WHERE operation_id=%s", (request.operation_id,))
             db.commit()
 
+    @property
+    def writes_enabled(self) -> bool:
+        """Показывает локальный режим без публикации скрытых инструментов."""
+        return self._writes
+
+    def _pending_tool(self, owner: str, state: dict) -> ExternalTool | None:
+        """Разрешает скрытую запись только для сверки расшифрованного журнала владельца."""
+        if state["status"] not in {"sending", "pending", "uncertain"}:
+            return None
+        draft = state["draft"]
+        try:
+            snapshot = self._load(draft["kind"])
+            tool = next((
+                snapshot.external_tool(entry) for entry in snapshot.catalog.tools
+                if entry.tool_id == draft["tool_id"] and entry.effect == "write" and entry.supports_status
+                and entry.enabled and owner in entry.owners
+            ), None)
+            if tool is None or any(
+                getattr(tool, field) != draft[field] for field in ("digest", "connection_id", "provider_id")
+            ):
+                return None
+            target = draft.get("cancel_operation_id") or draft["operation_id"]
+            request = _request(tool, owner, {}, target, "get_status", False, None)
+            verify_request(snapshot, request, "get_status")
+            self._admit(tool.kind, "get_status", request, True)
+            return tool
+        except (ValueError, OSError, httpx.HTTPError, postgres.PostgresError):
+            return None
+
     def call(
         self,
         tool: ExternalTool,
@@ -260,9 +289,35 @@ class ExternalGateway:
         Вызывает ExternalDenied до отправки и ExternalUncertain при возможном исполнении.
         В журнал попадают только идентификаторы маршрута, код исхода и длительность.
         """
+        return self._invoke(tool, client_id, arguments, operation_id, method, confirmed, proof)
+
+    def _recover_status(self, tool: ExternalTool, owner: str, state: dict) -> WireResult:
+        """Повторно проверяет журнал и отправляет только пустой запрос статуса исходной операции."""
+        if state["status"] not in {"sending", "pending", "uncertain"}:
+            raise ExternalDenied("Операция не ожидает сверки.")
+        draft = state["draft"]
+        if any(getattr(tool, field) != draft[field] for field in (
+            "tool_id", "kind", "digest", "provider_id", "connection_id",
+        )):
+            raise ExternalDenied("Нет действующей привязки для сверки.")
+        target = draft.get("cancel_operation_id") or draft["operation_id"]
+        return self._invoke(tool, owner, {}, target, "get_status", False, None, recovery=True)
+
+    def _invoke(
+        self, tool: ExternalTool, client_id: str, arguments: dict, operation_id: str, method: str,
+        confirmed: bool, proof: DelegationProof | None, *, recovery: bool = False,
+    ) -> WireResult:
+        """Проверяет снимок и резервирует отправку непосредственно перед обменом."""
         started = time.monotonic()
         try:
-            current = self._discover(client_id).get(tool.tool_id)
+            if recovery and method == "get_status":
+                snapshot = self._load(tool.kind)
+                current = next((
+                    (snapshot.external_tool(entry), snapshot) for entry in snapshot.catalog.tools
+                    if entry.tool_id == tool.tool_id and entry.effect == "write"
+                ), None)
+            else:
+                current = self._discover(client_id).get(tool.tool_id)
             if current is None or current[0] != tool:
                 raise ValueError("Каталог изменён.")
             request = _request(tool, client_id, arguments, operation_id, method, confirmed, proof)
@@ -271,18 +326,13 @@ class ExternalGateway:
             if len(body) > MAX_WIRE_BYTES:
                 raise ValueError("Слишком большой запрос.")
             self._admit(tool.kind, method, request, tool.effect == "write")
-        except (ValueError, TypeError, OSError, postgres.PostgresError, RecursionError):
+        except (ValueError, TypeError, OSError, httpx.HTTPError, postgres.PostgresError, RecursionError):
             _LOG.warning("external_call_denied")
             raise ExternalDenied("Вызов внешнего инструмента отклонён.") from None
         outcome = "uncertain"
         try:
             result = WireResult.model_validate(decode_json(self._exchange(tool.kind, method, body)))
-            if result.operation_id != operation_id:
-                raise ValueError("Неверная операция в ответе.")
-            if result.status == "succeeded":
-                validate_payload(tool.output_schema, result.data)
-            elif result.data:
-                raise ValueError("Недопустимые данные незавершённой операции.")
+            validate_result(tool, request, result)
             outcome = result.status
             return result
         except (ValueError, OSError, httpx.HTTPError):

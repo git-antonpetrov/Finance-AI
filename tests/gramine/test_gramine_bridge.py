@@ -31,7 +31,7 @@ def test_health_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "connections": [
             "postgres-db:5432", "admin-server.internal:443", "oauth2.googleapis.com:443",
             "aiplatform.googleapis.com:443", "127.0.0.1:17000", "127.0.0.1:17001",
-            "127.0.0.1:17002", "127.0.0.1:17003",
+            "127.0.0.1:17002", "127.0.0.1:17003", "127.0.0.1:17004",
         ],
     }
     monkeypatch.setenv("VERTEX_LOCATION", "us-east1")
@@ -41,6 +41,10 @@ def test_health_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     manifest.write_bytes(template.replace(b"postgres-db:5432", b"unexpected:5432"))
     start.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
     with pytest.raises(ValueError, match="Неизвестный канал"):
+        probe._manifest_report()
+    manifest.write_bytes(template.replace(b" 127.0.0.1:17004", b""))
+    start.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
+    with pytest.raises(ValueError, match="неполный набор"):
         probe._manifest_report()
 
 

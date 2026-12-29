@@ -9,6 +9,8 @@
 | `agent_runtime_net` (10.90.40.0/24, internal) | caddy-rag, agent-runtime, vertex-egress | Отчёты и заявки через 10.90.40.10 (`admin-server.internal`, `rag-api.internal`) и выход к Google через 10.90.40.20 |
 | `connectors_net` (10.90.60.0/24, internal) | caddy-rag, rag-connector | Поиск и чтение корпуса через mTLS на 10.90.60.10 |
 | `rag_api_net` (10.90.70.0/24, internal) | caddy-rag, rag-api | Изолированный канал `caddy-rag` (10.90.70.10) → `rag-api:8000` |
+| `tinvest_mcp_net` | tinvest-mcp-driver | HTTPS к фиксированному MCP-адресу Т-Инвестиций |
+| `tbank_web_net`, `sber_web_net`, `alfa_web_net`, `vtb_web_net` | По одному банковскому драйверу в каждой сети | Исходящие запросы Chromium, проверка источника в драйвере |
 | `tavily_net` | tavily-driver | HTTPS к Tavily в дополнительном профиле `web` |
 | `vertex_net` | vertex-egress, app-server, rag-api, vector-worker | [Передача TLS по SNI](../architecture/gramine.md) для ядра и прямой выход к Vertex AI для поиска и индексации |
 | `runtime_pg_net` (internal, 10.90.50.0/24) | agent-runtime, postgres-db | TLS к runtime_db от роли runtime_app |
@@ -52,14 +54,16 @@
 
 PostgreSQL проверяет роль и целевую БД при TLS-соединении. Клиенты проверяют имя сервера и CA. Redis принимает только TLS, MinIO использует HTTPS. ChromaDB использует внутренний HTTP с токеном и прикладным шифрованием содержимого чанков. Сетевой доступ к `data_net` сам по себе не предоставляет учётные данные. Хост и администратор Docker входят в доверенную среду. Обычная bridge-сеть не ограничивает исходящий трафик списком разрешённых доменов.
 
-Контейнер ядра имеет только внутренние сети. Внутри контейнера мост передаёт трафик по loopback на портах 17000–17003. Внутренний шлюз принимает TLS на 10.90.40.20:443 без публикации на хост.
+Контейнер ядра имеет только внутренние сети. Внутри контейнера мост передаёт трафик по loopback на портах 17000–17004. Внутренний шлюз принимает TLS на 10.90.40.20:443 без публикации на хост.
 
 ## Unix-сокеты
 
 [Мониторинг](../deploy/monitoring.md) не добавляет сетевых каналов и не монтирует сокет Docker в контейнеры. Хост публикует снимок через отдельный каталог, доступный только для чтения из app-server.
 
 - Подписанный [API рантайма](../architecture/runtime-api.md) слушает `/app/run/runtime.sock`. Том `agent_runtime_socket` не выдаётся коннекторам.
-- [Коннекторы](../architecture/connectors.md) работают с `network_mode: none`. Для каждого типа разделены сокет ядра и том драйверов. Драйверы одного типа с записью в общий том должны находиться в одной зоне доверия.
+- [Коннекторы](../architecture/connectors.md) работают с `network_mode: none`. Сокет ядра отделён от сокетов драйверов. У каждого банка свой том `<provider_id>_driver_socket` с единственным писателем. `connector-browser` читает четыре тома отдельно. Встроенные банковские драйверы не монтируют общий том внешних провайдеров `connector_browser_drivers`.
+- [Профиль seccomp Chromium](../../src/connectors/browser/seccomp.json) основан на [профиле Playwright](https://github.com/microsoft/playwright/blob/ae935a43d9e376e4759548f6b3c6905c7b282333/utils/docker/seccomp_profile.json) с SHA256 `cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849`. Единственное изменение касается правила `chroot`. В нём снято условие `CAP_SYS_CHROOT` для работы Chromium в собственном пользовательском пространстве имён. Сам фильтр разрешает этот вызов без проверки пространства имён. Контейнер запускается с `cap_drop: [ALL]`, `no-new-privileges` и включённой песочницей Chromium. SHA256 локального файла с окончаниями строк LF равен `888d853d34ce54f0f84e7e0f3c9c60ab3b55afd7db9cb4054fddf91f63ac8f8c`.
+- Канал `sandbox` использует отдельные тома `connector_sandbox_socket` и `connector_sandbox_drivers`. У `digital-demo-driver` нет IP-сети. У каждого банка свой ключ и отдельный каталог профилей. Токены брокера доступны только `tinvest-mcp-driver`.
 - У `rag-connector` и `tavily-driver` отдельные тома сокетов. Только `connector-api` монтирует их для чтения в `/app/rag` и `/app/tavily`.
 - `admin-device-renewal` также работает без IP-сети, принимает запросы от app-server через приватный сокет и хранит закрытый ключ отдельно от публичного сертификата.
 

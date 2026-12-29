@@ -13,7 +13,7 @@ _MANIFEST = Path("/app/runtime.manifest")
 _START_HASH = Path("/tmp/runtime.manifest.sha256")
 _CHANNELS = {
     "postgres-db:5432", "admin-server.internal:443", "oauth2.googleapis.com:443", "{vertex}:443",
-    "127.0.0.1:17000", "127.0.0.1:17001", "127.0.0.1:17002", "127.0.0.1:17003",
+    "127.0.0.1:17000", "127.0.0.1:17001", "127.0.0.1:17002", "127.0.0.1:17003", "127.0.0.1:17004",
 }
 
 
@@ -27,8 +27,8 @@ def _manifest_report() -> dict:
     header = content.partition(b"\nsgx.trusted_files = [")[0]
     env = tomllib.loads(header.decode("utf-8"))["loader"]["env"]
     channels = env["AGENT_RUNTIME_CHANNELS"].split()
-    if not channels or not set(channels) <= _CHANNELS:
-        raise ValueError("Неизвестный канал манифеста")
+    if len(channels) != len(_CHANNELS) or set(channels) != _CHANNELS:
+        raise ValueError("Неизвестный канал или неполный набор каналов манифеста")
     location = os.environ.get("VERTEX_LOCATION", "global")
     if not re.fullmatch("[a-z0-9][a-z0-9-]{0,31}", location):
         raise ValueError("Некорректный регион Vertex")

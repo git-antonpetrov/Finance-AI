@@ -67,7 +67,9 @@ docker compose down
 
 | Профиль | Сервис | Когда нужен |
 | --- | --- | --- |
-| `connectors` | `rag-connector`, `connector-api`, `connector-browser`, `connector-mcp` | [При наличии открытого ключа и подготовленных каталогов](../architecture/connectors.md) |
+| `connectors` | `rag-connector`, `connector-api`, `connector-browser`, `connector-mcp`, `connector-sandbox`, `digital-demo-driver` | [При наличии открытого ключа и подготовленных каталогов](../architecture/connectors.md) |
+| `tinvest` | `tinvest-mcp-driver` | Вместе с `connectors` после установки токена |
+| `tbank`, `sber`, `alfa`, `vtb` | Соответствующий `<банк>-web-driver` | Выбери нужный профиль вместе с `connectors` после [подготовки банковской сессии](../architecture/connectors.md#подключение-поставщиков) |
 | `web` | `tavily-driver` | Веб-поиск через Tavily (запускается вместе с `connectors` при заданном `TAVILY_API_KEY`) |
 | `tools` | `pgadmin` | Просмотр PostgreSQL. В обычный контур не входит |
 

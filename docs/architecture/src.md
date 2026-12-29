@@ -9,13 +9,13 @@
 | `src/agent_runtime/agents/strategies` | Сопоставление результатов предшествующих задач внутри плана без доступа к исполнению поручений |
 | `src/agent_runtime/agents/knowledge` | [Агент знаний](runtime.md#база-знаний), выбор и проверка источников, поиск по корпусу и в интернете через подписанные каталоги и отчётность через `RagReportingClient` |
 | `src/agent_runtime/agents/analytics` | Аналитика (`AnalyticsRuntime`, `AnalyticsStore`): прямое чтение сохранённых снимков из `runtime_db` |
-| `src/agent_runtime/agents/digital_ruble` | Чтение данных цифрового рубля через коннекторы. Подготовка, компиляция и проверка смарт-контрактов в локальной песочнице (`smart_contracts/`) |
+| `src/agent_runtime/agents/digital_ruble` | Чтение данных цифрового рубля через коннекторы. Подготовка, компиляция и проверка смарт-контрактов в локальной песочнице (`smart_contracts/`). Модуль `planning.py` готовит условия для отдельного драйвера `digital_demo` и сверяет отпечаток программы в ответе |
 | `src/agent_runtime/api`, `jobs` | [Внутренний API](runtime-api.md), аутентификация, проверка доступности, очередь и изоляция заданий |
 | `src/agent_runtime/tools` | [Динамические инструменты рантайма](tools.md): реэкспорт `ExternalGateway` и `DynamicRuntime` из `tools/connectors` (`gateway.py`, `runtime.py`) для обнаружения подписанных каталогов, проверки схем и прав, подтверждений и журнала внешних операций |
 | `src/agent_runtime/privacy` | Обезличивание, восстановление разрешённых данных, проверка идентификаторов и [исходящих запросов](../security/privacy.md) |
 | `src/agent_runtime/storage` | [Миграции](storage.md) (`001_initial.sql`, `002_domains.sql`), соединения с PostgreSQL, контрольные точки LangGraph, блокировки диалогов и привязка владельцев потоков (`thread_owners.py`, таблица `operations.thread_owners`) |
 | `src/agent_runtime/llm`, `shared` | Клиент Vertex AI в `llm`. Общие типы, хелперы маскирования (`shared/models.py`), TLS и адреса локального транспорта в `shared` |
-| `src/connectors` | Общий UDS-шлюз и драйверы по типам (`api/`, `mcp/`, `browser/`) — см. [внешние инструменты](connectors.md). Протокол описан в `src/common/wire/connector.py` |
+| `src/connectors` | Общий UDS-шлюз и драйверы по типам (`api/`, `mcp/`, `browser/`, `sandbox/`) — см. [внешние инструменты](connectors.md). Протокол описан в `src/common/wire/connector.py` |
 | `src/infra/storage/postgres` | [Инициализация и миграция БД](storage.md), роли, pg_hba и регистрация сервера pgAdmin |
 | `src/agent_runtime/enclave` | Манифест и сборка [Gramine Direct](gramine.md), seccomp и мост Unix-сокетов |
 | `src/infra/vertex_egress` | Передача TLS к разрешённым узлам Vertex AI и OAuth |
@@ -40,3 +40,11 @@
 `root-ca` выполняется однократно, распределяет сертификаты по выделенным томам и сохраняет закрытый ключ центра в `root_ca_data`. Рантайм читает только `agent_runtime_rag_certs`. Ключ чтения корпуса доступен драйверу в `rag_driver_certs`. Согласованный перенос прежней пары описан в [правилах перехода](storage.md).
 
 `admin-device-renewal` подписывает сертификаты продления по запросу административного API через Unix-сокет. Контейнер работает без подключения к сетям Docker и хранит пару своего CA и журнал продлений в `admin_device_renewal_private`. Caddy и административный API читают открытый сертификат из `admin_device_renewal_ca`.
+
+## Новые runtime-компоненты
+
+`src/agent_runtime/agents/supervisor/tool_loop.py` выполняет последовательные вызовы внешних инструментов с бюджетами решений, байтов, повторов и безопасным продолжением после подтверждения.
+
+`src/agent_runtime/agents/digital_ruble/program.py` канонизирует и проверяет исходный bounded DSL, отпечаток программы и ограниченную трассу эмуляции. Исполнение остаётся учебной эмуляцией в локальной песочнице.
+
+В `src/connectors` `browser/interaction.py` управляет ограниченными контекстами, `mcp/discovery.py` публикует проверенный постраничный инвентарь, а `sandbox/interpreter.py` эмулирует bounded DSL. Все три канала работают через подписанные каталоги и UDS.

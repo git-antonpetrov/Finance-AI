@@ -123,7 +123,7 @@ class Coordinator:
             if tool is None or self.dynamic is None:
                 return "plan_abstained"
             if (
-                tool.domain != task.agent or tool.effect != "read" or not tool.enabled
+                tool.kind == "sandbox" or tool.domain != task.agent or tool.effect != "read" or not tool.enabled
                 or self.principal.owner_client_id not in tool.owners or tool.tool_id != task.tool_id
             ):
                 return "plan_error"

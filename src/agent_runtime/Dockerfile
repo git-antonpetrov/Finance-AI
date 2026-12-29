@@ -28,7 +28,7 @@ COPY --from=gramine /opt/gramine/usr/lib/x86_64-linux-gnu/gramine/libsysdb.so /u
 RUN install -d /legacy-state /app/empty && gramine-direct --version
 
 # Подготавливает приватные каталоги томов UDS даже при запуске ядра до коннекторов.
-RUN install -d -o 10001 -g 10001 -m 0700 /app/connectors/api /app/connectors/browser /app/connectors/mcp
+RUN install -d -o 10001 -g 10001 -m 0700 /app/connectors/api /app/connectors/browser /app/connectors/mcp /app/connectors/sandbox
 
 # Копирует только общую библиотеку и пакет рантайма.
 COPY --chown=10001:10001 src/common /app/src/common

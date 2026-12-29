@@ -13,6 +13,7 @@ import pytest
 from src.agent_runtime.tools.connectors import gateway as external
 from src.agent_runtime.api import server as service
 from src.agent_runtime.shared import transport
+from src.common.wire.connector import KINDS
 
 
 def _gateway(tmp_path: Path) -> external.ExternalGateway:
@@ -68,7 +69,13 @@ def test_unknown_transport(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         _gateway(tmp_path)
 
 
-@pytest.mark.parametrize(("kind", "port"), [("api", 17001), ("mcp", 17002), ("browser", 17003)])
+def test_loopback_channels_match_wire() -> None:
+    """Проверяет наличие отдельного маршрута для каждого типа подписанного каталога."""
+    assert set(transport.CONNECTOR_PORTS) == set(KINDS)
+    assert len(set(transport.CONNECTOR_PORTS.values())) == len(KINDS)
+
+
+@pytest.mark.parametrize(("kind", "port"), [("api", 17001), ("mcp", 17002), ("browser", 17003), ("sandbox", 17004)])
 def test_connector_ports(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, port: int
 ) -> None:
