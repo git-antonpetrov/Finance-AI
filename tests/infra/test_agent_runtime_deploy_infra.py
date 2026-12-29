@@ -45,6 +45,7 @@ def test_agent_runtime_dockerfile_pins_gramine_direct_and_unprivileged_user() ->
     catalog = "src/agent_runtime/agents/digital_ruble/catalog.json"
     assert (PROJECT_ROOT / catalog).is_file()
     assert f"!{catalog}" in ignore
+    assert "/app/connectors/sandbox" in text
     assert "PYTHONPATH=/app" in text
     assert "USER 10001:10001" in text
     assert text.rstrip().endswith('CMD ["python", "-I", "-B", "/app/src/agent_runtime/enclave/bridge.py"]')
@@ -63,6 +64,7 @@ def test_gramine_manifest_limits_external_inputs() -> None:
     env = loader["env"]
     assert env["AGENT_RUNTIME_TRANSPORT"] == "loopback"
     assert env["PYTHONPATH"] == "/app"
+    assert "127.0.0.1:17004" in env["AGENT_RUNTIME_CHANNELS"].split()
     assert env["AGENT_RUNTIME_DB_PASSWORD"] == {"passthrough": True}
     for name, value in env.items():
         if isinstance(value, dict):

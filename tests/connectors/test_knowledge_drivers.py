@@ -155,3 +155,26 @@ def test_web_search_and_extract(monkeypatch):
     with pytest.raises(ValueError):
         driver.execute("web_extract", {"url": "http://example.org"})
     assert calls == ["/search", "/extract", "/extract"]
+
+
+def test_web_rejects_unavailable_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Не отправляет запрос без ключа и не выдаёт ошибки источника за пустой результат."""
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("unavailable")
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=httpx.ByteStream(b"{"))
+
+    _transport(monkeypatch, web_driver, handle)
+    args = {"query": "Новости"}
+    with pytest.raises(ValueError):
+        web_driver.WebDriver("").execute("web_search", args)
+    assert not calls
+    driver = web_driver.WebDriver("fixture")
+    with pytest.raises(httpx.ReadTimeout):
+        driver.execute("web_search", args)
+    with pytest.raises(ValueError):
+        driver.execute("web_search", args)
+    assert calls == ["/search", "/search"]

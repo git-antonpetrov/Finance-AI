@@ -57,7 +57,7 @@ def _snapshot(root: Path) -> None:
     for required in (".dockerignore", "docs/security/docker-links.json"):
         if not (root / required).is_file():
             raise RuntimeError(f"В изолированном контексте сборки отсутствует {required}")
-    for kind in ("api", "mcp", "browser"):
+    for kind in ("api", "mcp", "browser", "sandbox"):
         catalog = root / ".secrets" / "connectors" / kind
         catalog.mkdir(parents=True)
         catalog.chmod(0o755)

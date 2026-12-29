@@ -7,15 +7,15 @@ Supervisor получает доступные пользователю инст
 ## Запуск
 
 1. Подготовь [локальную среду](../deploy/local.md) и задай в окружении Compose `AGENT_RUNTIME_CONNECTOR_KEY` — открытый ключ Ed25519, 32 байта в стандартном Base64. Для подписания каталогов нужна отдельная пара ключей, отличная от ключей издателя запросов API. Пустая настройка отключает обнаружение. Оставь `AGENT_RUNTIME_CONNECTOR_WRITES=false` для режима чтения.
-2. Создай директории `.secrets/connectors/api`, `browser` и `mcp` под общим родителем `.secrets/connectors`. В каждой публикуется только свой `catalog.json`. На Linux обеспечь чтение для UID 10001. Публикатор создаёт новый файл с приватными правами при каждой замене. Публикуй от соответствующего UID или обеспечь права при отдельной доставке. Закрытый ключ и исходники каталогов оставь вне монтируемых директорий.
+2. Создай директории `.secrets/connectors/api`, `browser`, `mcp` и `sandbox` под общим родителем `.secrets/connectors`. В каждой публикуется только свой `catalog.json`. На Linux обеспечь чтение для UID 10001. Публикатор создаёт новый файл с приватными правами при каждой замене. Публикуй от соответствующего UID или обеспечь права при отдельной доставке. Закрытый ключ и исходники каталогов оставь вне монтируемых директорий.
 3. Запусти ядро. При отсутствии доступных каталогов список внешних инструментов пуст. Коннекторы можно запустить позже, по отдельности или вместе.
 
 ```sh
 docker compose up -d --build agent-runtime
-docker compose --profile connectors up -d --build connector-api connector-browser connector-mcp rag-connector
+docker compose --profile connectors up -d --build connector-api connector-browser connector-mcp connector-sandbox digital-demo-driver rag-connector
 ```
 
-Каждый коннектор работает без IP-сети. Его сокет `/app/run/connector.sock` виден ядру как `/app/connectors/<kind>/connector.sock`. Драйвер публикует `/app/drivers/<provider_id>.sock` в томе Compose `connector_<kind>_drivers` соответствующего канала. Монтируй его на запись только доверенным исполнителям. Изоляция опирается на хост, права Unix и разделение томов. Подпись каталога не удостоверяет достоверность ответа провайдера. Драйвер обязан проверять привязку клиента к подключению, разрешённое действие и идемпотентность у поставщика.
+Каждый коннектор работает без IP-сети. Его сокет `/app/run/connector.sock` виден ядру как `/app/connectors/<kind>/connector.sock`. Внешний драйвер публикует `/app/drivers/<provider_id>.sock` в томе Compose `connector_<kind>_drivers` соответствующего канала. Монтируй его на запись только доверенным исполнителям. Изоляция опирается на хост, права Unix и разделение томов. Подпись каталога не удостоверяет достоверность ответа провайдера. Драйвер обязан проверять привязку клиента к подключению, разрешённое действие и идемпотентность у поставщика.
 
 В пределах канала драйверы с общим томом и UID образуют одну зону доверия. Не выдавай общий том на запись независимым поставщикам. Для них выдели отдельные тома и изолируй доступ к сокетам до подключения.
 
@@ -101,6 +101,106 @@ python -m scripts.security.sign_connector_catalog api /private/api.json --key-fi
 
 Сервис удаляет доказательство перед вызовом драйвера. API получает команду по `/v2/{method}`, Browser по `/v2/scenario`, MCP по `/mcp` с режимом в `params._meta.request`. Встроенные драйверы `rag` и `tavily` принимают только чтение по `/v1/execute` с `protocol: 2` и `authorization.mode: "read"` для повторной проверки.
 
+## Подключение поставщиков
+
+Подготовка выполняется на доверенном Linux-хосте с Python 3.11 и зависимостями проекта. Пользователю не требуется собственный сервер или мобильный клиент Finance AI. Банк может потребовать свой способ подтверждения. Для подключения нужен оператор с доступом к каталогам и отдельный сеанс владельца в интерфейсе банка.
+
+### Подписанные каталоги
+
+Пример рассчитан на пустые каналы. В командах ниже файловые операции выполняет владелец каталогов с UID 10001, а Compose запускает администратор Docker. Подготовь приватный каталог `/private` за пределами репозитория, отдельный ключ подписи `/private/catalog-ed25519.pem` и соответствующий открытый ключ в `AGENT_RUNTIME_CONNECTOR_KEY` у публикатора и в Compose. Замени `client-1` на проверенный идентификатор владельца из API. В существующем канале сохрани остальные привязки и увеличь ревизию. Каждый снимок заменяет канал целиком.
+
+```sh
+set -eu
+umask 077
+mkdir -p .secrets/connectors/browser .secrets/connectors/mcp .secrets/connectors/sandbox
+expiry=$(( $(date +%s) + 86400 ))
+python -m scripts.security.build_provider_catalog browser --revision 1 --expires-at "$expiry" \
+  --binding client-1 tbank_web personal > /private/browser.json
+python -m scripts.security.build_provider_catalog mcp --revision 1 --expires-at "$expiry" \
+  --binding client-1 tinvest_mcp broker > /private/mcp.json
+python -m scripts.security.build_provider_catalog sandbox --revision 1 --expires-at "$expiry" \
+  --binding client-1 digital_demo demo-wallet > /private/sandbox.json
+```
+
+Проверь файлы перед подписью. Для нескольких банков повтори `--binding` в той же команде Browser. Шлюз и драйвер проверяют подпись, срок, отпечаток, владельца, подключение, действие и схему. У этих поставщиков разрешено только чтение v2. Оставь `AGENT_RUNTIME_CONNECTOR_WRITES=false`.
+
+```sh
+for kind in browser mcp sandbox; do
+  python -m scripts.security.sign_connector_catalog "$kind" "/private/$kind.json" \
+    --key-file /private/catalog-ed25519.pem --directory ".secrets/connectors/$kind"
+done
+```
+
+Для отзыва одной привязки опубликуй остальные с новой ревизией. Для полного отзыва канала замени все параметры `--binding` на `--revoke-all` и подпиши новую ревизию. Проверь, что при следующем обнаружении инструмент исчез. Отзыв каталога не завершает сессию у поставщика.
+
+### Т-Инвестиции
+
+Полученный через доверенный канал токен только для чтения заранее помести в приватный файл `/private/broker.token`. Передавай токен файлом, без аргументов командной строки, переменных Compose и сообщений модели. Имя файла зависит от владельца и подключения.
+
+```sh
+mkdir -p .secrets/tinvest/tokens .secrets/tinvest/ca
+name=$(python -m src.connectors.mcp.tinvest_driver --token-name client-1 broker)
+pending=$(mktemp .secrets/tinvest/tokens/.pending.XXXXXXXX)
+install -m 0400 /private/broker.token "$pending"
+mv -f "$pending" ".secrets/tinvest/tokens/$name"
+```
+
+Драйвер перечитывает файл при каждом запросе. Файл должен принадлежать UID 10001, без доступа группы и остальных пользователей, ссылок и дополнительных жёстких ссылок. При ротации повтори установку и отзови прежний токен у брокера. Для отключения отзови привязку и токен, удали локальный файл. Настройку CA описывает [справочник окружения](../deploy/env.md).
+
+### Вход в банк
+
+Каждый встроенный банковский драйвер публикует `/app/drivers/<provider_id>.sock` в собственном томе `<provider_id>_driver_socket`. Только этот драйвер может писать в том. Коннектор монтирует его только для чтения в `/app/<provider_id>`. Например, для `sber_web` он обращается к `/app/sber_web/sber_web.sock`. При отсутствии сокета вызов завершается ошибкой. Поиска в общем томе внешних драйверов `connector_browser_drivers` нет.
+
+Каталог сокета в обоих образах принадлежит UID 10001 с правами `0700`, сам сокет имеет права `0600`. При включении банка пересоздай и коннектор, и драйвер с актуальными монтированиями.
+
+| Профиль Compose | Поставщик | Разрешённый источник |
+| --- | --- | --- |
+| `tbank` | `tbank_web` | `https://www.tbank.ru` |
+| `sber` | `sber_web` | `https://online.sberbank.ru` |
+| `alfa` | `alfa_web` | `https://web.alfabank.ru` |
+| `vtb` | `vtb_web` | `https://online.vtb.ru` |
+
+Укажи эти соответствия в `CONNECTOR_BROWSER_ORIGINS` по образцу `.env.example`. Используй доверенный графический сеанс Linux с UID 10001, установленным Playwright и Chromium с поддержкой песочницы. Для каждого банка создай отдельный ключ из 32 случайных байт. Команда создания ключа исключает перезапись. При повторном входе пропусти её.
+
+```sh
+python -m playwright install chromium
+bank=.secrets/banks/tbank_web
+mkdir -p "$bank/profiles" "$bank/keys"
+chmod 700 "$bank/profiles" "$bank/keys"
+export BROWSER_PROFILE_DIR="$PWD/$bank/profiles"
+export BROWSER_KEY_FILE="$PWD/$bank/keys/profile.key"
+python -c 'import os; open(os.environ["BROWSER_KEY_FILE"], "xb").write(os.urandom(32))'
+chmod 400 "$BROWSER_KEY_FILE"
+python -m src.connectors.browser.profiles login client-1 tbank_web personal
+python -m src.connectors.browser.profiles status client-1 tbank_web personal
+```
+
+Владелец проверяет адрес в открытом Chromium, входит непосредственно в интерфейсе банка и нажимает Enter в терминале после появления остатков. Finance AI не запрашивает и не собирает пароль, PIN или OTP. Не передавай их оператору, в терминал или чат. CLI сохраняет зашифрованное состояние браузера после проверки страницы. Ключ и профиль требуют такой же защиты, как активная сессия. Доступ администратора хоста входит в границу доверия.
+
+Локальный срок составляет 30 суток с момента входа. Чтение его не продлевает. Команда `status` проверяет только локальный файл, при истечении срока загрузка удаляет его. Банк может завершить сессию раньше. При CAPTCHA, повторной авторизации, незнакомой разметке или перенаправлении чтение прекращается. Селекторы проверены на локальных тестовых страницах. Работа с действующими кабинетами, включая переходы на другие домены и загрузку ресурсов, не подтверждена.
+
+Для отключения отзови привязку, заверши сессию в самом банке и выполни в том же окружении команду удаления локального состояния. Если профиль занят, дождись окончания чтения.
+
+```sh
+python -m src.connectors.browser.profiles revoke client-1 tbank_web personal
+```
+
+### Запуск и действия пользователя
+
+При уже запущенном ядре с тем же открытым ключом запусти нужные пары сервисов. Команды независимы. Для другого банка замени профиль и имя драйвера. Проверка `/health` подтверждает готовность процесса без обращения к поставщику.
+
+```sh
+docker compose --profile connectors --profile tbank up -d --build connector-browser tbank-web-driver
+docker compose --profile connectors --profile tinvest up -d --build connector-mcp tinvest-mcp-driver
+docker compose --profile connectors up -d --build connector-sandbox digital-demo-driver
+```
+
+- «Покажи остатки в Т-Банке» возвращает суммы и валюты распознанных счетов.
+- «Покажи открытые брокерские счета Т-Инвестиций» запрашивает список счетов. Для стоимости портфеля нужен `account_id` из списка открытых счетов этого подключения. Покупки, продажи и банковские переводы этими драйверами не поддерживаются. Обмен MCP проверен на имитации сервиса.
+- «Смоделируй оплату 10.01 рубля после доставки. Получатель merchant, источник courier. Срок 2030-01-02T00:00:00Z, на 2030-01-01T00:00:00Z учебный баланс 30.02. Событий нет». При выборе инструмента ожидаются `locked`, резерв 10.01 и остаток 20.01. Условием может быть доставка (`delivered`) или приёмка работы (`accepted`). Подтверждение до срока освобождает резерв в пользу получателя, отмена или истечение срока возвращает деньги плательщику. При нехватке средств результат — `insufficient`.
+
+Песочница каждый раз пересчитывает учебное состояние по входным данным без доступа к реальным кошелькам. Она не отправляет транзакции в блокчейн. Совместимость с платформой цифрового рубля Банка России или другим реальным блокчейном не установлена.
+
 ## Проверка без внешнего поставщика
 
 Воспроизводимая проверка требует Docker с Linux-контейнерами и Python с зависимостями проекта.
@@ -113,4 +213,57 @@ python tests/smoke/smoke_dynamic.py
 
 Только в тестовом контейнере включается `AGENT_RUNTIME_CONNECTOR_WRITES=true`. До подтверждения и после отказа пользователя журнал тестового API-драйвера должен оставаться без изменений. Для подтверждённой операции драйвер фиксирует вызов и закрывает соединение до отправки ответа. Ядро возвращает `operation_uncertain`. Следующее подтверждение с новой подписью вызывает `get_status` для исходного идентификатора. Ещё один повтор возвращает сохранённый результат. За весь сценарий драйвер должен получить один `execute` и один `get_status`.
 
-Стенд проверяет отказ при подмене кода, затем запускает API ядра, очередь и обработчик заданий через [Gramine Direct](gramine.md) в изолированной сети PostgreSQL без внешнего доступа. Для тестовой модели стенд пересчитывает хеши в отдельном дочернем образе. Драйверы тестовые. Для каждого канала проверяются подключение после старта, вызов нового инструмента, обновление, отключение, удаление и откат. Проверка сравнивает ID контейнера, образ, PID и время запуска API. Она не проверяет оборудование SGX, реальную банковскую сессию или качество выбора инструмента живой моделью.
+Стенд проверяет отказ при подмене кода, затем запускает API ядра, очередь и обработчик заданий через [Gramine Direct](gramine.md) в изолированной сети PostgreSQL без внешнего доступа. Для тестовой модели стенд пересчитывает хеши в отдельном дочернем образе. Для каналов API, Browser и MCP используются тестовые драйверы. Для этих каналов проверяются подключение после старта, вызов нового инструмента, обновление, отключение, удаление и откат. Для Sandbox стенд вызывает штатный драйвер через порт 17004, проверяет изоляцию владельца, резерв и отзыв. Проверка сравнивает ID контейнера, образ, PID и время запуска API. Она не проверяет оборудование SGX, реальную банковскую сессию или качество выбора инструмента живой моделью.
+
+Для отдельной проверки Chromium на локальных страницах выполни из корня проекта в Linux следующие команды.
+
+```sh
+docker build -t faa-browser-smoke:local -f src/connectors/browser/Dockerfile .
+docker run --rm --init --network none --user 10001:10001 --cap-drop ALL --read-only \
+  --security-opt no-new-privileges --security-opt seccomp=./src/connectors/browser/seccomp.json \
+  --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=700,uid=10001,gid=10001 \
+  --ipc private --shm-size 256m --pids-limit 192 --memory 1g --cpus 1 \
+  -v "$PWD/tests:/app/tests:ro" faa-browser-smoke:local python tests/smoke/smoke_bank_browser.py
+```
+
+### Проверка банковских сокетов
+
+Выполни следующий блок в отдельном сеансе Bash из корня проекта в Linux с собранными выше образами. Стенд сначала запускает коннектор, затем четыре драйвера без сети и банковских сессий. Для каждого банка ожидается `rejected` при корректной подписи и HTTP 403 при подмене дайджеста. При выходе из сеанса стенд удаляет свои контейнеры и тома.
+
+```bash
+(
+set -euo pipefail
+id="banks-$(cat /proc/sys/kernel/random/uuid)"
+banks=(tbank_web sber_web alfa_web vtb_web)
+cleanup() {
+  for name in connector "${banks[@]}"; do
+    docker rm -f "$id-$name" >/dev/null 2>&1 || true
+    docker volume rm "$id-$name" >/dev/null 2>&1 || true
+  done
+  docker volume rm "$id-catalog" >/dev/null
+}
+trap cleanup EXIT
+image=faa-browser-smoke:local
+script=tests/smoke/smoke_bank_browser.py
+opts=(--network none --user 10001:10001 --cap-drop ALL --read-only --security-opt no-new-privileges
+  --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=700,uid=10001,gid=10001)
+key=$(docker run --rm "${opts[@]}" -v "$id-catalog:/app/drivers" -v "$PWD/tests:/app/tests:ro" -v "$PWD/scripts:/app/scripts:ro" \
+  "$image" python "$script" --prepare /app/drivers)
+common=("${opts[@]}" -v "$id-catalog:/app/catalog:ro" -e "AGENT_RUNTIME_CONNECTOR_KEY=$key")
+origins=$(sed -n "s/^CONNECTOR_BROWSER_ORIGINS='\(.*\)'$/\1/p" .env.example)
+mounts=()
+for bank in "${banks[@]}"; do mounts+=(-v "$id-$bank:/app/$bank:ro"); done
+docker run -d --name "$id-connector" "${common[@]}" "${mounts[@]}" -v "$id-connector:/app/run" \
+  -e CONNECTOR_KIND=browser -e "CONNECTOR_BROWSER_ORIGINS=$origins" faa-connector-smoke:local
+for bank in "${banks[@]}"; do
+  docker run -d --init --name "$id-$bank" "${common[@]}" -v "$id-$bank:/app/drivers" \
+    --security-opt seccomp=./src/connectors/browser/seccomp.json --ipc private --shm-size 256m \
+    --pids-limit 192 --memory 1g --cpus 1 -e BROWSER_PROFILE_DIR=/tmp -e "CONNECTOR_KIND=$bank" \
+    -e "CONNECTOR_SOCKET=/app/drivers/$bank.sock" "$image" python -m src.connectors.browser.bank_driver "$bank"
+done
+for name in connector "${banks[@]}"; do
+  timeout 30 bash -c 'until docker exec "$1" python -m src.connectors.probe 2>/dev/null; do sleep 1; done' _ "$id-$name"
+done
+docker run --rm "${opts[@]}" -v "$id-connector:/app/run:ro" -v "$PWD/tests:/app/tests:ro" "$image" python "$script" --probe
+)
+```

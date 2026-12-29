@@ -1,0 +1,13 @@
+**
+!src/connectors/browser/requirements.txt
+!src/common/__init__.py
+!src/common/wire/__init__.py
+!src/common/wire/connector.py
+!src/connectors/__init__.py
+!src/connectors/service.py
+!src/connectors/drivers.py
+!src/connectors/probe.py
+!src/connectors/browser/__init__.py
+!src/connectors/browser/banks.py
+!src/connectors/browser/profiles.py
+!src/connectors/browser/bank_driver.py

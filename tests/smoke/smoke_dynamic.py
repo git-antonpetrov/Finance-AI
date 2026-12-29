@@ -147,7 +147,7 @@ class RuntimeClient:
 
 _CORE_STATUS = """
 from pathlib import Path
-listeners = {17000, 17001, 17002, 17003}
+listeners = {17000, 17001, 17002, 17003, 17004}
 for entry in Path('/proc/net/tcp').read_text().splitlines()[1:]:
     fields = entry.split()
     address, port = fields[1].split(':')
@@ -304,11 +304,13 @@ def publish(
     publish_tools(directory, key, revision, tools)
 
 
-def publish_tools(directory: Path, key: Ed25519PrivateKey, revision: int, tools: list[dict]) -> None:
-    """Подписывает целую редакцию каталога и заменяет её одним переименованием."""
+def publish_tools(
+    directory: Path, key: Ed25519PrivateKey, revision: int, tools: list[dict], *, protocol: int = 1,
+) -> str:
+    """Публикует подписанную редакцию каталога и возвращает отпечаток исходного тела."""
     catalog = {
         "kind": directory.name,
-        "protocol": 1,
+        "protocol": protocol,
         "revision": revision,
         "expires_at": int(time.time()) + 600,
         "tools": tools,
@@ -318,6 +320,60 @@ def publish_tools(directory: Path, key: Ed25519PrivateKey, revision: int, tools:
     tmp = directory / "next.json"
     tmp.write_text(json.dumps(envelope), encoding="utf-8")
     tmp.replace(directory / "catalog.json")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def verify_sandbox(core: str, catalog: Path, key: Ed25519PrivateKey) -> None:
+    """Проверяет из контейнера ядра весь путь через loopback и оба приватных сокета."""
+    raw = subprocess.check_output(
+        [
+            sys.executable, "-m", "scripts.security.build_provider_catalog", "sandbox",
+            "--revision", "1", "--expires-at", str(int(time.time()) + 600),
+            "--binding", "client-1", "digital_demo", "demo-wallet",
+        ],
+        cwd=_ROOT,
+    )
+    tool, = json.loads(raw)["tools"]
+    digest = publish_tools(catalog, key, 1, [tool], protocol=2)
+    contract = {
+        "version": 1, "condition": "delivered", "amount": "10.00",
+        "beneficiary": "merchant", "oracle": "courier", "expires_at": "2030-01-02T00:00:00Z",
+    }
+    artifact = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    call = {
+        "protocol": 2, "authorization": {"mode": "read"}, "digest": digest,
+        "tool_id": tool["tool_id"], "provider_id": "digital_demo", "connection_id": "demo-wallet",
+        "arguments": {
+            **contract, "wallet_balance": "30.00", "as_of": "2030-01-01T00:00:00Z",
+            "events": [], "artifact_hash": artifact,
+        },
+    }
+
+    def execute(owner: str, expected: int) -> dict:
+        """Сопоставляет HTTP-статус маршрута с правами владельца и редакцией каталога."""
+        client = """
+import httpx, json, sys
+response = httpx.post("http://127.0.0.1:17004/v1/execute", json=json.load(sys.stdin), trust_env=False, timeout=15)
+print(json.dumps([response.status_code, response.json()]))
+"""
+        operation = uuid4().hex
+        payload = json.dumps(dict(call, client_id=owner, operation_id=operation)).encode()
+        status, result = json.loads(docker("exec", "-i", core, "python", "-I", "-c", client, data=payload))
+        assert status == expected, (status, result)
+        if expected == 200:
+            assert result["operation_id"] == operation and result["status"] == "succeeded"
+            return result["data"]
+        return {}
+
+    execute("client-2", 403)
+    data = execute("client-1", 200)
+    assert data == {
+        "simulated": True, "artifact_hash": artifact, "outcome": "locked", "wallet_balance": "20.00",
+        "locked": "10.00", "beneficiary_balance": "0.00", "transfers": [],
+    }, data
+    publish_tools(catalog, key, 2, [], protocol=2)
+    execute("client-1", 403)
+    print("PASS sandbox simulation, owner isolation and revocation", flush=True)
 
 
 def verify_knowledge(api: RuntimeClient, driver: str, catalog: Path, key: Ed25519PrivateKey) -> None:
@@ -544,7 +600,7 @@ def main() -> None:
             stack.callback(docker, "volume", "rm", volume)
             return volume
 
-        channels = {kind: (new_volume(), new_volume()) for kind in ("api", "browser", "mcp")}
+        channels = {kind: (new_volume(), new_volume()) for kind in ("api", "browser", "mcp", "sandbox")}
         network = docker("network", "create", "--internal", "--subnet", "10.90.50.0/24", "pg-" + uuid4().hex)
         stack.callback(docker, "network", "rm", network)
         certs = base / "certs"
@@ -649,19 +705,21 @@ def main() -> None:
             tool = "demo.x" + uuid4().hex.translate(str.maketrans("0123456789", "ghijklmnop"))
             if kind == "api":
                 tool += ".payment"
-            publish(catalog, approval, tool, 1, "Alpha")
-            driver = start(
-                "-e",
-                f"CHANNEL={kind}",
-                "-v",
-                f"{drivers}:/app/drivers",
-                "--entrypoint",
-                "python",
-                connector,
-                "-c",
-                _DRIVER,
-            )
-            wait_socket(driver, "/app/drivers/demo.sock")
+            if kind == "sandbox":
+                driver = start(
+                    "-v", f"{drivers}:/app/drivers", "-e", verify,
+                    "-e", "CONNECTOR_CATALOG=/app/catalog/catalog.json",
+                    "--mount", f"type=bind,src={catalog},dst=/app/catalog,readonly",
+                    connector, "python", "-m", "src.connectors.sandbox.driver",
+                )
+                wait_socket(driver, "/app/drivers/digital_demo.sock")
+            else:
+                publish(catalog, approval, tool, 1, "Alpha")
+                driver = start(
+                    "-e", f"CHANNEL={kind}", "-v", f"{drivers}:/app/drivers",
+                    "--entrypoint", "python", connector, "-c", _DRIVER,
+                )
+                wait_socket(driver, "/app/drivers/demo.sock")
             bridge = start(
                 "-v",
                 f"{sockets}:/app/run",
@@ -678,6 +736,10 @@ def main() -> None:
                 connector,
             )
             wait_socket(bridge, "/app/run/connector.sock")
+            if kind == "sandbox":
+                verify_sandbox(core, catalog, approval)
+                assert identity(core) == initial
+                continue
             if kind == "mcp":
                 check("Alpha", "Покажи сводку по банку и инвестициям")
             else:

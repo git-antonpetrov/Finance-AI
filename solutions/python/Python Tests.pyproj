@@ -247,6 +247,9 @@
     <Compile Include="..\..\tests\conftest.py">
       <Link>conftest.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\connectors\test_bank_driver.py">
+      <Link>Connectors\test_bank_driver.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\connectors\test_common_llm_client.py">
       <Link>Connectors\test_common_llm_client.py</Link>
     </Compile>
@@ -265,8 +268,14 @@
     <Compile Include="..\..\tests\connectors\test_llm_json.py">
       <Link>Connectors\test_llm_json.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\connectors\test_sandbox_driver.py">
+      <Link>Connectors\test_sandbox_driver.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\connectors\test_sign_connector_catalog.py">
       <Link>Connectors\test_sign_connector_catalog.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_tinvest_driver.py">
+      <Link>Connectors\test_tinvest_driver.py</Link>
     </Compile>
     <Compile Include="..\..\tests\document_processing\test_cascade.py">
       <Link>Document Processing\test_cascade.py</Link>
@@ -549,6 +558,9 @@
     </Compile>
     <Compile Include="..\..\tests\smoke\parent_exit.py">
       <Link>Smoke\parent_exit.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\smoke\smoke_bank_browser.py">
+      <Link>Smoke\smoke_bank_browser.py</Link>
     </Compile>
     <Compile Include="..\..\tests\smoke\smoke_chroma_storage.py">
       <Link>Smoke\smoke_chroma_storage.py</Link>

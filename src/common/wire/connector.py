@@ -16,8 +16,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_WIRE_BYTES = 512 * 1024
-KINDS = ("api", "mcp", "browser")
-ConnectorKind = Literal["api", "mcp", "browser"]
+KINDS = ("api", "mcp", "browser", "sandbox")
+ConnectorKind = Literal["api", "mcp", "browser", "sandbox"]
+BANK_PROVIDERS = ("tbank_web", "sber_web", "alfa_web", "vtb_web")
+PROVIDER_KINDS = {**dict.fromkeys(BANK_PROVIDERS, "browser"), "tinvest_mcp": "mcp", "digital_demo": "sandbox"}
 KnowledgeAction = Literal["rag_search", "rag_read", "rag_history", "rag_relations", "web_search", "web_extract"]
 Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")]
 Provider = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$")]
@@ -185,6 +187,63 @@ def knowledge_schemas(action: KnowledgeAction) -> tuple[dict, dict]:
     }, "status", "hits")
 
 
+def provider_tool_id(provider: str, action: str, owner: str, connection: str) -> str:
+    """Различает подключения одного поставщика без публикации владельца в имени инструмента."""
+    binding = canonical_json({"owner": owner, "connection": connection})
+    return f"{provider}.{action}.{hashlib.sha256(binding).hexdigest()[:24]}"
+
+
+def provider_action(provider: str, tool_id: str, owner: str, connection: str) -> str:
+    """Сверяет имя действия с поставщиком и точным подключением владельца."""
+    action = tool_id.partition(".")[2].partition(".")[0]
+    if tool_id != provider_tool_id(provider, action, owner, connection):
+        raise ValueError("Инструмент не принадлежит подключению.")
+    return action
+
+
+def provider_schemas(provider: str, action: str) -> tuple[str, dict, dict]:
+    """Фиксирует домен и закрытые схемы встроенных инструментов чтения протокола v2."""
+    def string(size: int, *choices: str) -> dict:
+        node = {"type": "string", "minLength": 1, "maxLength": size}
+        if choices:
+            node["enum"] = list(choices)
+        return node
+
+    def record(**fields: dict) -> dict:
+        return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+    def rows(item: dict, count: int = 64) -> dict:
+        return {"type": "array", "items": item, "maxItems": count}
+
+    money = string(24)
+    if provider in BANK_PROVIDERS and action == "accounts":
+        return "bank", record(), record(accounts=rows(record(balance=money, currency=string(3))))
+    if provider == "tinvest_mcp":
+        if action == "accounts":
+            return "invest", record(), record(accounts=rows(record(account_id=string(64))))
+        if action == "portfolio":
+            return "invest", record(account_id=string(64)), record(total=money, currency=string(3))
+    if provider == "digital_demo" and action == "simulate":
+        event = record(
+            event_id=string(64), type=string(16, "delivered", "accepted", "cancelled"),
+            oracle=string(64), occurred_at=string(20),
+        )
+        inputs = record(
+            version={"type": "integer", "minimum": 1, "maximum": 1},
+            condition=string(16, "delivered", "accepted"), amount=money, wallet_balance=money,
+            beneficiary=string(64), oracle=string(64), expires_at=string(20), as_of=string(20),
+            events=rows(event), artifact_hash=string(64),
+        )
+        outputs = record(
+            simulated={"type": "boolean"}, artifact_hash=string(64),
+            outcome=string(16, "locked", "released", "refunded", "insufficient"),
+            wallet_balance=money, locked=money, beneficiary_balance=money,
+            transfers=rows(record(destination=string(64), amount=money), 1),
+        )
+        return "digital", inputs, outputs
+    raise ValueError("Неизвестный инструмент поставщика.")
+
+
 class _StrictModel(BaseModel):
     """Запрещает неявные преобразования, неизвестные поля и запись в модель."""
 
@@ -271,6 +330,19 @@ class _Catalog(_StrictModel):
         """Исключает конфликт идентификаторов в пределах снимка."""
         if len({tool.tool_id for tool in self.tools}) != len(self.tools):
             raise ValueError("Конфликт идентификаторов в каталоге.")
+        if self.kind == "sandbox" and self.protocol != 2:
+            raise ValueError("Песочница принимает только каталог v2.")
+        for tool in self.tools:
+            if tool.provider_id not in PROVIDER_KINDS and self.kind != "sandbox":
+                continue
+            if (
+                self.protocol != 2 or PROVIDER_KINDS.get(tool.provider_id) != self.kind
+                or tool.effect != "read" or tool.supports_status or len(tool.owners) != 1
+            ):
+                raise ValueError("Поставщик разрешает только чтение владельцем подключения.")
+            action = provider_action(tool.provider_id, tool.tool_id, tool.owners[0], tool.connection_id)
+            if (tool.domain, tool.input_schema, tool.output_schema) != provider_schemas(tool.provider_id, action):
+                raise ValueError("Заявленный инструмент не соответствует подключению.")
         return self
 
 

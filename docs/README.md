@@ -10,7 +10,7 @@
 | [Рантайм финансового агента](architecture/runtime.md) | Архитектура LangGraph, локальный запуск Supervisor и контракты исполнения |
 | [Внутренний API рантайма](architecture/runtime-api.md) | Подписанный протокол запросов, очередь, решения и восстановление |
 | [Gramine Direct](architecture/gramine.md) | Сборка и запуск ядра, доступ к файлам, шлюз Vertex AI и приёмка в Compose |
-| [Внешние инструменты](architecture/connectors.md) | Подключение коннекторов API, Browser и MCP, публикация подписанных каталогов |
+| [Внешние инструменты](architecture/connectors.md) | Подписанные каталоги API, MCP, Browser и Sandbox, токены Т-Инвестиций, вход в банк и учебная оплата |
 | [Финансовые инструменты](architecture/tools.md) | Реестр инструментов, адаптеры, полномочия, автономный режим и контракты |
 | [Административный API](architecture/admin-api.md) | Аутентификация, RBAC, журнал аудита, заявки и управление RAG |
 | [Хранилища](architecture/storage.md) | PostgreSQL, Redis, ChromaDB и MinIO: роли, резервное копирование и миграция данных |

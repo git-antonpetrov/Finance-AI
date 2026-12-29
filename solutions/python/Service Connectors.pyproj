@@ -37,14 +37,38 @@
     <Compile Include="..\..\src\connectors\browser\__init__.py">
       <Link>Browser\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\connectors\browser\bank_driver.py">
+      <Link>Browser\bank_driver.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\browser\banks.py">
+      <Link>Browser\banks.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\browser\profiles.py">
+      <Link>Browser\profiles.py</Link>
+    </Compile>
     <Compile Include="..\..\src\connectors\drivers.py">
       <Link>drivers.py</Link>
     </Compile>
     <Compile Include="..\..\src\connectors\mcp\__init__.py">
       <Link>MCP\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\connectors\mcp\client.py">
+      <Link>MCP\client.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\mcp\tinvest_driver.py">
+      <Link>MCP\tinvest_driver.py</Link>
+    </Compile>
     <Compile Include="..\..\src\connectors\probe.py">
       <Link>probe.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\sandbox\__init__.py">
+      <Link>Sandbox\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\sandbox\driver.py">
+      <Link>Sandbox\driver.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\sandbox\simulation.py">
+      <Link>Sandbox\simulation.py</Link>
     </Compile>
     <Compile Include="..\..\src\connectors\service.py">
       <Link>service.py</Link>
@@ -54,6 +78,7 @@
     <Folder Include="API\" />
     <Folder Include="Browser\" />
     <Folder Include="MCP\" />
+    <Folder Include="Sandbox\" />
   </ItemGroup>
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
   <Target Name="BeforeBuild" />

@@ -4,7 +4,7 @@ import os
 
 HOST = "127.0.0.1"
 API_PORT = 17000
-CONNECTOR_PORTS = {"api": 17001, "mcp": 17002, "browser": 17003}
+CONNECTOR_PORTS = {"api": 17001, "mcp": 17002, "browser": 17003, "sandbox": 17004}
 
 
 def uses_loopback() -> bool:

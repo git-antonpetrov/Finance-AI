@@ -16,6 +16,7 @@ REQUIREMENT_FILES = (
     ROOT / "src" / "admin" / "servers" / "rag" / "workers" / "documents" / "requirements.txt",
     ROOT / "src" / "agent_runtime" / "requirements.txt",
     ROOT / "src" / "connectors" / "requirements.txt",
+    ROOT / "src" / "connectors" / "browser" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "ocr" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "correction" / "requirements.txt",
@@ -83,6 +84,8 @@ def test_service_requirements_cover_direct_imports() -> None:
     )
 
     assert {"fastapi", "httpx", "cryptography", "pydantic", "uvicorn"} <= connector.keys()
+    browser = requirement_specs(ROOT / "src" / "connectors" / "browser" / "requirements.txt")
+    assert browser == connector | {"playwright": "1.66.1"}
     assert {"fastapi", "sqlalchemy", "asyncpg", "psycopg2-binary", "redis", "minio", "pymorphy3", "uvicorn"} <= admin_api.keys()
     assert {"google-auth", "google-cloud-aiplatform", "litellm", "httpx"}.isdisjoint(admin_api.keys())
     assert {"fastapi", "sqlalchemy", "asyncpg", "psycopg2-binary", "redis", "cryptography", "uvicorn"} <= rag_api.keys()

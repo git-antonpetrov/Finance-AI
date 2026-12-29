@@ -142,7 +142,11 @@
     </Project>
   </Folder>
   <Folder Name="/Source Code/Connectors/Browser/">
+    <File Path="../src/connectors/browser/Dockerfile" />
+    <File Path="../src/connectors/browser/Dockerfile.dockerignore" />
     <File Path="../src/connectors/browser/README.md" />
+    <File Path="../src/connectors/browser/requirements.txt" />
+    <File Path="../src/connectors/browser/seccomp.json" />
   </Folder>
   <Folder Name="/Source Code/Connectors/MCP/">
     <File Path="../src/connectors/mcp/README.md" />

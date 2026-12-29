@@ -1,6 +1,7 @@
-"""Проверяет горячую замену каталога и изоляцию трёх коннекторов."""
+"""Проверяет горячую замену каталога и изоляцию коннекторов."""
 
 import base64
+from contextlib import ExitStack
 import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
@@ -17,12 +18,16 @@ import pytest
 import yaml
 
 from scripts.security.build_knowledge_catalog import declarations
+from scripts.security.build_provider_catalog import declarations as provider_declarations
 from src.common.wire.connector import (
-    KINDS, DelegationVerifier, DriverRequestV2, WireRequest, WireResult, canonical_json, intent_digest, parse_request,
+    BANK_PROVIDERS, KINDS, PROVIDER_KINDS, Catalog, CatalogV2, DelegationVerifier, DriverRequestV2, WireRequest,
+    WireResult, canonical_json, intent_digest, parse_request,
 )
 from src.connectors import service
 from src.connectors.api import knowledge
 from src.connectors.drivers import browser_origins, driver_envelope, parse_response
+
+_LEGACY_KINDS = ("api", "mcp", "browser")
 
 
 @pytest.fixture
@@ -87,7 +92,7 @@ def _delegate(data: dict, issuer: Ed25519PrivateKey) -> dict:
     return body | {"authorization": {"mode": "delegated", "proof": {"claims": claims, "signature": signature}}}
 
 
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("kind", _LEGACY_KINDS)
 def test_delegated_driver_boundary(
     kind: str, signer: Ed25519PrivateKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -188,7 +193,7 @@ def test_knowledge_driver_read_envelope(provider: str, signer: Ed25519PrivateKey
     driver.execute.assert_called_once_with("rag_search" if provider == "rag" else "web_search", request.arguments)
 
 
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("kind", _LEGACY_KINDS)
 def test_reloads_and_rechecks_snapshot(
     kind: str, signer: Ed25519PrivateKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -230,7 +235,7 @@ def test_reloads_and_rechecks_snapshot(
         assert calls == [(kind, method, "ticket") for method in ("execute", "get_status", "cancel")]
 
 
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("kind", _LEGACY_KINDS)
 def test_driver_command_is_pinned(kind: str, signer: Ed25519PrivateKey, tmp_path: Path) -> None:
     """Проверяет фиксированные маршруты и корреляцию результатов каждого вида."""
     request = WireRequest.model_validate(_publish(tmp_path / "catalog.json", signer, kind))
@@ -259,7 +264,7 @@ def test_browser_rejects_untrusted_origins(bad: str) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Требуется Linux UDS с правами владельца")
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("kind", _LEGACY_KINDS)
 def test_actual_driver_socket(kind: str, tmp_path: Path, signer: Ed25519PrivateKey) -> None:
     """Проверяет реальный UDS до драйвера, недопустимую схему результата и права файла."""
     path = tmp_path / "catalog.json"
@@ -301,6 +306,127 @@ def test_actual_driver_socket(kind: str, tmp_path: Path, signer: Ed25519PrivateK
             worker.join(timeout=2)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Требуются Unix-сокеты")
+def test_bank_socket_routing(tmp_path: Path, signer: Ed25519PrivateKey) -> None:
+    """Проверяет подписанный маршрут каждого банка и отказ при наличии лишь общего сокета."""
+    tools = [provider_declarations("owner", bank, "one")[0] for bank in BANK_PROVIDERS]
+    catalog = CatalogV2(kind="browser", revision=1, expires_at=int(time.time()) + 60, protocol=2, tools=tools)
+    raw = canonical_json(catalog.model_dump())
+    path = tmp_path / "catalog.json"
+    path.write_bytes(canonical_json({
+        "catalog": catalog.model_dump(), "signature": base64.b64encode(signer.sign(raw)).decode(),
+    }))
+    shared = tmp_path / "drivers"
+    shared.mkdir()
+    origins = json.dumps({bank: "https://bank.example" for bank in BANK_PROVIDERS})
+    app = service.create_app("browser", _public(signer), path, shared, origins)
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        """Фиксирует фактический адрес обращения к драйверу."""
+
+        def address_string(self) -> str:
+            """Возвращает метку локального соединения."""
+            return "uds"
+
+        def do_POST(self) -> None:
+            """Проверяет маршрут и возвращает отказ без банковских данных."""
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((Path(self.server.server_address), self.path, body["request"]["provider_id"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(canonical_json({"operation_id": "op", "status": "rejected", "data": {}}))
+
+    with ExitStack() as stack, TestClient(app) as client:
+        for bank in BANK_PROVIDERS:
+            (tmp_path / bank).mkdir()
+            for directory in (tmp_path / bank, shared):
+                address = directory / f"{bank}.sock"
+                server = stack.enter_context(socketserver.UnixStreamServer(str(address), Handler))
+                address.chmod(0o600)
+                worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+                worker.start()
+                stack.callback(worker.join, 2)
+                stack.callback(server.shutdown)
+        for tool in tools:
+            bank = tool.provider_id
+            address = tmp_path / bank / f"{bank}.sock"
+            data = {
+                "protocol": 2, "authorization": {"mode": "read"}, "client_id": "owner", "connection_id": "one",
+                "provider_id": bank, "tool_id": tool.tool_id, "operation_id": "op", "arguments": {},
+                "digest": hashlib.sha256(raw).hexdigest(),
+            }
+            assert client.post("/v1/execute", json=data).json()["status"] == "rejected"
+            address.unlink()
+            assert client.post("/v1/execute", json=data).status_code == 502
+            assert calls == [(address, "/v2/scenario", bank)]
+            calls.clear()
+
+
+@pytest.mark.parametrize(("provider", "kind"), PROVIDER_KINDS.items())
+def test_provider_catalog_boundary(
+    provider: str, kind: str, signer: Ed25519PrivateKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отказывает до вызова провайдера при подмене владельца, режима, полномочий или версии."""
+    path = tmp_path / "catalog.json"
+    tools = provider_declarations("owner", provider, "one") + provider_declarations("other", provider, "one")
+    catalog = CatalogV2(kind=kind, revision=1, expires_at=int(time.time()) + 60, protocol=2, tools=tools)
+    body = catalog.model_dump(exclude_defaults=True)
+    raw = canonical_json(body)
+    path.write_bytes(canonical_json({"catalog": body, "signature": base64.b64encode(signer.sign(raw)).decode()}))
+    arguments = {}
+    if kind == "sandbox":
+        arguments = {
+            "version": 1, "condition": "delivered", "amount": "2.00", "wallet_balance": "5.00",
+            "beneficiary": "seller", "oracle": "carrier", "expires_at": "2030-01-01T00:00:00Z",
+            "as_of": "2029-01-01T00:00:00Z", "events": [], "artifact_hash": "a" * 64,
+        }
+    data = {
+        "protocol": 2, "authorization": {"mode": "read"}, "client_id": "owner", "connection_id": "one",
+        "provider_id": provider, "tool_id": tools[0].tool_id, "operation_id": "op", "arguments": arguments,
+        "digest": hashlib.sha256(raw).hexdigest(),
+    }
+    sent = []
+
+    async def dispatch(directory, channel, method, command, origins):
+        """Проверяет снятие полномочий, привязку драйвера и точный маршрут."""
+        assert isinstance(command, DriverRequestV2)
+        action = service.authorize_driver(command, provider, _public(signer), path)
+        assert action == ("simulate" if kind == "sandbox" else "accounts")
+        route, envelope = driver_envelope(channel, method, command, origins)
+        assert route == {"sandbox": "/v2/execute", "browser": "/v2/scenario", "mcp": "/mcp"}[kind]
+        assert b"authorization" not in canonical_json(envelope)
+        with pytest.raises(ValueError):
+            driver_envelope(channel, "cancel", command, origins)
+        with pytest.raises(ValueError):
+            driver_envelope(channel, method, command.model_copy(update={"mode": "user_confirmed"}), origins)
+        sent.append(command)
+        return WireResult(operation_id=command.operation_id, status="rejected", data={})
+
+    monkeypatch.setattr(service, "call_driver", dispatch)
+    origins = json.dumps({provider: "https://bank.example"})
+    with TestClient(service.create_app(kind, _public(signer), path, tmp_path, origins)) as client:
+        assert client.post("/v1/execute", json=data).json()["status"] == "rejected"
+        legacy = {k: v for k, v in data.items() if k not in ("authorization", "protocol")} | {"confirmed": False}
+        for invalid in (
+            legacy, data | {"client_id": "other"}, data | {"connection_id": "two"}, data | {"digest": "0" * 64},
+            data | {"authorization": {"mode": "user_confirmed"}}, data | {"arguments": {"unexpected": "value"}},
+        ):
+            assert client.post("/v1/execute", json=invalid).status_code == 403
+        for method, mode in (("get_status", "status"), ("cancel", "user_confirmed")):
+            request = data | {"arguments": {}, "authorization": {"mode": mode}}
+            assert client.post(f"/v1/{method}", json=request).status_code == 403
+    assert len(sent) == 1
+    with pytest.raises(ValueError):
+        Catalog.model_validate(body | {"protocol": 1})
+    for patch in (
+        {"effect": "write", "supports_status": True}, {"supports_status": True}, {"connection_id": "changed"},
+        {"owners": ["owner", "other"]}, {"tool_id": "foreign"}, {"output_schema": tools[0].input_schema},
+    ):
+        with pytest.raises(ValueError):
+            CatalogV2.model_validate(body | {"tools": [body["tools"][0] | patch]})
+
+
 def test_connector_isolation() -> None:
     """Разрешает каждому коннектору запись только в собственный том сокета."""
     compose = yaml.safe_load((Path(__file__).parents[2] / "docker-compose.yml").read_text(encoding="utf8"))
@@ -311,10 +437,12 @@ def test_connector_isolation() -> None:
         assert entry["profiles"] == ["connectors"]
         assert entry["read_only"] and entry["user"] == "10001:10001"
         knowledge = ["rag_driver_socket:/app/rag:ro", "tavily_driver_socket:/app/tavily:ro"] if kind == "api" else []
+        banks = [f"{bank}_driver_socket:/app/{bank}:ro" for bank in BANK_PROVIDERS] if kind == "browser" else []
         assert entry["volumes"] == [
             f"connector_{kind}_socket:/app/run",
             *knowledge,
             f"connector_{kind}_drivers:/app/drivers:ro",
+            *banks,
             f"./.secrets/connectors/{kind}:/app/catalog:ro",
         ]
         assert f"connector_{kind}_socket:/app/connectors/{kind}:ro" in services["agent-runtime"]["volumes"]

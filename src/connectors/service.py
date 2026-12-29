@@ -1,4 +1,4 @@
-"""Запускает отдельный API-, MCP- или браузерный коннектор на закрытом сокете."""
+"""Запускает отдельный коннектор или драйвер на закрытом сокете."""
 
 from __future__ import annotations
 
@@ -16,13 +16,17 @@ import uvicorn
 from src.common.wire.connector import (
     KINDS,
     MAX_WIRE_BYTES,
+    PROVIDER_KINDS,
     DelegationVerifier,
+    DriverRequestV2,
+    ReadAuthorization,
     VerifiedCatalog,
     WireRequest,
     WireRequestV2,
     WireResult,
     decode_json,
     parse_request,
+    provider_action,
     validate_payload,
     verify_catalog,
     verify_request,
@@ -44,7 +48,7 @@ def read_catalog(path: Path, kind: str, key: str) -> tuple[bytes, VerifiedCatalo
         raise HTTPException(503, "invalid_catalog") from None
 
 
-async def parse_call(request: Request) -> WireRequest | WireRequestV2:
+async def read_message(request: Request) -> dict:
     """Ограничивает размер до разбора и не возвращает входные данные при отказе."""
     raw = bytearray()
     async for chunk in request.stream():
@@ -52,9 +56,29 @@ async def parse_call(request: Request) -> WireRequest | WireRequestV2:
             raise HTTPException(413, "payload_too_large")
         raw.extend(chunk)
     try:
-        return parse_request(decode_json(bytes(raw)))
+        return decode_json(bytes(raw))
     except ValueError:
         raise HTTPException(422, "invalid_request") from None
+
+
+async def parse_call(request: Request) -> WireRequest | WireRequestV2:
+    """Проверяет закрытый формат команды, не раскрывая вход при отказе."""
+    try:
+        return parse_request(await read_message(request))
+    except ValueError:
+        raise HTTPException(422, "invalid_request") from None
+
+
+def authorize_driver(
+    command: DriverRequestV2, provider: str, key: str, catalog: Path,
+) -> str:
+    """Повторно сверяет очищенную команду с подписанным каталогом в процессе драйвера."""
+    if command.provider_id != provider or command.mode != "read" or provider not in PROVIDER_KINDS:
+        raise ValueError("Команда не разрешена поставщиком.")
+    _, verified = read_catalog(catalog, PROVIDER_KINDS[provider], key)
+    call = WireRequestV2(**command.model_dump(exclude={"mode"}), authorization=ReadAuthorization())
+    verify_request(verified, call, "execute")
+    return provider_action(provider, command.tool_id, command.client_id, command.connection_id)
 
 
 def create_app(

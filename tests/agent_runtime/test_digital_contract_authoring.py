@@ -255,3 +255,63 @@ def test_canonical_json_handles_finite_decimal_and_rejects_non_finite() -> None:
         canonical_json({"amount": Decimal("NaN")})
     with pytest.raises(ValueError):
         canonical_json({"amount": Decimal("Infinity")})
+
+
+def test_supervisor_selects_simulation(tmp_path: Path) -> None:
+    """Выбирает условное депонирование по цели без ключевого слова и не поручает модели хеш."""
+    from scripts.security.build_provider_catalog import declarations
+    from src.agent_runtime import Supervisor
+    from src.agent_runtime.privacy import PrivacyEngine
+    from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
+    from src.common.wire.connector import ExternalToolV2, WireResult
+    from src.connectors.sandbox.simulation import simulate
+
+    declaration, = declarations("alice", "digital_demo", "wallet")
+    tool = ExternalToolV2(kind="sandbox", digest="a" * 64, **declaration.model_dump())
+    calls = []
+    args = {
+        "condition": "delivered", "amount": "10.01", "beneficiary": "merchant", "oracle": "courier",
+        "expires_at": "2030-01-02T00:00:00Z", "as_of": "2030-01-01T00:00:00Z", "wallet_balance": "30.02",
+        "events": [],
+    }
+
+    class Model:
+        def generate(self, instruction: str, message: str) -> str:
+            tools = json.loads(message)["tools"]
+            if not tools:
+                return json.dumps({"route": "bank"})
+            assert "digital_demo.simulate" in instruction
+            assert "artifact_hash" not in tools[0]["input_schema"]["properties"]
+            return json.dumps({"route": "external", "tool_id": tools[0]["tool_id"], "arguments": args})
+
+    class Gateway:
+        def available(self, client_id: str) -> dict:
+            assert client_id == "alice"
+            return {tool.tool_id: tool}
+
+        def call(self, selected, *, client_id: str, operation_id: str, arguments: dict) -> WireResult:
+            assert selected == tool and client_id == "alice"
+            calls.append(arguments)
+            return WireResult(operation_id=operation_id, status="succeeded", data=simulate(arguments))
+
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(Gateway(), privacy, str(tmp_path / "state.db"))
+        supervisor = Supervisor(Model(), dynamic_runtime=runtime, privacy_engine=privacy)
+        context = {"client_id": "alice", "thread_id": "thread"}
+        ordinary = supervisor.run("Переведи 10 рублей продавцу.", **context)
+        assert ordinary.route == "bank" and not calls
+        ambiguous = supervisor.run("Оплати после доставки и приёмки.", **context)
+        assert ambiguous.status == "clarify" and not calls
+        message = (
+            "Смоделируй оплату 10.01 рубля после доставки. Получатель merchant, источник courier. "
+            "Срок 2030-01-02T00:00:00Z, на 2030-01-01T00:00:00Z учебный баланс 30.02."
+        )
+        result = supervisor.run(message, **context)
+        assert result.status == "external_result" and len(calls) == 1
+        assert result.digital_data["program"]["condition"] == "delivered"
+        assert result.digital_data["artifact_hash"] == calls[0]["artifact_hash"]
+        assert result.external_data["data"]["outcome"] == "locked"
+        assert "Симуляция" in result.message and not result.requires_confirmation
+        args["artifact_hash"] = "f" * 64
+        assert supervisor.run(message, **context).status == "clarify"
+        assert len(calls) == 1

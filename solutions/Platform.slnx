@@ -191,6 +191,10 @@
     <File Path="../src/connectors/Dockerfile" />
     <File Path="../src/connectors/Dockerfile.dockerignore" />
   </Folder>
+  <Folder Name="/Source Code/Connectors/Browser/">
+    <File Path="../src/connectors/browser/Dockerfile" />
+    <File Path="../src/connectors/browser/Dockerfile.dockerignore" />
+  </Folder>
   <Folder Name="/Source Code/Infrastructure/" />
   <Folder Name="/Source Code/Infrastructure/Caddy/">
     <File Path="../src/infra/caddy/Caddyfile.app" />

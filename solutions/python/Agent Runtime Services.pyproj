@@ -76,6 +76,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\models.py">
       <Link>Agents\Digital Ruble\models.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\planning.py">
+      <Link>Agents\Digital Ruble\planning.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\digital_ruble\smart_contracts\__init__.py">
       <Link>Agents\Digital Ruble\Smart Contracts\__init__.py</Link>
     </Compile>

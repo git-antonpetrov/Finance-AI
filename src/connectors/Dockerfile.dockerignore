@@ -8,6 +8,11 @@
 !src/connectors/api/rag_driver.py
 !src/connectors/api/web_driver.py
 !src/connectors/mcp/__init__.py
+!src/connectors/mcp/client.py
+!src/connectors/mcp/tinvest_driver.py
+!src/connectors/sandbox/__init__.py
+!src/connectors/sandbox/driver.py
+!src/connectors/sandbox/simulation.py
 !src/connectors/browser/__init__.py
 !src/connectors/__init__.py
 !src/connectors/service.py

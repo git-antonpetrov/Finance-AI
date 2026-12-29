@@ -89,7 +89,7 @@ bash scripts/deploy/deploy_prod.sh
 3. Проверяет владельца/режим ключа GCP для `10001:10001`, валидирует `docker compose config -q` и запускает `docker compose up -d --build --remove-orphans`.
 4. Ждёт до 180 секунд готовности всех критических сервисов, включая `agent-runtime`, `vertex-egress` и `admin-device-renewal`, и `/health` внутри контейнера `caddy-app` по `http://127.0.0.1/health`. После прогрева автоматически сверяет `RAG_CLIENT_CERT_SHA256` в `.env` с `/certs/rag_runtime.sha256` от `root-ca` и при изменении непустого значения пересоздаёт `rag-api` и `app-server` с повторным ожиданием готовности. Если контур не готов, процесс завершается с кодом 1.
 
-Профили `connectors` и `tools` требуют отдельного запуска с настроенными ключами и ограничениями доступа.
+Профили `connectors` и `tools` запускаются отдельно. Для внешних поставщиков вместе с `connectors` включи нужные профили `web`, `tinvest`, `tbank`, `sber`, `alfa` или `vtb`. Перед запуском настрой [каталоги, ключи и ограничения доступа](../architecture/connectors.md).
 
 Повторный запуск не пересоздаёт уже случайные секреты в `.env`. Перед первым боевым выпуском рекомендуется зафиксировать digest MinIO в `.env` (`MINIO_IMAGE=elestio/minio@sha256:...` через `docker manifest inspect elestio/minio:latest`), так как по умолчанию Compose использует `elestio/minio:latest`.
 

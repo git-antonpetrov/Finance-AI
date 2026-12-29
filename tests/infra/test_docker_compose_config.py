@@ -7,6 +7,97 @@ import subprocess
 import pytest
 import yaml
 
+from src.connectors.browser.banks import ORIGINS
+
+
+def test_provider_driver_isolation() -> None:
+    """Проверяет изоляцию сокетов, каталогов, сетей и учётных данных поставщиков."""
+    services = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    providers = {"digital_demo": "sandbox", "tinvest_mcp": "mcp", **dict.fromkeys(ORIGINS, "browser")}
+    for provider, kind in providers.items():
+        name = provider.replace("_", "-") + "-driver"
+        driver = services[name]
+        env = dict(item.split("=", 1) for item in driver["environment"])
+        assert env["CONNECTOR_KIND"] == provider
+        assert env["CONNECTOR_SOCKET"] == f"/app/drivers/{provider}.sock"
+        assert env["CONNECTOR_CATALOG"] == "/app/catalog/catalog.json"
+        assert env["AGENT_RUNTIME_CONNECTOR_KEY"] == "${AGENT_RUNTIME_CONNECTOR_KEY:-}"
+        assert driver["read_only"] and driver["user"] == "10001:10001"
+        assert driver["cap_drop"] == ["ALL"] and "no-new-privileges:true" in driver["security_opt"]
+        assert not any(driver.get(key) for key in ("cap_add", "privileged", "ports", "devices"))
+        if kind != "browser":
+            assert f"connector_{kind}_drivers:/app/drivers" in driver["volumes"]
+        assert f"./.secrets/connectors/{kind}:/app/catalog:ro" in driver["volumes"]
+        if kind == "sandbox":
+            assert driver["profiles"] == ["connectors"] and driver["network_mode"] == "none"
+            assert driver["command"] == ["python", "-m", "src.connectors.sandbox.driver"]
+            continue
+        assert driver["profiles"] and "connectors" not in driver["profiles"]
+        assert driver["networks"] == [f"{provider}_net"]
+        assert [n for n, svc in services.items() if f"{provider}_net" in svc.get("networks", [])] == [name]
+        if kind == "mcp":
+            assert driver["command"] == ["python", "-m", "src.connectors.mcp.tinvest_driver"]
+            assert env["TINVEST_TOKEN_DIR"] == "/app/tokens"
+            assert env["TINVEST_CA_FILE"] == "${TINVEST_CA_FILE:-}"
+            private = [".secrets/tinvest/tokens:/app/tokens:ro", ".secrets/tinvest/ca:/app/ca:ro"]
+        else:
+            assert driver["command"] == ["python", "-m", "src.connectors.browser.bank_driver", provider]
+            assert env["BROWSER_PROFILE_DIR"] == "/app/profiles"
+            assert env["BROWSER_KEY_FILE"] == "/app/keys/profile.key"
+            assert "seccomp=./src/connectors/browser/seccomp.json" in driver["security_opt"]
+            assert driver["ipc"] == "private" and driver["shm_size"] and driver["tmpfs"]
+            assert driver["mem_limit"] and driver["cpus"] and driver["pids_limit"]
+            private = [
+                f".secrets/banks/{provider}/profiles:/app/profiles",
+                f".secrets/banks/{provider}/keys:/app/keys:ro",
+            ]
+        for mount in private:
+            assert "./" + mount in driver["volumes"]
+            source = mount.split(":")[0]
+            assert [n for n, svc in services.items() if source in str(svc.get("volumes", []))] == [name]
+
+
+def test_bank_socket_volumes() -> None:
+    """Проверяет всех владельцев и читателей томов при одновременном запуске четырёх банков."""
+    config = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))
+    services = config["services"]
+    for provider in ORIGINS:
+        name = provider.replace("_", "-") + "-driver"
+        volume = f"{provider}_driver_socket"
+        assert volume in config["volumes"]
+        mounts = sorted(
+            (service, mount) for service, spec in services.items()
+            for mount in spec.get("volumes", [])
+            if (mount.split(":")[0] if isinstance(mount, str) else mount.get("source")) == volume
+        )
+        assert mounts == sorted([
+            (name, f"{volume}:/app/drivers"),
+            ("connector-browser", f"{volume}:/app/{provider}:ro"),
+        ])
+        assert set(services[name]["volumes"]) == {
+            f"{volume}:/app/drivers",
+            "./.secrets/connectors/browser:/app/catalog:ro",
+            f"./.secrets/banks/{provider}/profiles:/app/profiles",
+            f"./.secrets/banks/{provider}/keys:/app/keys:ro",
+        }
+
+
+def test_browser_security_settings() -> None:
+    """Сверяет адреса банков и разрешения пространства имён Chromium."""
+    example = Path(".env.example").read_text(encoding="utf-8").splitlines()
+    setting = next(line for line in example if line.startswith("CONNECTOR_BROWSER_ORIGINS="))
+    assert json.loads(setting.split("=", 1)[1].strip("'")) == ORIGINS
+    profile = json.loads(Path("src/connectors/browser/seccomp.json").read_text(encoding="utf-8"))
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    allowed = {
+        syscall
+        for rule in profile["syscalls"]
+        if rule["action"] == "SCMP_ACT_ALLOW" and not rule.get("includes") and not rule.get("args")
+        for syscall in rule["names"]
+    }
+    assert {"clone", "unshare", "setns", "chroot"} <= allowed
+    assert allowed.isdisjoint({"mount", "bpf", "init_module"})
+
 
 def test_knowledge_driver_isolation() -> None:
     """Сверяет отдельные сети, сокеты и ключи двух драйверов знаний."""
@@ -556,6 +647,7 @@ def test_agent_runtime_service_isolation_environment_and_db_sentinel():
         "connector_api_socket:/app/connectors/api:ro",
         "connector_mcp_socket:/app/connectors/mcp:ro",
         "connector_browser_socket:/app/connectors/browser:ro",
+        "connector_sandbox_socket:/app/connectors/sandbox:ro",
         "agent_runtime_rag_certs:/app/certs:ro",
         "./data:/app/data:ro",
     ]

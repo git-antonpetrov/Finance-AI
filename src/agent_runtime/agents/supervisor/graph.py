@@ -69,6 +69,7 @@ from ...storage.entitlements import (
 from ...storage.thread_owners import InMemoryThreadOwnerStore, ThreadOwnerStore
 from ..analytics.graph import AnalyticsRuntime
 from ..analytics.models import AnalyticsResult, AnalyticsStatus, sanitize_analytics_text
+from ..digital_ruble import planning as digital_planning
 from ..knowledge.graph import KnowledgeAgent
 from ..knowledge.models import Mode
 from ..knowledge.rag import MAX_RAG_HITS, RagHit, RagStatus
@@ -81,7 +82,7 @@ from ..knowledge.routing import (
     valid_question,
 )
 from .coordination import Coordinator, stopped
-from .instructions import EXTERNAL_INSTRUCTION, SUPERVISOR_INSTRUCTION
+from .instructions import EXTERNAL_INSTRUCTION, SANDBOX_INSTRUCTION, SUPERVISOR_INSTRUCTION
 from .planning import Plan
 
 if TYPE_CHECKING:
@@ -793,6 +794,18 @@ class Supervisor:
                             "allowed_tokens": depersonalized.tokens_used,
                             "cancel_operation_id": decision.cancel_operation_id,
                         }
+                        if tool.kind == "sandbox":
+                            try:
+                                if decision.cancel_operation_id is not None:
+                                    raise ValueError
+                                run_kwargs["arguments"] = digital_planning.compile_program(
+                                    safe_message, decision.arguments or {},
+                                )
+                            except ValueError:
+                                return SupervisorResult(
+                                    status="clarify", route="clarify", thread_id=thread_id,
+                                    message="Уточни условие оплаты, сумму, срок и учебные данные для симуляции.",
+                                )
                         if tool.effect == "write" and self._entitlement_guard is not None:
                             if client_id is None:
                                 return SupervisorResult(
@@ -822,6 +835,8 @@ class Supervisor:
                                 thread_id=thread_id,
                                 message="Финансовое исполнение недоступно на текущем тарифе.",
                             )
+                        if tool.kind == "sandbox":
+                            outcome = digital_planning.report(run_kwargs["arguments"], outcome)
                         return SupervisorResult(
                             route="external",
                             thread_id=thread_id,
@@ -1116,9 +1131,18 @@ class Supervisor:
         try:
             if catalog:
                 fields = {"tool_id", "domain", "version", "description", "effect", "input_schema", "supports_cancel"}
-                tools = [item.model_dump(mode="json", include=fields) for item in catalog.values()]
-                prompt = json.dumps({"request": message, "tools": tools}, ensure_ascii=False, sort_keys=True)
+                tools = []
                 instruction = SUPERVISOR_INSTRUCTION + EXTERNAL_INSTRUCTION
+                for item in catalog.values():
+                    descriptor = item.model_dump(mode="json", include=fields)
+                    if item.kind == "sandbox":
+                        if not digital_planning.conditions(message):
+                            continue
+                        descriptor["input_schema"] = digital_planning.author_schema()
+                        if SANDBOX_INSTRUCTION not in instruction:
+                            instruction += SANDBOX_INSTRUCTION
+                    tools.append(descriptor)
+                prompt = json.dumps({"request": message, "tools": tools}, ensure_ascii=False, sort_keys=True)
                 generate = getattr(self._model, "generate_structured", None)
                 if callable(generate):
                     raw_decision = generate(instruction, prompt, response_schema=_default_route_schema(external=True))
