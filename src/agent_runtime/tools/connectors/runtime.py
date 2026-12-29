@@ -439,7 +439,9 @@ class DynamicRuntime:
         """Удерживает блокировку операции, освобождая транзакцию до обращения к провайдеру."""
         operation, tool = call.operation, call.tool
         owner, key = principal.owner_client_id, operation.operation_id
-        uncertain = reconciliation.escalate(_result(tool.tool_id, key, "uncertain", {}))
+        base_uncertain = _result(tool.tool_id, key, "uncertain", {})
+        uncertain = reconciliation.escalate(base_uncertain, retryable=False)
+        retryable_uncertain = reconciliation.escalate(base_uncertain, retryable=True)
         if len(operation.legs) != 1:
             return _failure()
         leg = operation.legs[0]
@@ -455,7 +457,7 @@ class DynamicRuntime:
                 "SELECT pg_try_advisory_lock(hashtextextended(current_schema() || ':operation:' || %s, 0))",
                 (key,),
             ).fetchone()[0]:
-                return uncertain
+                return retryable_uncertain if tool.supports_status else uncertain
             saved = self._read(key, principal)
             if saved:
                 state, previous = saved
@@ -487,6 +489,8 @@ class DynamicRuntime:
                 if available is None:
                     return uncertain
             if checking:
+                if not tool.supports_status:
+                    return uncertain
                 claimed = reconciliation.claim_check(state)
                 if claimed is None:
                     return uncertain
@@ -544,6 +548,11 @@ class DynamicRuntime:
                         store.active(leg.distribution_grant_id)
             except (ValueError, OSError, PrivacyError, ExternalUncertain):
                 return self._settle_delegated(store, principal, state, previous, "rejected", {}, denied=True)
+        retryable_uncertain = (
+            reconciliation.escalate(_result(tool.tool_id, key, "uncertain", {}), retryable=True)
+            if tool.supports_status and reconciliation.has_remaining_checks(state)
+            else uncertain
+        )
         try:
             reply = self.gateway.call(
                 tool, client_id=store.owner, arguments=arguments, operation_id=key,
@@ -556,10 +565,12 @@ class DynamicRuntime:
             if checking:
                 return uncertain
             status, data = "rejected", {}
-        except (ExternalUncertain, PrivacyError, ValueError, OSError):
+        except (ExternalUncertain, OSError):
+            return retryable_uncertain
+        except (PrivacyError, ValueError):
             return uncertain
         if status in {"pending", "uncertain"}:
-            return uncertain
+            return retryable_uncertain
         return self._settle_delegated(store, principal, state, previous, status, data)
 
     def _settle_delegated(

@@ -597,7 +597,9 @@ def test_delegated_recovery(delegated, scenario: str) -> None:
         assert PolicyEngine(store, kwargs["evidence"]).evaluate(call.operation).status == "reserved"
         if scenario == "missing":
             runtime.gateway.available.return_value = {}
-            assert runtime.execute_delegated(call, **kwargs)["requires_manual_review"]
+            outcome = runtime.execute_delegated(call, **kwargs)
+            assert outcome["requires_manual_review"]
+            assert outcome["reconciliation_retryable"] is False
             remote.assert_not_called()
             assert store.db.execute(query).fetchone()[0] == "reserved"
             return
@@ -618,8 +620,10 @@ def test_delegated_recovery(delegated, scenario: str) -> None:
         return
     if scenario == "status_denied":
         remote.side_effect = [ExternalUncertain(), ExternalDenied(), ExternalDenied(), ExternalDenied()]
-        for _ in range(5):
-            assert runtime.execute_delegated(call, **kwargs)["requires_manual_review"]
+        for attempt in range(5):
+            outcome = runtime.execute_delegated(call, **kwargs)
+            assert outcome["requires_manual_review"]
+            assert outcome["reconciliation_retryable"] is (attempt == 0)
         assert [c.kwargs["method"] for c in remote.call_args_list] == ["execute"] + ["get_status"] * 3
         assert store.db.execute(query).fetchone()[0] == "reserved"
         return

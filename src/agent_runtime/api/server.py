@@ -536,7 +536,9 @@ def _build_delegated_executor(
         if status == "operation_completed":
             return
         if status in ("operation_uncertain", "reconciliation_required", "pending"):
-            raise DispatchReconciliationPending()
+            raise DispatchReconciliationPending(
+                requires_manual_review=not bool(result.get("reconciliation_retryable", False))
+            )
         raise authority.AuthorityError("Делегированная операция не завершена.")
 
     return execute_dispatch

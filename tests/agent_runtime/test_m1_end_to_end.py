@@ -1143,3 +1143,275 @@ def test_events_ingest_goal_id_and_fail_closed_vs_configured_delegated_executor(
             ("get_status", stuck_id),
         ]
         assert len(stuck_gateway.effects) == 1
+
+
+def test_delegated_dispatch_immediate_manual_review_without_extra_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет немедленный переход в failed + requires_manual_review без лишних автоповторов."""
+    from src.agent_runtime.agents.supervisor.policy import Capability, Operation
+    from src.agent_runtime.jobs import proactive
+    from src.agent_runtime.tools.connectors.gateway import ExternalDenied
+    from src.common.wire.connector import (
+        DelegationClaims,
+        DelegationProof,
+        ExternalToolV2,
+        canonical_json,
+        intent_digest,
+    )
+
+    for name in tuple(os.environ):
+        if name.startswith("AGENT_RUNTIME_"):
+            monkeypatch.delenv(name)
+    state_path = tmp_path / "m1_manual_review_runtime.db"
+    jobs_key_path = tmp_path / "keys" / "queue"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(state_path))
+    monkeypatch.setenv("AGENT_RUNTIME_JOBS_KEY_FILE", str(jobs_key_path))
+
+    text = {"type": "string"}
+    account = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": dict.fromkeys(("provider", "connection", "account"), text),
+    }
+    tool_v2 = ExternalToolV2(
+        tool_id="bank.payment.v2",
+        domain="bank",
+        version=1,
+        description="Делегированный перевод резерва",
+        effect="write",
+        delegated_write=True,
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": dict(
+                action=text, instrument=text, amount=text, currency=text, payee=text, source=account,
+            ),
+        },
+        output_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"status": text},
+            "required": ["status"],
+        },
+        connection_id="conn-1",
+        provider_id="bank-sim",
+        owners=[_OWNER_PRIMARY],
+        kind="api",
+        digest="c" * 64,
+        supports_status=True,
+        supports_cancel=True,
+    )
+
+    class _Evidence:
+        """Возвращает доверенное подтверждение поддержки автоматического платежа."""
+
+        def lookup(self, owner: str, operation: Operation, index: int) -> Capability:
+            return Capability(
+                subject=owner,
+                leg=operation.legs[index],
+                expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+                supported=True,
+                automatic=True,
+                externally_enabled=True,
+                approved_plan=True,
+            )
+
+    proof_key = Ed25519PrivateKey.generate()
+
+    def _issue_proof(request: Any, grant: Any) -> DelegationProof:
+        claims = DelegationClaims(
+            sub=request.client_id,
+            provider_id=request.provider_id,
+            connection_id=request.connection_id,
+            tool_id=request.tool_id,
+            instrument=grant.instrument,
+            action=grant.action,
+            grant_id=grant.grant_id,
+            grant_version=grant.grant_version,
+            expires_at=int(time.time()) + 60,
+            intent_digest=intent_digest(request),
+        )
+        sig = base64.b64encode(proof_key.sign(canonical_json(claims.model_dump()))).decode()
+        return DelegationProof(claims=claims, signature=sig)
+
+    class _MismatchedReplyGateway:
+        """Возвращает ответ с чужим operation_id на первой попытке (немедленный ручной разбор)."""
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def available(self, client_id: str) -> dict[str, ExternalToolV2]:
+            return {tool_v2.tool_id: tool_v2} if client_id == _OWNER_PRIMARY else {}
+
+        def call(
+            self,
+            tool: ExternalToolV2,
+            *,
+            client_id: str,
+            arguments: dict[str, Any],
+            operation_id: str,
+            method: str = "execute",
+            confirmed: bool = False,
+            proof: DelegationProof | None = None,
+        ) -> WireResult:
+            self.calls.append((method, operation_id))
+            return WireResult(operation_id="wrong-op-id", status="succeeded", data={"status": "completed"})
+
+    class _StatusDeniedGateway(_MismatchedReplyGateway):
+        """Даёт ExternalUncertain на execute и ExternalDenied на первом get_status."""
+
+        def call(
+            self,
+            tool: ExternalToolV2,
+            *,
+            client_id: str,
+            arguments: dict[str, Any],
+            operation_id: str,
+            method: str = "execute",
+            confirmed: bool = False,
+            proof: DelegationProof | None = None,
+        ) -> WireResult:
+            self.calls.append((method, operation_id))
+            if method == "execute":
+                raise ExternalUncertain("transient timeout after provider accepted")
+            raise ExternalDenied("status check forbidden")
+
+    cipher = postgres.resolve_state_cipher(state_path)
+    with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db, db:
+        save_trusted_entitlements(
+            db,
+            cipher,
+            _OWNER_PRIMARY,
+            Entitlements("snap-mr-1", 1, datetime(2099, 1, 1, tzinfo=UTC), "Ultra", {"payment": "automatic"}),
+        )
+        AuthorityStore(db, cipher, _OWNER_PRIMARY).issue(
+            dict(
+                grant_id=_GRANT_ID,
+                agent_id="bank",
+                action="payment",
+                instrument="card",
+                source=dict(provider="bank-sim", connection="conn-1", account="acc-1"),
+                payee="reserve-account",
+                risk="low",
+                currency="RUB",
+                valid_from="2020-01-01T00:00:00Z",
+                expires_at="2099-01-01T00:00:00Z",
+                per_operation="50",
+                per_day="50",
+                per_month="500",
+            )
+        )
+        sched = Scheduler(db, cipher)
+        plan = Schedule(activity="replanning", grant_id=_GRANT_ID, agent_id="bank", action="payment")
+        proactive._enqueue_dispatch(
+            sched,
+            {"client_id": _OWNER_PRIMARY, "task_id": "parent-mr-1", "fence": 1},
+            plan,
+            "reserve",
+            {"plan_version": 1, "version": 1, "alternatives": {"daily": "10.00"}, "measurement": {"currency": "RUB"}},
+        )
+        immediate_id = db.execute(
+            "SELECT task_id FROM scheduled_tasks WHERE dedup_key='dispatch:parent-mr-1:1'"
+        ).fetchone()[0]
+
+    # 1. Невосстановимый исход на попытке 1 -> немедленный failed + requires_manual_review (0 автоповторов).
+    mismatch_gateway = _MismatchedReplyGateway()
+    mismatch_executor = service._build_delegated_executor(
+        str(state_path),
+        gateway_factory=lambda: mismatch_gateway,
+        evidence_factory=_Evidence,
+        proof_issuer=_issue_proof,
+    )
+    with closing(
+        Jobs(
+            str(state_path),
+            _offline_execute,
+            key_path=jobs_key_path,
+            enabled=False,
+            delegated_executor=mismatch_executor,
+        )
+    ) as jobs:
+        jobs.start()
+        with jobs._db:
+            jobs._db.execute("UPDATE scheduled_tasks SET due_at=now() WHERE task_id=%s", (immediate_id,))
+            claim = jobs._background_step()
+        assert isinstance(claim, Jobs._DispatchClaim)
+        assert claim.dispatch.operation_id == immediate_id and claim.fence == 1
+        jobs._deliver(claim)
+
+        assert mismatch_gateway.calls == [("execute", immediate_id)]
+        with jobs._db:
+            row = jobs._db.execute(
+                "SELECT status, fence, lease_owner FROM scheduled_tasks WHERE task_id=%s",
+                (immediate_id,),
+            ).fetchone()
+            assert row["status"] == "failed" and row["fence"] == 1 and row["lease_owner"] is None
+            ev = jobs._db.execute(
+                "SELECT payload FROM task_events WHERE client_id=%s AND event_id=%s",
+                (_OWNER_PRIMARY, f"dispatch:{immediate_id}:1"),
+            ).fetchone()
+            assert Scheduler(jobs._db, cipher).read(
+                _OWNER_PRIMARY, "task_events", f"dispatch:{immediate_id}:1", ev["payload"]
+            ) == {"status": "failed", "requires_manual_review": True}
+            assert jobs._background_step() is False
+
+    # 2. ExternalUncertain на execute -> 1 get_status получает ExternalDenied -> немедленный failed без повторов 2 и 3.
+    with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db, db:
+        sched = Scheduler(db, cipher)
+        plan = Schedule(activity="replanning", grant_id=_GRANT_ID, agent_id="bank", action="payment")
+        proactive._enqueue_dispatch(
+            sched,
+            {"client_id": _OWNER_PRIMARY, "task_id": "parent-mr-2", "fence": 1},
+            plan,
+            "reserve",
+            {"plan_version": 1, "version": 1, "alternatives": {"daily": "10.00"}, "measurement": {"currency": "RUB"}},
+        )
+        denied_id = db.execute(
+            "SELECT task_id FROM scheduled_tasks WHERE dedup_key='dispatch:parent-mr-2:1'"
+        ).fetchone()[0]
+
+    denied_gateway = _StatusDeniedGateway()
+    denied_executor = service._build_delegated_executor(
+        str(state_path),
+        gateway_factory=lambda: denied_gateway,
+        evidence_factory=_Evidence,
+        proof_issuer=_issue_proof,
+    )
+    with closing(
+        Jobs(
+            str(state_path),
+            _offline_execute,
+            key_path=jobs_key_path,
+            enabled=False,
+            delegated_executor=denied_executor,
+        )
+    ) as jobs:
+        jobs.start()
+        with jobs._db:
+            jobs._db.execute("UPDATE scheduled_tasks SET due_at=now() WHERE task_id=%s", (denied_id,))
+            claim1 = jobs._background_step()
+        assert isinstance(claim1, Jobs._DispatchClaim) and claim1.fence == 1
+        jobs._deliver(claim1)
+
+        with jobs._db:
+            jobs._db.execute("UPDATE scheduled_tasks SET due_at=now() WHERE task_id=%s", (denied_id,))
+            claim2 = jobs._background_step()
+        assert isinstance(claim2, Jobs._DispatchClaim) and claim2.fence == 2
+        jobs._deliver(claim2)
+
+        assert denied_gateway.calls == [("execute", denied_id), ("get_status", denied_id)]
+        with jobs._db:
+            row = jobs._db.execute(
+                "SELECT status, fence, lease_owner FROM scheduled_tasks WHERE task_id=%s",
+                (denied_id,),
+            ).fetchone()
+            assert row["status"] == "failed" and row["fence"] == 2 and row["lease_owner"] is None
+            ev = jobs._db.execute(
+                "SELECT payload FROM task_events WHERE client_id=%s AND event_id=%s",
+                (_OWNER_PRIMARY, f"dispatch:{denied_id}:2"),
+            ).fetchone()
+            assert Scheduler(jobs._db, cipher).read(
+                _OWNER_PRIMARY, "task_events", f"dispatch:{denied_id}:2", ev["payload"]
+            ) == {"status": "failed", "requires_manual_review": True}
+            assert jobs._background_step() is False
