@@ -102,16 +102,17 @@ jobs:
           VECTOR_MINIO_PASSWORD: ci-vector-minio
           DATA_ENCRYPTION_KEY: ci-data-encryption-key
         run: |
-          docker compose config --quiet
+          docker compose --profile "*" config --quiet
           docker build -t faa-user-server:local -f src/user_server/Dockerfile .
           docker build -t faa-user-edge:local -f src/user_edge/Dockerfile .
+          docker build -t faa-root-ca-smoke:local -f src/pki/Dockerfile .
 
       - name: Verify isolated PostgreSQL migration and restart
         timeout-minutes: 10
         run: python tests/smoke/smoke_storage.py
 
       - name: Verify live user server, edge, and Caddy smoke
-        timeout-minutes: 45
+        timeout-minutes: 15
         run: python tests/smoke/smoke_user_server.py
 
       - name: Verify signed dialogs through Gramine, LiteLLM and RAG in Compose

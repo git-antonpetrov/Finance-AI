@@ -376,7 +376,7 @@ def test_docker_compose_isolated_networks():
 def test_docker_compose_caddy_and_volumes_configuration():
     """
     Проверяет конфигурацию шлюзов caddy-app и caddy-rag и персистентных томов:
-    - caddy-app зависит от app-server и root-ca, подключён к edge_net и admin_net;
+    - caddy-app зависит от app-server и root-ca, подключён к edge_net, admin_net и user_net;
     - caddy-rag зависит от rag-api и root-ca, подключён к agent_runtime_net, connectors_net и rag_api_net;
     - Наличие персистентных томов и выделенных сертификатных томов.
     """
@@ -393,7 +393,7 @@ def test_docker_compose_caddy_and_volumes_configuration():
     assert "root-ca" in app_deps
 
     caddy_app_nets = list(caddy_app.get("networks", {}).keys())
-    assert set(caddy_app_nets) == {"edge_net", "admin_net"}
+    assert set(caddy_app_nets) == {"edge_net", "admin_net", "user_net"}
 
     caddy_rag = services["caddy-rag"]
     rag_deps = list(caddy_rag.get("depends_on", {}).keys())
@@ -420,6 +420,27 @@ def test_docker_compose_caddy_and_volumes_configuration():
         "ca_public", "admin_certs", "caddy_internal_certs", "agent_runtime_certs", "agent_runtime_data",
     ]:
         assert vol in vols, f"Том {vol} должен быть объявлен в volumes"
+
+
+def test_user_services_share_only_dedicated_networks() -> None:
+    """Проверяет связность пользовательского контура и отсутствие лишних сетей, портов и прав."""
+    compose = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text(encoding="utf-8"))
+    services, networks = compose["services"], compose["networks"]
+    members = {
+        network: {name for name, service in services.items() if network in service.get("networks", ())}
+        for network in ("user_net", "user_pg_net")
+    }
+    assert members == {"user_net": {"caddy-app", "user-edge"}, "user_pg_net": {"postgres-db", "user-server"}}
+    assert all(networks[name]["internal"] for name in members)
+    assert services["user-edge"]["networks"] == ["user_net"]
+    assert services["user-server"]["networks"] == ["user_pg_net"]
+    for name in ("user-edge", "user-server"):
+        service = services[name]
+        assert service["profiles"] == ["user"] and not service.get("ports")
+        assert service["read_only"] and service["cap_drop"] == ["ALL"] and service["user"] == "10001:10001"
+    # Без кавычек YAML делит параметры по запятым, и Docker отклоняет контейнер.
+    mount, = services["user-server"]["tmpfs"]
+    assert mount.startswith("/tmp:") and "noexec" in mount and "mode=700" in mount
 
 
 def test_docker_compose_host_process_isolation_no_internal_ports():

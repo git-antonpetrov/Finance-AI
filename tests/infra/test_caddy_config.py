@@ -53,6 +53,21 @@ def test_public_site_isolated_from_runtime() -> None:
     assert "user.fin-ai-agent.ru" not in content
 
 
+def test_user_api_order_and_admin_body_limits() -> None:
+    """Проверяет ответ 404 до обрыва соединения и ограничения тела административных запросов."""
+    content = (CADDY / "Caddyfile.app").read_text(encoding="utf-8")
+    section = content[content.index("handle @user_api {"):content.index("@retired_client header_regexp")]
+    steps = [
+        "route {", "respond @user_api_disabled", "abort @non_user_client", "request_header -X-Client-Cert-*",
+        "request_header -X-Proxy-Secret", "reverse_proxy user-edge:8080",
+    ]
+    positions = [section.index(step) for step in steps]
+    assert positions == sorted(positions)
+    limits = [content.index("request_body @document_upload"), content.index("request_body @device_renewal")]
+    assert "max_size 3145728" in content and "max_size 64KB" in content
+    assert max(limits) < content.index("reverse_proxy app-server:8000")
+
+
 def test_internal_site_binds_only_private_networks() -> None:
     """Проверяет внутренние имена, сетевые ограничения и единственный адрес назначения RAG."""
     content = (CADDY / "Caddyfile.rag").read_text(encoding="utf-8")

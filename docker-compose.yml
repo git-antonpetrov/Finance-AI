@@ -710,7 +710,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    tmpfs: [/tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=700]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=700"]
     environment:
       USER_DB_PASSWORD: ${USER_DB_PASSWORD:-}
       USER_CA_FILE: /app/certs/ca.crt
@@ -827,6 +827,8 @@ services:
         gw_priority: 0
         aliases:
           - caddy-backend
+      user_net:
+        gw_priority: 0
     deploy:
       resources:
         limits:
@@ -1220,6 +1222,8 @@ services:
 # 7. connectors_net: Изолированная сеть RAG-коннектора к caddy-rag.
 # 8. rag_api_net: Изолированная сеть между caddy-rag и rag-api.
 # 9. vertex_net: Выход к Vertex для шлюза, API и индексации.
+# 10. user_net: Изолированная сеть между caddy-app и user-edge.
+# 11. user_pg_net: Только user-server и PostgreSQL. Подсеть согласована с pg_hba.conf.
 networks:
   pki_net:
     driver: bridge
