@@ -130,6 +130,7 @@ class DynamicRuntime:
         previous: bytes | None = None,
         *,
         pre_commit: Callable[[postgres.Connection], None] | None = None,
+        transaction: postgres.Connection | None = None,
     ) -> bytes:
         """Атомарно меняет только прочитанную версию. Фиксирует отправку до сетевого запроса."""
         owner = _owner(principal)
@@ -137,6 +138,9 @@ class DynamicRuntime:
         payload = self.privacy.state_cipher.encrypt_bytes(
             canonical_json(state), table=_TABLE, row_key=operation_id, client_id=owner,
         )
+        if transaction is not None:
+            self._write_operation(transaction, operation_id, owner, payload, previous)
+            return payload
         with closing(postgres.open_postgres(self.path)) as db:
             if pre_commit is None:
                 self._write_operation(db, operation_id, owner, payload, previous)
@@ -271,27 +275,63 @@ class DynamicRuntime:
                 return state["result"]
             tool_id = draft["tool_id"]
             checking = state["status"] in _PENDING
-            if type(approved) is not bool or (approved and state.get("guarded") and authorize is None):
+            if type(approved) is not bool:
                 return _failure()
-            if not approved and not checking:
-                return self._reject(state, principal, previous)
+            uncertain = _result(tool_id, operation_id, "uncertain", {})
+            if not approved:
+                return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
+            if state.get("guarded") is not False and authorize is None:
+                return reconciliation.escalate(uncertain) if checking else _failure()
             client_id = principal.owner_client_id
             tool = self.available(client_id).get(tool_id)
-            uncertain = _result(tool_id, operation_id, "uncertain", {})
             identity = ("digest", "kind", "version", "provider_id", "connection_id", "domain")
             if tool is None or tool.effect != "write" or any(getattr(tool, key) != draft[key] for key in identity):
-                return uncertain if checking else self._reject(state, principal, previous)
+                return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
             target_id = draft["cancel_operation_id"] or operation_id
+            # Блокировка сеанса охватывает только поручение и его отмену. Сеть не удерживает транзакцию.
+            with closing(postgres.open_postgres(self.path)) as db:
+                locked = db.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended(current_schema() || ':operation:' || %s, 0))",
+                    (target_id,),
+                ).fetchone()[0]
+                if not locked:
+                    return uncertain
+                current = self._read(operation_id, principal)
+                if current is None or current[1] != previous:
+                    raise _Changed
+                return self._dispatch(db, state, previous, principal, tool, authorize, uncertain)
+        except _Changed:
+            current = self._read(operation_id, principal)
+            if current and current[0]["status"] not in _PENDING and current[0]["status"] != "draft":
+                return current[0]["result"]
+            return _result(tool_id, operation_id, "uncertain", {})
+        except (ValueError, PrivacyError):
+            return _failure()
+
+    def _dispatch(
+        self, db: postgres.Connection, state: dict, previous: bytes, principal: PrivacyPrincipal,
+        tool: ExternalTool, authorize: Callable[[str, str, postgres.Connection], None] | None,
+        uncertain: dict,
+    ) -> dict:
+        """Фиксирует допуск до отправки и атомарно сохраняет обе квитанции отмены."""
+        draft = state["draft"]
+        operation_id = draft["operation_id"]
+        target_id = draft["cancel_operation_id"] or operation_id
+        tool_id = tool.tool_id
+        client_id = principal.owner_client_id
+        checking = state["status"] in _PENDING
+        if checking and not tool.supports_status:
+            return reconciliation.escalate(uncertain)
+        try:
             if checking:
-                if not approved or not tool.supports_status:
-                    return reconciliation.escalate(uncertain)
                 claimed = reconciliation.claim_check(state)
                 if claimed is None:
                     return reconciliation.escalate(uncertain)
-                state = claimed
-                previous = self._save(state, principal, previous)
                 method, arguments = "get_status", {}
             else:
+                if authorize is not None:
+                    with db:
+                        authorize(tool_id, tool.domain, db)
                 if draft["cancel_operation_id"]:
                     source = self._read(target_id, principal)
                     if not tool.supports_cancel or source is None or source[0]["status"] not in _PENDING:
@@ -300,57 +340,51 @@ class DynamicRuntime:
                 else:
                     method = "execute"
                     arguments = self._resolve(tool, draft["arguments"], principal, tuple(state["tokens"]))
-                pre_commit = (lambda db: authorize(tool.tool_id, tool.domain, db)) if authorize is not None else None
-                previous = self._save(dict(state, status="sending"), principal, previous, pre_commit=pre_commit)
-                try:
-                    self.privacy.consume_draft_binding(
-                        operation_id=operation_id, client_id=client_id, thread_id=principal.scope_id,
-                        domain=tool.domain, draft_hash=draft_hash, resolved_details=arguments,
-                    )
-                except (ValueError, PrivacyError):
-                    return self._reject(state, principal, previous)
-            try:
-                # Удерживает блокировку смены тарифа вплоть до исхода отправки.
-                with closing(postgres.open_postgres(self.path)) as db, db:
-                    if authorize is not None:
-                        try:
-                            authorize(tool.tool_id, tool.domain, db)
-                        except PermissionError:
-                            if checking:
-                                return reconciliation.escalate(uncertain)
-                            return self._reject(state, principal, previous)
-                    reply = self.gateway.call(
-                        tool, client_id=client_id, arguments=arguments, operation_id=target_id,
-                        method=method, confirmed=not checking,
-                    )
-                status = reply.status
-                data = self._safe_data(reply, principal)
+                self.privacy.consume_draft_binding(
+                    operation_id=operation_id, client_id=client_id, thread_id=principal.scope_id,
+                    domain=tool.domain, draft_hash=hashlib.sha256(canonical_json(draft)).hexdigest(),
+                    resolved_details=arguments,
+                )
+                claimed = dict(state, status="sending")
+            with db:
+                if authorize is not None:
+                    authorize(tool_id, tool.domain, db)
+                previous = self._save(claimed, principal, previous, transaction=db)
+        except _Changed:
+            raise
+        except (PermissionError, ValueError, PrivacyError):
+            return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
+
+        try:
+            reply = self.gateway.call(
+                tool, client_id=client_id, arguments=arguments, operation_id=target_id,
+                method=method, confirmed=not checking,
+            )
+            status = reply.status
+            data = self._safe_data(reply, principal)
+            state = claimed
+            if status == "pending":
+                state = dict(state, status_checks=0)
+            with db:
                 if draft["cancel_operation_id"] and status in {"cancelled", "succeeded"}:
                     source = self._read(target_id, principal)
-                    if source and source[0]["status"] in _PENDING:
-                        original = _result(tool_id, target_id, status, data)
-                        self._save(dict(source[0], status=status, result=original), principal, source[1])
-                    elif not source:
+                    if not source:
                         return uncertain
+                    if source[0]["status"] in _PENDING:
+                        original = _result(tool_id, target_id, status, data)
+                        self._save(
+                            dict(source[0], status=status, result=original), principal, source[1], transaction=db,
+                        )
                     else:
                         status, data = source[0]["status"], {}
                     if status != "cancelled":
-                        return self._reject(state, principal, previous)
+                        status, data = "rejected", {}
                 result = _result(tool_id, operation_id, status, data)
-                self._save(dict(state, status=status, result=result), principal, previous)
-                return result
-            except ExternalDenied:
-                if checking:
-                    return uncertain
-                return self._reject(state, principal, previous)
-            except _Changed:
-                raise
-            except (ExternalUncertain, PrivacyError, ValueError):
-                return uncertain
+                self._save(dict(state, status=status, result=result), principal, previous, transaction=db)
+            return result
+        except ExternalDenied:
+            return uncertain if checking else self._reject(state, principal, previous)
         except _Changed:
-            current = self._read(operation_id, principal)
-            if current and current[0]["status"] not in _PENDING and current[0]["status"] != "draft":
-                return current[0]["result"]
-            return _result(tool_id, operation_id, "uncertain", {})
-        except (ValueError, PrivacyError):
-            return _failure()
+            raise
+        except (ExternalUncertain, PrivacyError, ValueError):
+            return uncertain

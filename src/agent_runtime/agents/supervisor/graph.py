@@ -340,6 +340,7 @@ class SupervisorResult:
     plan_data: dict[str, Any] | None = None
     code: str | None = None
     reset_at: str | None = None
+    requires_manual_review: bool = False
 
 
 class _GraphInput(TypedDict):
@@ -976,7 +977,7 @@ class Supervisor:
         entitlements: Entitlements | None = None
         if self._entitlement_guard is not None:
             schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
-            if approved and (not schema_v4 or entitlements is None):
+            if approved and not schema_v4:
                 raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
             if schema_v4:
                 self._entitlement_guard.verify_context(clean_client_id, job_context)
@@ -987,20 +988,6 @@ class Supervisor:
                 principal = self._dialog_principal(clean_client_id, clean_thread_id)
                 authorize: Callable[[str, str, postgres.Connection], None] | None = None
                 if approved and self._entitlement_guard is not None:
-                    schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
-                    if not schema_v4 or entitlements is None:
-                        raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
-                    reader = getattr(self._dynamic, "_read", None)
-                    if not callable(reader):
-                        raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
-                    saved = reader(clean_op_id, principal)
-                    if saved is not None:
-                        draft = saved[0].get("draft") if isinstance(saved[0], Mapping) else None
-                        tool_id = draft.get("tool_id") if isinstance(draft, Mapping) else None
-                        domain = draft.get("domain") if isinstance(draft, Mapping) else None
-                        self._entitlement_guard.authorize_write_action(clean_client_id, tool_id, domain)
-                    elif not any(_allows_write_action(entitlements, act) for act in ACTIONS.actions):
-                        raise PermissionError("Финансовое исполнение недоступно для текущего тарифа.")
                     authorize = partial(self._entitlement_guard.authorize_write_action, clean_client_id)
                 resume_kwargs: dict[str, Any] = {
                     "principal": principal,
@@ -1012,7 +999,7 @@ class Supervisor:
                 outcome = self._dynamic.resume(clean_op_id, **resume_kwargs)
                 if outcome is not None:
                     return SupervisorResult(route="external", thread_id=clean_thread_id, **outcome)
-            elif approved and self._entitlement_guard is not None:
+            if approved and self._entitlement_guard is not None:
                 schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
                 if not schema_v4 or entitlements is None or not any(
                     _allows_write_action(entitlements, act) for act in ACTIONS.actions
@@ -1302,6 +1289,7 @@ def _result_from_payload(payload: dict[str, Any], *, thread_id: str | None) -> S
         model_text=payload.get("model_text"),
         hits=hits,
         thread_id=thread_id,
+        requires_manual_review=payload.get("requires_manual_review") is True,
         requires_confirmation=bool(payload.get("requires_confirmation", False)),
         confirmation=copy.deepcopy(payload.get("confirmation")),
         bank_data=copy.deepcopy(payload.get("bank_data")),

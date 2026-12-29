@@ -1,7 +1,9 @@
 """Оценивает одно наблюдение без вызова модели, инструментов и внешних сервисов."""
 
 from datetime import datetime, timedelta
-from decimal import ROUND_CEILING, Decimal, localcontext
+from decimal import Decimal, localcontext
+from fractions import Fraction
+from math import ceil
 
 from ..storage import postgres
 from ..storage.authority import AuthorityError, AuthorityStore
@@ -9,6 +11,24 @@ from ..storage.entitlements import EntitlementError, current_entitlements, execu
 from ..storage.goals import GoalStatus, GoalStorageError, PostgresGoalStore
 from .events import AgentSignal, ProviderSignal
 from .scheduler import Schedule, Scheduler
+
+
+def _last_measurement(store: Scheduler, owner: str, task: str) -> dict | None:
+    """Ищет последнее измерение порциями, пропуская квитанции сбоев и отказов."""
+    before = None
+    while True:
+        rows = store.db.execute(
+            """SELECT event_id,payload,fence FROM task_events WHERE client_id=%s AND task_id=%s
+               AND starts_with(event_id,'step:') AND (%s::bigint IS NULL OR fence < %s)
+               ORDER BY fence DESC LIMIT 32""", (owner, task, before, before)
+        ).fetchall()
+        for key, payload, fence in rows:
+            measurement = store.read(owner, "task_events", key, payload).get("measurement")
+            if measurement:
+                return measurement
+            before = fence
+        if len(rows) < 32:
+            return None
 
 
 def _forecast(store: Scheduler, owner: str, task: str, plan: Schedule, goal_id: str) -> dict:
@@ -36,11 +56,7 @@ def _forecast(store: Scheduler, owner: str, task: str, plan: Schedule, goal_id: 
         "revision": goal.revision, "actual": str(amount), "target": str(target), "currency": progress.currency,
         "observed_at": progress.updated_at.isoformat(), "deadline": deadline.isoformat(),
     }
-    row = store.db.execute(
-        """SELECT event_id,payload FROM task_events WHERE client_id=%s AND task_id=%s
-           AND starts_with(event_id,'step:') ORDER BY fence DESC LIMIT 1""", (owner, task)
-    ).fetchone()
-    prior = store.read(owner, "task_events", row[0], row[1]).get("measurement") if row else None
+    prior = _last_measurement(store, owner, task)
     if amount >= target:
         return {"decision": "satisfied", "measurement": measurement}
     if not prior or any(prior[k] != measurement[k] for k in ("target", "currency", "deadline")) or (
@@ -55,9 +71,10 @@ def _forecast(store: Scheduler, owner: str, task: str, plan: Schedule, goal_id: 
     with localcontext() as ctx:
         ctx.prec = 60
         remaining = deadline - progress.updated_at
-        rate = (amount - Decimal(prior["actual"])) / (elapsed // timedelta(microseconds=1))
-        predicted = amount + rate * (remaining // timedelta(microseconds=1))
-        deficit = max(Decimal(0), target - predicted).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        unit = timedelta(microseconds=1)
+        rate = Fraction(amount - Decimal(prior["actual"])) / (elapsed // unit)
+        predicted = max(0, Fraction(amount) + rate * (remaining // unit))
+        deficit = Decimal(max(0, ceil((Fraction(target) - predicted) * 100))).scaleb(-2)
         result = {"measurement": measurement, "shortfall": str(deficit), "decision": "on_track"}
         if "expected" in prior:
             result["deviation"] = str(amount - Decimal(prior["expected"]))
@@ -67,21 +84,28 @@ def _forecast(store: Scheduler, owner: str, task: str, plan: Schedule, goal_id: 
         if plan.activity not in {"proposals", "independent_strategy", "replanning"}:
             return result
         days = max(1, (deadline - now) // timedelta(days=1))
-        daily = (deficit / days).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        daily = Decimal(ceil(Fraction(deficit) * 100 / days)).scaleb(-2)
         result.update(decision="proposal", alternatives={"single": str(deficit), "daily": str(daily), "days": days})
         if plan.activity == "proposals":
             return result
         grant = AuthorityStore(store.db, store.cipher, owner).active(plan.grant_id)
         limit = min(Decimal(grant.per_operation), Decimal(grant.per_day), Decimal(grant.per_month))
         if (
-            goal.payload.conflicts or grant.currency != progress.currency or daily > limit
+            any(not conflict.resolved for conflict in goal.payload.conflicts)
+            or grant.currency != progress.currency or daily > limit
+            or datetime.fromisoformat(grant.expires_at) < deadline
+            or daily * min(days, 31) > Decimal(grant.per_month)
             or goal.payload.risk_constraints is not None
             or grant.action != plan.action or grant.agent_id != plan.agent_id
         ):
             result["decision"] = "manual_review"
             return result
         result["decision"] = "strategy"
-        measurement["expected"] = str(min(target, amount + daily))
+        period = plan.minimum if plan.adaptive else plan.interval or 86400
+        horizon = min(timedelta(seconds=period), remaining) // unit
+        growth = rate + Fraction(daily) / (timedelta(days=1) // unit)
+        expected = max(0, min(Fraction(target), Fraction(amount) + growth * horizon))
+        measurement["expected"] = str(Decimal(round(expected * 100)).scaleb(-2))
         return result
 
 
@@ -169,6 +193,13 @@ def checkpoint(store: Scheduler, row: postgres.Row) -> None:
     goal_id = plan.source_task[5:] if plan.source_task and plan.source_task.startswith("goal:") else None
     signal = None
     if plan.event:
+        # Соблюдает порядок блокировок Scheduler.cancel даже вне захвата задания очередью.
+        if not db.execute(
+            """SELECT 1 FROM scheduled_tasks WHERE client_id=%s AND task_id=%s AND fence=%s
+               AND status='running' AND lease_owner=%s FOR UPDATE""",
+            (owner, task, fence, row["lease_owner"]),
+        ).fetchone():
+            return
         message = db.execute(
             """SELECT payload,available_at FROM outbox WHERE client_id=%s AND dedup_key=%s
                AND delivered_at IS NULL FOR UPDATE""",
@@ -186,11 +217,20 @@ def checkpoint(store: Scheduler, row: postgres.Row) -> None:
         model = ProviderSignal if isinstance(signal, dict) and "provider" in signal else AgentSignal
         signal = model.model_validate(signal).model_dump()
     now = store.now()
+    db.execute("SAVEPOINT observation")
     try:
         result = evaluate(store, owner, plan, signal)
+        if result["status"] == "observed" and goal_id is not None:
+            result.update(_forecast(store, owner, task, plan, goal_id))
+    except AuthorityError:
+        db.execute("ROLLBACK TO SAVEPOINT observation")
+        result = {"status": "denied"}
     except (TimeoutError, postgres.OperationalError):
-        # Хранилище полномочий скрывает код ошибки после отката к своей точке сохранения.
+        db.execute("ROLLBACK TO SAVEPOINT observation")
         result = {"status": "retry" if plan.attempts < 3 else "failed"}
+    except GoalStorageError as error:
+        raise ValueError("Цель недоступна.") from error
+    db.execute("RELEASE SAVEPOINT observation")
     due = None
     if result["status"] == "retry":
         due = now + timedelta(seconds=2**plan.attempts)
@@ -198,11 +238,7 @@ def checkpoint(store: Scheduler, row: postgres.Row) -> None:
     elif result["status"] == "observed":
         changed = bool(signal and plan.last_value != signal["value"])
         if goal_id is not None:
-            try:
-                result.update(_forecast(store, owner, task, plan, goal_id))
-            except GoalStorageError as error:
-                raise ValueError("Цель недоступна.") from error
-            changed = result["decision"] not in {"unchanged", "refresh_required", "inactive"}
+            changed = result["decision"] not in {"unchanged", "refresh_required", "inactive", "satisfied"}
         elif plan.source_task:
             if not changed or (plan.above is not None and signal["value"] <= plan.above):
                 result = {"status": "unchanged"}

@@ -231,6 +231,8 @@ def execute(
                 job_context=parsed_context,
             )
         payload = asdict(result)
+        if not result.requires_manual_review:
+            payload.pop("requires_manual_review")
         if payload.get("plan_data") is None:
             payload.pop("plan_data", None)
         if payload.get("knowledge_data") is None:

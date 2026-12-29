@@ -1,5 +1,6 @@
 """Проверяет динамический маршрут штатного сервиса и привязки подтверждений к каталогу."""
 
+from contextlib import closing
 import json
 import os
 from tests.helpers import pg_support
@@ -12,6 +13,7 @@ import pytest
 
 from src.agent_runtime.agents.supervisor import execution
 from src.agent_runtime.api import server as service
+from src.agent_runtime.storage import postgres
 from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
 from src.agent_runtime.tools.connectors.gateway import ExternalDenied, ExternalGateway, ExternalUncertain
 from src.agent_runtime.privacy import PrivacyEngine, PrivacyPrincipal, PrivacyScope
@@ -254,7 +256,10 @@ def test_multidomain_summary_uses_external_analytics(tmp_path: Path) -> None:
     assert gateway.path.read_text().count("execute") == 1
 
 
-def test_signed_decision_across_restart(issuer: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("downgrade", [None, 0, 1, 2])
+def test_signed_decision_across_restart(
+    issuer: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch, downgrade: int | None,
+) -> None:
     """После неопределённого исхода повторное решение запускает только проверку статуса."""
     monkeypatch.setattr(service, "execute", _execute)
     calls = Path(os.environ["TEST_RUNTIME_STATE"]).with_suffix(".calls")
@@ -270,13 +275,26 @@ def test_signed_decision_across_restart(issuer: Ed25519PrivateKey, monkeypatch: 
     refs = {name: draft["confirmation"][name] for name in ("operation_id", "draft_hash")}
     path = f"{_DIALOGS}/{thread}/decisions"
     body = json.dumps({**refs, "approved": True}).encode()
-    for expected in ("operation_uncertain", "operation_completed", "operation_completed"):
+    for index, expected in enumerate(("operation_uncertain", "operation_completed", "operation_completed")):
         with TestClient(service._create_app()) as client:
+            if index == downgrade:
+                _sync_entitlements(client, issuer, tier="Free", version=2)
+            if downgrade == 0:
+                expected = "operation_rejected"
+                if index == 1:
+                    _sync_entitlements(client, issuer, tier="Pro", modes={"payment": "manual"}, version=3)
+            if downgrade == 1:
+                expected = "operation_uncertain"
             receipt = client.post(path, headers=_signed(issuer, path, "operations:decide", body), content=body)
             result = _result(client, issuer, receipt.json()["task_id"])
             assert result["status"] == expected, result
             assert "79991112233" not in str(result)
-    methods = ("execute", "get_status")
+            if downgrade == 1 and index:
+                assert result["requires_manual_review"]
+    if downgrade == 0:
+        assert not calls.exists()
+        return
+    methods = ("execute",) if downgrade == 1 else ("execute", "get_status")
     assert calls.read_text().splitlines() == [f"{method} {refs['operation_id']}" for method in methods]
 
 
@@ -326,8 +344,24 @@ def test_confirmed_cancel_and_disclosure(tmp_path: Path) -> None:
         assert cancellation["status"] == "awaiting_confirmation"
         cancel_refs = {name: cancellation["confirmation"][name] for name in ("operation_id", "draft_hash")}
         assert cancel_refs["operation_id"] != refs["operation_id"]
-        for _ in range(2):
-            assert runtime.resume(**cancel_refs, principal=principal, approved=True)["status"] == "operation_cancelled"
+        write = runtime._write_operation
+
+        def interrupt(db, operation_id, owner, payload, previous):
+            """Прерывает вторую запись после обновления исходного поручения."""
+            if operation_id == cancel_refs["operation_id"] and db.in_transaction:
+                current = runtime._read(operation_id, principal)
+                if current[0]["status"] == "sending":
+                    raise postgres.OperationalError()
+            write(db, operation_id, owner, payload, previous)
+
+        with patch.object(runtime, "_write_operation", side_effect=interrupt), pytest.raises(postgres.OperationalError):
+            runtime.resume(**cancel_refs, principal=principal, approved=True)
+        assert runtime._read(refs["operation_id"], principal)[0]["status"] == "sending"
+        reply = WireResult(operation_id=refs["operation_id"], status="cancelled", data={})
+        with patch.object(gateway, "call", return_value=reply) as remote:
+            for _ in range(2):
+                assert runtime.resume(**cancel_refs, principal=principal, approved=True)["status"] == "operation_cancelled"
+            assert remote.call_count == 1 and remote.call_args.kwargs["method"] == "get_status"
         assert runtime.resume(**refs, principal=principal, approved=True)["status"] == "operation_cancelled"
         assert runtime.run(gateway.tool, principal=principal, **cancel)["status"] == "operation_rejected"
         methods = ("execute", "cancel")
@@ -395,3 +429,77 @@ def test_catalog_failure_during_approval(tmp_path: Path, race: str) -> None:
         else:
             assert replay["status"] == "operation_completed"
             assert gateway.path.read_text().count("execute") == 1
+
+
+@pytest.mark.parametrize("reason", ["expired", "legacy", "revoked"])
+def test_invalid_draft_never_sends(tmp_path: Path, reason: str) -> None:
+    """Исключает промежуточную отправку до проверки привязки и прав."""
+    gateway = _Gateway(tmp_path / "calls", _tool())
+    principal = PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread")
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(gateway, privacy, str(tmp_path / "state.db"))
+        guard = Mock(side_effect=[None, PermissionError()]) if reason == "revoked" else None
+        draft = runtime.run(
+            gateway.tool, arguments={"message": "test"}, principal=principal, allowed_tokens=(), authorize=guard,
+        )
+        refs = {key: draft["confirmation"][key] for key in ("operation_id", "draft_hash")}
+        if reason == "legacy":
+            state, previous = runtime._read(refs["operation_id"], principal)
+            del state["guarded"]
+            runtime._save(state, principal, previous)
+        with (
+            patch.object(runtime, "_save", wraps=runtime._save) as save,
+            patch.object(privacy._store, "_is_expired", return_value=reason == "expired"),
+        ):
+            result = runtime.resume(**refs, principal=principal, approved=True, authorize=guard)
+            assert result["status"] == "operation_rejected"
+            assert all(call.args[0]["status"] != "sending" for call in save.call_args_list)
+        if reason != "legacy":
+            assert runtime.resume(**refs, principal=principal, approved=True, authorize=Mock()) == result
+        assert not gateway.path.exists()
+
+
+def test_status_poll_is_exclusive_and_releases_owner(tmp_path: Path) -> None:
+    """Сохраняет успех при конкуренции и освобождает права владельца до обращения к сети."""
+    gateway = _Gateway(tmp_path / "calls", _tool())
+    principal = PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread")
+    path = str(tmp_path / "state.db")
+    lock = "hashtextextended(current_schema() || ':entitlements:alice', 0)"
+
+    def authorize(tool_id: str, domain: str, db: postgres.Connection) -> None:
+        """Блокирует смену тарифа на время проверки."""
+        db.execute(f"SELECT pg_advisory_xact_lock({lock})")
+
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(gateway, privacy, path)
+        draft = runtime.run(
+            gateway.tool, arguments={"message": "test"}, principal=principal, allowed_tokens=(), authorize=authorize,
+        )
+        refs = {key: draft["confirmation"][key] for key in ("operation_id", "draft_hash")}
+        options = dict(refs, principal=principal, approved=True, authorize=authorize)
+        assert runtime.resume(**options)["status"] == "operation_uncertain"
+        assert runtime.resume(**dict(options, authorize=None))["requires_manual_review"]
+        denied = runtime.resume(**dict(options, authorize=Mock(side_effect=PermissionError)))
+        assert denied["requires_manual_review"]
+        assert "status_checks" not in runtime._read(refs["operation_id"], principal)[0]
+        assert runtime.resume(**dict(options, approved=False))["requires_manual_review"]
+        with patch.object(gateway, "available", return_value={}):
+            assert runtime.resume(**options)["requires_manual_review"]
+        pending = WireResult(operation_id=refs["operation_id"], status="pending", data={})
+        with patch.object(gateway, "call", return_value=pending) as remote:
+            for _ in range(4):
+                assert runtime.resume(**options)["external_data"]["status"] == "pending"
+            assert remote.call_count == 4
+
+        def settle(*args: object, **kwargs: object) -> WireResult:
+            """Проверяет доступность блокировки и запускает конкурирующую сверку."""
+            with closing(postgres.open_postgres(path)) as other, other:
+                assert other.execute(f"SELECT pg_try_advisory_xact_lock({lock})").fetchone()[0]
+            concurrent = DynamicRuntime(gateway, privacy, path).resume(**options)
+            assert concurrent["status"] == "operation_uncertain"
+            return WireResult(operation_id=refs["operation_id"], status="succeeded", data={"message": "ok"})
+
+        with patch.object(gateway, "call", side_effect=settle) as remote:
+            for _ in range(2):
+                assert runtime.resume(**options)["status"] == "operation_completed"
+            assert remote.call_count == 1
