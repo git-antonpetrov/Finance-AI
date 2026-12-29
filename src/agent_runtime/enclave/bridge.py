@@ -18,20 +18,25 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, "/app")
 
-from src.agent_runtime.shared.transport import API_PORT, CONNECTOR_PORTS, HOST
+from src.agent_runtime.shared.transport import (
+    API_PORT, CONNECTOR_PORTS, HOST, USER_CHECK_PORT, USER_CHECK_SOCKET, USER_ISSUE_PORT, USER_ISSUE_SOCKET,
+)
 
 _API = Path("/app/run/runtime.sock")
 _KEYS = Path("/app/jobs-key")
 _CONNECTORS = Path("/app/connectors")
+_USER_ROUTES = {USER_ISSUE_PORT: USER_ISSUE_SOCKET, USER_CHECK_PORT: USER_CHECK_SOCKET}
 _GRAMINE = "/usr/bin/gramine-direct"
 _LIMIT = 64
 
 
-def _private(path: Path, kind: int) -> None:
+def _private(path: Path, kind: int, mode: int | None = None) -> None:
     """Сверяет тип, владельца и права по метаданным Linux до перехода в LibOS."""
     info = path.lstat()
     if stat.S_IFMT(info.st_mode) != kind or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise PermissionError("Владелец, права или тип объекта не соответствуют приватному тому.")
+    if mode is not None and (stat.S_IMODE(info.st_mode) != mode or info.st_gid != os.getegid()):
+        raise PermissionError("Группа или режим доступа не соответствуют каналу издателя.")
 
 
 def _preflight() -> None:
@@ -56,8 +61,11 @@ async def _copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
 
 
 async def _connector(path: Path) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Проверяет разрешения сокета и UID процесса коннектора до отправки данных."""
-    _private(path, stat.S_IFSOCK)
+    """Проверяет права канала и UID процесса сервиса до отправки данных."""
+    issuer = path in _USER_ROUTES.values()
+    if issuer:
+        _private(path.parent, stat.S_IFDIR, 0o700)
+    _private(path, stat.S_IFSOCK, 0o600 if issuer else None)
     reader, writer = await asyncio.open_unix_connection(path)
     try:
         credentials = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -109,6 +117,8 @@ async def _run() -> int:
         for kind, port in CONNECTOR_PORTS.items():
             relay = Relay(_CONNECTORS / kind / "connector.sock")
             await stack.enter_async_context(await asyncio.start_server(relay.handle, HOST, port))
+        for port, path in _USER_ROUTES.items():
+            await stack.enter_async_context(await asyncio.start_server(Relay(path).handle, HOST, port))
         public = Relay(None)
         await stack.enter_async_context(await asyncio.start_unix_server(public.handle, _API))
         _API.chmod(0o600)

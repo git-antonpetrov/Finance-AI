@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import socket
 import stat
+import struct
 import sys
+import tomllib
 
 import pytest
 import yaml
@@ -18,6 +20,9 @@ from src.agent_runtime.enclave import bridge
 def test_health_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Сверяет объявленные каналы и обнаруживает изменение даже в списке доверенных файлов."""
     template = Path(bridge.__file__).with_name("runtime.manifest").read_bytes()
+    config = tomllib.loads(template.decode())
+    assert config["loader"]["env"]["AGENT_RUNTIME_PROOF_KEY"] == {"passthrough": True}
+    assert not any(mount["path"].startswith("/app/user-") for mount in config["fs"]["mounts"])
     manifest = tmp_path / "runtime.manifest"
     start = tmp_path / "start"
     monkeypatch.setattr(probe, "_MANIFEST", manifest)
@@ -32,6 +37,7 @@ def test_health_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             "postgres-db:5432", "admin-server.internal:443", "oauth2.googleapis.com:443",
             "aiplatform.googleapis.com:443", "127.0.0.1:17000", "127.0.0.1:17001",
             "127.0.0.1:17002", "127.0.0.1:17003", "127.0.0.1:17004",
+            "127.0.0.1:17005", "127.0.0.1:17006",
         ],
     }
     monkeypatch.setenv("VERTEX_LOCATION", "us-east1")
@@ -42,7 +48,7 @@ def test_health_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     start.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
     with pytest.raises(ValueError, match="Неизвестный канал"):
         probe._manifest_report()
-    manifest.write_bytes(template.replace(b" 127.0.0.1:17004", b""))
+    manifest.write_bytes(template.replace(b" 127.0.0.1:17006", b""))
     start.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
     with pytest.raises(ValueError, match="неполный набор"):
         probe._manifest_report()
@@ -127,3 +133,63 @@ def test_connector_socket_checks(tmp_path: Path) -> None:
             patch.setattr(os, "geteuid", lambda: owner + 1)
             with pytest.raises(PermissionError):
                 bridge._private(path, stat.S_IFSOCK)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Требуется SO_PEERCRED в Linux.")
+@pytest.mark.parametrize("port", [17005, 17006])
+def test_issuer_relay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, port: int) -> None:
+    """Передаёт кадр через мост и проверяет отказ при подмене прав, UID или отсутствии сокета."""
+    path = tmp_path / bridge._USER_ROUTES[port].name
+    monkeypatch.setitem(bridge._USER_ROUTES, port, path)
+    payload = b"\x00\x00\x00\x02{}"
+    closed = asyncio.Event()
+
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Возвращает полученный кадр и закрывает соединение."""
+        try:
+            if data := await reader.read():
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            closed.set()
+
+    async def exercise() -> None:
+        """Проверяет реальный транспорт на свободном порту в пределах одного цикла событий."""
+        with pytest.raises(FileNotFoundError):
+            await bridge._connector(path)
+        async with await asyncio.start_unix_server(echo, path):
+            path.chmod(0o700)
+            with pytest.raises(PermissionError):
+                await bridge._connector(path)
+            path.chmod(0o600)
+            tmp_path.chmod(0o750)
+            with pytest.raises(PermissionError):
+                await bridge._connector(path)
+            tmp_path.chmod(0o700)
+            async with await asyncio.start_server(bridge.Relay(path).handle, bridge.HOST, 0) as server:
+                reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+                try:
+                    writer.write(payload)
+                    writer.write_eof()
+                    assert await asyncio.wait_for(reader.read(), timeout=3) == payload
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            await asyncio.wait_for(closed.wait(), timeout=3)
+            closed.clear()
+            original = socket.socket.getsockopt
+
+            def foreign_peer(sock: socket.socket, level: int, option: int, *args: int) -> bytes | int:
+                """Подменяет только учётные данные процесса на другом конце реального сокета."""
+                if (level, option) == (socket.SOL_SOCKET, socket.SO_PEERCRED):
+                    return struct.pack("iII", os.getpid(), os.geteuid() + 1, os.getegid())
+                return original(sock, level, option, *args)
+
+            monkeypatch.setattr(socket.socket, "getsockopt", foreign_peer)
+            with pytest.raises(PermissionError, match="владелец соединения"):
+                await bridge._connector(path)
+            await asyncio.wait_for(closed.wait(), timeout=3)
+
+    asyncio.run(exercise())
