@@ -1,77 +1,128 @@
-﻿"""Подписывает и отправляет запросы user-server в agent-runtime через UDS."""
-from __future__ import annotations
-from dataclasses import dataclass
+"""Подписывает ограниченный набор запросов владельца и передаёт их через Unix-сокет."""
+
+import asyncio
+from dataclasses import dataclass, field
 import hashlib
-import socket
 import time
 from uuid import UUID, uuid4
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import httpx
 import jwt
 
+_MAX_RESPONSE = 4 * 1024 * 1024
+_NO_BODY = {"dialogs:create", "tasks:read", "tasks:cancel"}
+
+OWNER_ROUTES = {
+    ("POST", "/v1/dialogs"): "dialogs:create",
+    ("POST", "/v1/dialogs/{thread_id:uuid}/messages"): "messages:send",
+    ("POST", "/v1/dialogs/{thread_id:uuid}/decisions"): "operations:decide",
+    ("GET", "/v1/tasks/{task_id:uuid}"): "tasks:read",
+    ("POST", "/v1/tasks/{task_id:uuid}/cancel"): "tasks:cancel",
+    ("POST", "/v1/schedules/list"): "schedules:read",
+    ("POST", "/v1/schedules/cancel"): "schedules:cancel",
+    ("POST", "/v1/authority/grants"): "authority:grant",
+    ("POST", "/v1/authority/revoke"): "authority:revoke",
+    ("POST", "/v1/authority/stop"): "authority:stop",
+    ("POST", "/v1/authority/list"): "authority:read",
+    ("POST", "/v1/activity/list"): "activity:read",
+    ("POST", "/v1/goals/list"): "goals:read",
+    ("POST", "/v1/goals/upsert"): "goals:write",
+    ("POST", "/v1/goals/archive"): "goals:archive",
+    ("POST", "/v1/memory/list"): "memory:read",
+    ("POST", "/v1/memory/upsert"): "memory:write",
+    ("POST", "/v1/memory/delete"): "memory:delete",
+}
+
+
 class RuntimeProtocolError(ValueError):
-    """Описывает нарушение протокола подписанного запроса."""
+    """Описывает нарушение контракта подписанного запроса."""
+
+
+def validate_request_id(value: str) -> str:
+    """Проверяет каноническую запись UUIDv4 до подписания."""
+    try:
+        parsed = UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeProtocolError("invalid request identifier") from exc
+    if parsed.version != 4 or str(parsed) != value:
+        raise RuntimeProtocolError("invalid request identifier")
+    return value
+
+
+def _route(path: str) -> str:
+    """Приводит путь отдельной задачи или диалога к разрешённому шаблону."""
+    parts = path.split("/")
+    if len(parts) in (4, 5) and parts[2] in {"dialogs", "tasks"}:
+        validate_request_id(parts[3])
+        parts[3] = "{thread_id:uuid}" if parts[2] == "dialogs" else "{task_id:uuid}"
+    return "/".join(parts)
+
 
 @dataclass(frozen=True)
 class RuntimeRequest:
-    """Хранит сериализованный запрос и его контекст подписи."""
+    """Хранит контекст одной попытки без вывода тела и JWT в журнал."""
+
     method: str
     path: str
-    body: bytes
+    body: bytes = field(repr=False)
     subject: UUID
     jti: str
     issued_at: int
     scope: str
-    signature: bytes
     request_id: str
-    token: str = ""
+    token: str = field(repr=False)
+
 
 class RuntimeClient:
-    """Выполняет подписанные HTTP-запросы к runtime по Unix-сокету."""
-    def __init__(self, socket_path: str, key: object, *, ttl_seconds: int = 60) -> None:
-        """Сохраняет путь сокета и Ed25519 private key."""
-        self.socket_path, self.key, self.ttl_seconds = socket_path, key, ttl_seconds
+    """Выполняет подписанные HTTP-запросы к ядру по Unix-сокету."""
 
-    def build(self, method: str, path: str, body: bytes, subject: UUID, scope: str, request_id: str | None = None) -> RuntimeRequest:
-        """Создаёт JWT с новым jti и стабильным request_id для логической попытки."""
-        if method not in {"GET", "POST", "PUT", "DELETE"} or not path.startswith("/v1/") or "?" in path or len(body) > 64 * 1024:
-            raise RuntimeProtocolError("method or path is not allowed")
-        if not hasattr(self.key, "sign"):
-            raise RuntimeProtocolError("Ed25519 signing key is unavailable")
+    def __init__(self, socket_path: str, key: Ed25519PrivateKey, *, ttl_seconds: int = 60) -> None:
+        """Сохраняет путь сокета, ключ Ed25519 и срок действия подписи в секундах."""
+        self.socket_path = socket_path
+        self.key = key
+        self.ttl_seconds = ttl_seconds
+
+    def build(
+        self, method: str, path: str, body: bytes, subject: UUID, scope: str, request_id: str | None = None,
+    ) -> RuntimeRequest:
+        """Создаёт одноразовый JWT над точными байтами запроса с ключом логической операции."""
+        expected = OWNER_ROUTES.get((method, _route(path)))
+        if expected is None or expected != scope or len(body) > 65536:
+            raise RuntimeProtocolError("unsupported request")
+        if bool(body) == (scope in _NO_BODY):
+            raise RuntimeProtocolError("unexpected body")
+        if (
+            not isinstance(self.key, Ed25519PrivateKey) or type(self.ttl_seconds) is not int
+            or not 0 < self.ttl_seconds <= 60
+        ):
+            raise RuntimeProtocolError("invalid signing configuration")
         issued = int(time.time())
-        jti, rid = str(uuid4()), request_id or str(uuid4())
-        claims = {"iss": "user-server", "aud": "agent-runtime", "sub": str(subject), "iat": issued,
-                  "exp": issued + min(self.ttl_seconds, 60), "jti": jti, "request_id": rid,
-                  "scope": scope, "method": method, "path": path, "body_sha256": hashlib.sha256(body).hexdigest()}
+        jti = str(uuid4())
+        rid = validate_request_id(request_id) if request_id is not None else str(uuid4())
+        claims = {
+            "iss": "user-server", "aud": "agent-runtime", "sub": str(subject), "iat": issued,
+            "exp": issued + self.ttl_seconds, "jti": jti, "request_id": rid,
+            "scope": scope, "method": method, "path": path, "body_sha256": hashlib.sha256(body).hexdigest(),
+        }
         token = jwt.encode(claims, self.key, algorithm="EdDSA")
-        return RuntimeRequest(method, path, body, subject, jti, issued, scope, b"", rid, token)
+        return RuntimeRequest(method, path, body, subject, jti, issued, scope, rid, token)
 
-    def send(self, request: RuntimeRequest) -> bytes:
-        """Отправляет HTTP/1.1 запрос через UDS и возвращает тело ответа."""
-        packet = request.method.encode() + b" " + request.path.encode() + b" HTTP/1.1\r\nHost: agent-runtime\r\nAuthorization: Bearer " + request.token.encode() + b"\r\nContent-Length: " + str(len(request.body)).encode() + b"\r\n"
+    async def send(self, request: RuntimeRequest) -> httpx.Response:
+        """Читает ограниченный ответ ядра, включая ответы с фрагментированной передачей."""
+        headers = {"Authorization": "Bearer " + request.token, "Accept-Encoding": "identity"}
         if request.body:
-            packet += b"Content-Type: application/json\r\n"
-        packet += b"\r\n" + request.body
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(self.socket_path)
-            sock.sendall(packet)
-            chunks: list[bytes] = []
-            expected = None
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                packet = b"".join(chunks)
-                if expected is None and b"\r\n\r\n" in packet:
-                    head, _, _ = packet.partition(b"\r\n\r\n")
-                    for line in head.split(b"\r\n")[1:]:
-                        if line.lower().startswith(b"content-length:"):
-                            expected = int(line.split(b":", 1)[1].strip())
-                            break
-                    if expected is None:
-                        expected = 0
-                if expected is not None and b"\r\n\r\n" in packet:
-                    _, _, payload = packet.partition(b"\r\n\r\n")
-                    if len(payload) >= expected:
-                        break
-            return b"".join(chunks)
+            headers["Content-Type"] = "application/json"
+        transport = httpx.AsyncHTTPTransport(uds=self.socket_path, trust_env=False)
+        async with asyncio.timeout(10), httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            async with client.stream(
+                request.method, "http://agent-runtime" + request.path, headers=headers, content=request.body,
+            ) as response:
+                if "content-encoding" in response.headers:
+                    raise RuntimeProtocolError("unexpected encoding")
+                data = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(data) + len(chunk) > _MAX_RESPONSE:
+                        raise RuntimeProtocolError("response too large")
+                    data.extend(chunk)
+                return httpx.Response(response.status_code, content=bytes(data))

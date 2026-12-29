@@ -1,4 +1,4 @@
-﻿"""Проверяет устройство и доверенный секрет user-edge."""
+"""Проверяет устройство и доверенный секрет user-edge."""
 from __future__ import annotations
 import base64
 import hmac
@@ -27,7 +27,9 @@ def _verify_device_certificate(der: bytes) -> None:
 
 def verify_edge_request(secret: str | None, expected: str) -> bool:
     """Проверяет внутренний секрет прокси в закрытом режиме."""
-    return bool(expected) and bool(secret) and hmac.compare_digest(secret, expected)
+    if not expected or not expected.isascii() or not secret or not secret.isascii():
+        return False
+    return hmac.compare_digest(secret, expected)
 
 
 def extract_device_der(headers: Mapping[str, str]) -> bytes:

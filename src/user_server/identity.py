@@ -66,6 +66,3 @@ def login_identifier(value: str) -> bytes:
     if not 1 <= len(normalized) <= 320 or not normalized.isprintable():
         raise IdentityError("invalid login")
     return hashlib.sha256(normalized.encode()).digest()
-
-
-
