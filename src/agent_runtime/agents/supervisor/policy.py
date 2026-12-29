@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
 from typing import Literal, Protocol
@@ -72,10 +72,18 @@ class Decision:
     decision_id: str
     reservations: tuple[str, ...] = ()
     reused: bool = False
+    evidence_expires_at: datetime | None = None
 
 
 class _Pause(Exception):
     """Отменяет пробное резервирование до явного подтверждения."""
+
+
+def _utc(value: datetime) -> datetime:
+    """Приводит отметку времени к UTC и отклоняет значения без часового пояса."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise AuthorityError()
+    return value.astimezone(UTC)
 
 
 def _verify_ownership(owner: str, leg: Leg, proof: Capability, now: datetime) -> None:
@@ -87,7 +95,7 @@ def _verify_ownership(owner: str, leg: Leg, proof: Capability, now: datetime) ->
         if not records or any(
             item.authenticated is not True
             or item.subject != owner
-            or not now - timedelta(minutes=5) <= item.observed_at <= now < item.expires_at
+            or not now - timedelta(minutes=5) <= _utc(item.observed_at) <= now < _utc(item.expires_at)
             for item in records
         ):
             raise AuthorityError()
@@ -107,21 +115,24 @@ class PolicyEngine:
         with store.atomic():
             keys = ()
             reused = False
+            evidence_expires_at: datetime | None = None
             try:
                 with store.atomic(), localcontext() as ctx:
                     ctx.prec = 60
-                    keys, reused = self._check(operation)
+                    keys, reused, evidence_expires_at = self._check(operation)
                 status = "reserved"
             except _Pause:
                 status = "confirmation_required"
+                evidence_expires_at = None
             except AuthorityError:
                 status = "denied"
+                evidence_expires_at = None
             decision_id = store.record(
                 {"operation": operation.model_dump(mode="json"), "status": status, "reservations": keys}
             )
-            return Decision(status, decision_id, keys, reused)
+            return Decision(status, decision_id, keys, reused, evidence_expires_at)
 
-    def _check(self, operation: Operation) -> tuple[tuple[str, ...], bool]:
+    def _check(self, operation: Operation) -> tuple[tuple[str, ...], bool, datetime | None]:
         """Сверяет версию, режим, область каждого полномочия и суммарные лимиты."""
         store = self.store
         if self.evidence is None or operation.registry_version != store.registry.version:
@@ -133,7 +144,8 @@ class PolicyEngine:
         totals = defaultdict(Decimal)
         manual = False
         automatic = True
-        expires = settings.expires_at
+        expires = _utc(settings.expires_at)
+        evidence_expires: datetime | None = None
         for index, leg in enumerate(operation.legs):
             if leg.entitlement_version != settings.version:
                 raise AuthorityError()
@@ -157,28 +169,32 @@ class PolicyEngine:
                     )
                 ):
                     raise AuthorityError()
-                expires = min(expires, datetime.fromisoformat(grant.expires_at))
+                expires = min(expires, _utc(datetime.fromisoformat(grant.expires_at)))
                 manual |= mode == "manual"
                 totals[key] += money(leg.amount)
             try:
                 proof = self.evidence.lookup(store.owner, operation, index)
             except (OSError, TimeoutError):
                 proof = None
-            now = store.now()
+            now = _utc(store.now())
             if (
                 not isinstance(proof, Capability)
                 or proof.subject != store.owner
                 or proof.leg != leg
                 or proof.supported is not True
-                or proof.expires_at <= now
+                or _utc(proof.expires_at) <= now
             ):
                 raise AuthorityError()
-            expires = min(expires, proof.expires_at)
+            proof_expires = _utc(proof.expires_at)
+            evidence_expires = proof_expires if evidence_expires is None else min(evidence_expires, proof_expires)
+            expires = min(expires, proof_expires)
             if leg.action == "transfer_self":
                 _verify_ownership(store.owner, leg, proof, now)
                 for item in proof.ownership:
                     if item.account in (leg.source, leg.destination):
-                        expires = min(expires, item.expires_at, item.observed_at + timedelta(minutes=5))
+                        ownership_deadline = min(_utc(item.expires_at), _utc(item.observed_at) + timedelta(minutes=5))
+                        evidence_expires = min(evidence_expires, ownership_deadline)
+                        expires = min(expires, ownership_deadline)
             automatic &= (
                 proof.automatic is True
                 and proof.externally_enabled is True
@@ -196,8 +212,8 @@ class PolicyEngine:
             if status != "reserved" or len(creation) != 1:
                 raise AuthorityError()
             keys.append(key)
-        if store.now() >= expires:
+        if _utc(store.now()) >= expires:
             raise AuthorityError()
         if manual:
             raise _Pause()
-        return tuple(keys), False in creation
+        return tuple(keys), False in creation, evidence_expires

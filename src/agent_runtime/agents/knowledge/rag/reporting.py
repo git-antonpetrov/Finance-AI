@@ -210,6 +210,7 @@ class PendingKnowledgeGapStore:
                 )
                 payload["occurrence_count"] = int(payload.get("occurrence_count", 1)) + 1
                 payload["last_seen_at"] = timestamp
+                payload["delivered"] = bool(payload.get("delivered", False))
                 deduplicated = True
             else:
                 payload = {
@@ -218,6 +219,7 @@ class PendingKnowledgeGapStore:
                     "domain": clean_domain,
                     "reason_code": clean_reason,
                     "status": "pending",
+                    "delivered": False,
                     "occurrence_count": 1,
                     "first_seen_at": timestamp,
                     "last_seen_at": timestamp,
@@ -235,8 +237,31 @@ class PendingKnowledgeGapStore:
             "category": category,
             "queued": True,
             "deduplicated": deduplicated,
+            "delivered": bool(payload.get("delivered", False)),
             "occurrence_count": payload["occurrence_count"],
         }
+
+    def mark_delivered(self, gap_key: str, *, owner_scope: str = "shared") -> bool:
+        """Отмечает зашифрованный пробел знаний как успешно доставленный в сервис RAG."""
+        storage_key = (owner_scope, gap_key)
+        with self._lock:
+            existing_token = self._records.get(storage_key)
+            if existing_token is None:
+                return False
+            payload = self._cipher.decrypt_json(
+                existing_token,
+                table=_GAP_TABLE,
+                row_key=gap_key,
+                client_id=owner_scope,
+            )
+            payload["delivered"] = True
+            self._records[storage_key] = self._cipher.encrypt_json(
+                payload,
+                table=_GAP_TABLE,
+                row_key=gap_key,
+                client_id=owner_scope,
+            )
+            return True
 
     def list_pending_gaps(self, *, owner_scope: str = "shared") -> list[dict[str, Any]]:
         """Расшифровывает и возвращает накопленные пробелы для указанной области владельца."""
@@ -432,7 +457,7 @@ class RagReportingClient:
             return
         if self._gap_store is not None:
             recorded = self._gap_store.record_gap(query, domain="knowledge", reason_code="rag.empty")
-            if not recorded.get("deduplicated", False):
+            if not recorded.get("delivered", False):
                 try:
                     self.report_knowledge_gap(
                         recorded["category"],
@@ -441,6 +466,8 @@ class RagReportingClient:
                     )
                 except RagSearchError:
                     pass
+                else:
+                    self._gap_store.mark_delivered(recorded["gap_key"])
 
     def report(self, metrics: Mapping[str, Any]) -> None:
         """Отправляет агрегаты шести подграфов и отклоняет превышение лимита до подписи."""

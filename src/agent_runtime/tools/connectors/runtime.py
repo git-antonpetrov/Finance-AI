@@ -465,6 +465,7 @@ class DynamicRuntime:
                     return state["result"]
             store = AuthorityStore(db, self.privacy.state_cipher, owner)
             available = self.select_delegated_write(principal, tool)
+            evidence_expires_at: datetime | None = None
             if saved:
                 if available is None:
                     return uncertain
@@ -475,6 +476,7 @@ class DynamicRuntime:
                     if decision.status != "reserved":
                         return _failure()
                     checking = decision.reused
+                    evidence_expires_at = decision.evidence_expires_at
                     if available is None and not checking:
                         raise AuthorityError("Инструмент недоступен.")
                     state = {
@@ -492,11 +494,13 @@ class DynamicRuntime:
                 state = claimed
             return self._send_delegated(
                 call, principal, store, state, previous, checking, issue_proof, uncertain,
+                evidence_expires_at=evidence_expires_at,
             )
 
     def _send_delegated(
         self, call: DelegatedCall, principal: PrivacyPrincipal, store: AuthorityStore,
         state: dict, previous: bytes, checking: bool, issue_proof: ProofIssuer, uncertain: dict,
+        *, evidence_expires_at: datetime | None = None,
     ) -> dict:
         """Сверяет точное намерение и атомарно закрывает резервы только по конечному исходу."""
         tool, operation = call.tool, call.operation
@@ -530,6 +534,10 @@ class DynamicRuntime:
                         settings.version != leg.entitlement_version or not store.is_active(proof.claims)
                         or execution_mode(settings, leg.action) != "automatic"
                         or execution_mode(settings, operation.action) != "automatic"
+                        or evidence_expires_at is None
+                        or evidence_expires_at.tzinfo is None
+                        or evidence_expires_at.utcoffset() is None
+                        or store.now().astimezone(UTC) >= evidence_expires_at.astimezone(UTC)
                     ):
                         raise AuthorityError()
                     if leg.distribution_grant_id:

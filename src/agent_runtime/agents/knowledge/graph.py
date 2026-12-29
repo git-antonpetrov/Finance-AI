@@ -195,7 +195,7 @@ class KnowledgeAgent:
                 if self.suggest_topic:
                     if is_law_topic or not same_reporting_store:
                         self.suggest_topic(query)
-                    elif recorded is not None and not recorded.get("deduplicated", False):
+                    elif recorded is not None and not recorded.get("delivered", False):
                         try:
                             bound_self.report_knowledge_gap(
                                 recorded["category"],
@@ -204,6 +204,8 @@ class KnowledgeAgent:
                             )
                         except RagSearchError:
                             pass
+                        else:
+                            self.gap_store.mark_delivered(recorded["gap_key"], owner_scope=self.owner)
             if facts:
                 if family == "web":
                     action = "web_extract"

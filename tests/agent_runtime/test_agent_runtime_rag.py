@@ -791,3 +791,97 @@ def test_knowledge_agent_lookup_forwards_gap_once_and_counts_without_double_reco
         assert shared_store.list_pending_gaps(owner_scope="shared") == []
     finally:
         reset_default_gap_store()
+
+
+@pytest.mark.parametrize("failure_mode", ["http_503", "network_error"])
+def test_suggest_topic_retries_after_transient_rag_outage_then_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+    failure_mode: str,
+) -> None:
+    """После временного сбоя RAG повторяет доставку пробела на 2-м появлении и не шлёт повторно на 3-м."""
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Возвращает сбой на первой попытке и подтверждает доставку со второй."""
+        nonlocal attempts
+        attempts += 1
+        _assert_request_signature(request, client_key)
+        assert request.url.path == GAP_REQUEST_PATH
+        if attempts == 1:
+            if failure_mode == "network_error":
+                raise httpx.ConnectError("transient outage", request=request)
+            body = b'{"detail":"unavailable"}'
+            headers = {
+                "content-type": "application/json",
+                "x-server-signature": _receipt_signature(request, receipt_key, 503, body),
+            }
+            return httpx.Response(503, headers=headers, stream=httpx.ByteStream(body))
+        return _json_reply(request, receipt_key, {"ok": True})
+
+    _mock_http_client(monkeypatch, handle)
+    gap_store = PendingKnowledgeGapStore()
+    client = _client(client_key, receipt_key, gap_store=gap_store)
+
+    client.suggest_topic("Какая комиссия за перевод СБП по карте?")
+    assert attempts == 1
+    assert gap_store.list_pending_gaps()[0]["delivered"] is False
+
+    client.suggest_topic("Тариф и лимит кэшбэк по банковской карте")
+    assert attempts == 2
+    assert gap_store.list_pending_gaps()[0]["delivered"] is True
+    assert gap_store.list_pending_gaps()[0]["occurrence_count"] == 2
+
+    client.suggest_topic("Комиссия банка за перевод по карте")
+    assert attempts == 2
+    assert gap_store.list_pending_gaps()[0]["delivered"] is True
+    assert gap_store.list_pending_gaps()[0]["occurrence_count"] == 3
+
+
+def test_knowledge_agent_lookup_retries_gap_after_transient_rag_outage(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+) -> None:
+    """KnowledgeAgent._lookup повторяет доставку пробела после временного сбоя 503 и прекращает после успеха."""
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Возвращает 503 на первой попытке и 200 на второй."""
+        nonlocal attempts
+        attempts += 1
+        _assert_request_signature(request, client_key)
+        assert request.url.path == GAP_REQUEST_PATH
+        if attempts == 1:
+            body = b'{"detail":"unavailable"}'
+            headers = {
+                "content-type": "application/json",
+                "x-server-signature": _receipt_signature(request, receipt_key, 503, body),
+            }
+            return httpx.Response(503, headers=headers, stream=httpx.ByteStream(body))
+        return _json_reply(request, receipt_key, {"ok": True})
+
+    _mock_http_client(monkeypatch, handle)
+    shared_store = reset_default_gap_store()
+    try:
+        reporting = _client(client_key, receipt_key)
+        gateway = SearchGateway(())
+        agent = KnowledgeAgent(gateway, gateway.owner, suggest_topic=reporting.suggest_topic)
+        plan = Plan(reading="rag_read", refinement="")
+
+        agent._lookup({"query": "Какая комиссия за перевод СБП по карте?", "plan": plan}, "rag")
+        assert attempts == 1
+        assert shared_store.list_pending_gaps(owner_scope=gateway.owner)[0]["delivered"] is False
+
+        agent._lookup({"query": "Тариф и лимит кэшбэк по банковской карте", "plan": plan}, "rag")
+        assert attempts == 2
+        records = shared_store.list_pending_gaps(owner_scope=gateway.owner)
+        assert records[0]["delivered"] is True
+        assert records[0]["occurrence_count"] == 2
+
+        agent._lookup({"query": "Комиссия банка за перевод по карте", "plan": plan}, "rag")
+        assert attempts == 2
+        assert shared_store.list_pending_gaps(owner_scope=gateway.owner)[0]["occurrence_count"] == 3
+    finally:
+        reset_default_gap_store()

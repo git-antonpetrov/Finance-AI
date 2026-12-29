@@ -717,3 +717,289 @@ def test_m1_end_to_end_closed_loop_reconciliation_activity_and_monitoring(
             assert forbidden not in mon_serialized
     finally:
         sqlite_engine.dispose()
+
+
+def test_events_ingest_goal_id_and_fail_closed_vs_configured_delegated_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет goal_id в POST /v1/events/ingest и fail-closed/настроенный _build_delegated_executor."""
+    from src.agent_runtime.agents.supervisor.policy import Capability, Operation
+    from src.agent_runtime.jobs import proactive
+    from src.common.wire.connector import (
+        DelegationClaims,
+        DelegationProof,
+        ExternalToolV2,
+        canonical_json,
+        intent_digest,
+    )
+
+    issuer = Ed25519PrivateKey.generate()
+    monkeypatch.syspath_prepend(str(Path(fastapi.__file__).resolve().parent.parent))
+    for name in tuple(os.environ):
+        if name.startswith("AGENT_RUNTIME_"):
+            monkeypatch.delenv(name)
+    state_path = tmp_path / "m1_b1_runtime.db"
+    jobs_key_path = tmp_path / "keys" / "queue"
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(state_path))
+    monkeypatch.setenv("AGENT_RUNTIME_ISSUER_KEY", base64.b64encode(issuer.public_key().public_bytes_raw()).decode())
+    monkeypatch.setenv("AGENT_RUNTIME_JOBS_KEY_FILE", str(jobs_key_path))
+    monkeypatch.setenv("VERTEX_PROJECT", "e2e-demo")
+    monkeypatch.setattr(service, "execute", _offline_execute)
+
+    # 1. POST /v1/events/ingest с goal_id и проверка fail-closed delegated_executor в _create_app.
+    with TestClient(service._create_app()) as client:
+        assert client.app.state.jobs._delegated_executor is not None
+        sync_body = json.dumps({
+            "snapshot_id": "snap-alice-b1",
+            "version": 1,
+            "tier": "Ultra",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "modes": {"payment": "automatic"},
+        }).encode()
+        assert client.post(
+            "/v1/entitlements/sync",
+            headers=_signed_headers(issuer, "/v1/entitlements/sync", "entitlements:sync", sync_body),
+            content=sync_body,
+        ).status_code == 200
+
+        # Отсутствующая цель -> 404.
+        missing_goal_body = json.dumps({
+            "provider": "bank-sim",
+            "connection_id": "conn-1",
+            "event_id": "ev-missing",
+            "topic": "balance",
+            "value": 100,
+            "goal_id": "unknown-goal",
+        }).encode()
+        assert client.post(
+            "/v1/events/ingest",
+            headers=_signed_headers(issuer, "/v1/events/ingest", "events:ingest", missing_goal_body),
+            content=missing_goal_body,
+        ).status_code == 404
+
+        # Создаём цель владельца через подписанный API.
+        now = datetime.now(UTC)
+        goal_body = json.dumps({
+            "goal_id": "reserve",
+            "payload": {
+                "title": "Резервный фонд",
+                "horizon": {"horizon_type": "short", "deadline": (now + timedelta(days=10)).isoformat()},
+                "progress": {
+                    "status": "active",
+                    "current_amount": "100",
+                    "target_amount": "200",
+                    "currency": "RUB",
+                    "updated_at": now.isoformat(),
+                },
+            },
+        }).encode()
+        assert client.post(
+            "/v1/goals/upsert",
+            headers=_signed_headers(issuer, "/v1/goals/upsert", "goals:write", goal_body),
+            content=goal_body,
+        ).status_code == 200
+
+        # Принимаем сигнал с goal_id -> расписание привязано к goal:reserve.
+        ingest_body = json.dumps({
+            "provider": "bank-sim",
+            "connection_id": "conn-1",
+            "event_id": "ev-goal-1",
+            "topic": "balance",
+            "value": 100,
+            "goal_id": "reserve",
+        }).encode()
+        ingest_resp = client.post(
+            "/v1/events/ingest",
+            headers=_signed_headers(issuer, "/v1/events/ingest", "events:ingest", ingest_body),
+            content=ingest_body,
+        )
+        assert ingest_resp.status_code == 200, ingest_resp.text
+        task_id = ingest_resp.json()["task_id"]
+
+        cipher = postgres.resolve_state_cipher(state_path)
+        with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db, db:
+            row = db.execute(
+                "SELECT payload FROM scheduled_tasks WHERE client_id=%s AND task_id=%s",
+                (_OWNER_PRIMARY, task_id),
+            ).fetchone()
+            assert row is not None
+            stored_plan = Scheduler(db, cipher).read(_OWNER_PRIMARY, "scheduled_tasks", task_id, row["payload"])
+            assert stored_plan["source_task"] == "goal:reserve"
+            assert stored_plan["event"] is None
+
+            # Выдаём полномочие и ставим dispatch:-задачу: default fail-closed executor обязан отклонить её без вызовов шлюза.
+            AuthorityStore(db, cipher, _OWNER_PRIMARY).issue(dict(
+                grant_id=_GRANT_ID,
+                agent_id="bank",
+                action="payment",
+                instrument="card",
+                source=dict(provider="bank-sim", connection="conn-1", account="acc-1"),
+                payee="reserve-account",
+                risk="low",
+                currency="RUB",
+                valid_from="2020-01-01T00:00:00Z",
+                expires_at="2099-01-01T00:00:00Z",
+                per_operation="50",
+                per_day="50",
+                per_month="500",
+            ))
+            sched = Scheduler(db, cipher)
+            parent_row = {"client_id": _OWNER_PRIMARY, "task_id": "parent-fc", "fence": 1}
+            plan_fc = Schedule(activity="replanning", grant_id=_GRANT_ID, agent_id="bank", action="payment")
+            proactive._enqueue_dispatch(
+                sched,
+                parent_row,
+                plan_fc,
+                "reserve",
+                {"plan_version": 1, "version": 1, "alternatives": {"daily": "10.00"}, "measurement": {"currency": "RUB"}},
+            )
+            fc_task_id = db.execute(
+                "SELECT task_id FROM scheduled_tasks WHERE dedup_key='dispatch:parent-fc:1'"
+            ).fetchone()[0]
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db:
+                fc_status = db.execute(
+                    "SELECT status FROM scheduled_tasks WHERE task_id=%s", (fc_task_id,)
+                ).fetchone()[0]
+                if fc_status == "failed":
+                    break
+            time.sleep(0.05)
+        assert fc_status == "failed"
+
+    # 2. Настроенный _build_delegated_executor (шлюз + evidence + proof issuer) завершает отправку и сверку.
+    text = {"type": "string"}
+    account = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": dict.fromkeys(("provider", "connection", "account"), text),
+    }
+    tool_v2 = ExternalToolV2(
+        tool_id="bank.payment.v2",
+        domain="bank",
+        version=1,
+        description="Делегированный перевод резерва",
+        effect="write",
+        delegated_write=True,
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": dict(
+                action=text, instrument=text, amount=text, currency=text, payee=text, source=account,
+            ),
+        },
+        output_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"status": text},
+            "required": ["status"],
+        },
+        connection_id="conn-1",
+        provider_id="bank-sim",
+        owners=[_OWNER_PRIMARY],
+        kind="api",
+        digest="b" * 64,
+        supports_status=True,
+        supports_cancel=True,
+    )
+
+    class _DelegatedGateway:
+        """Имитирует шлюз v2: первый execute даёт ExternalUncertain, повторный get_status подтверждает успех."""
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+            self.effects: set[str] = set()
+
+        def available(self, client_id: str) -> dict[str, ExternalToolV2]:
+            return {tool_v2.tool_id: tool_v2} if client_id == _OWNER_PRIMARY else {}
+
+        def call(
+            self,
+            tool: ExternalToolV2,
+            *,
+            client_id: str,
+            arguments: dict[str, Any],
+            operation_id: str,
+            method: str = "execute",
+            confirmed: bool = False,
+            proof: DelegationProof | None = None,
+        ) -> WireResult:
+            self.calls.append((method, operation_id))
+            if method == "execute":
+                assert proof is not None and not confirmed
+                assert operation_id not in self.effects
+                self.effects.add(operation_id)
+                raise ExternalUncertain("transient timeout after provider accepted")
+            assert method == "get_status" and proof is None
+            return WireResult(operation_id=operation_id, status="succeeded", data={"status": "completed"})
+
+    class _Evidence:
+        """Возвращает доверенное подтверждение поддержки автоматического платежа."""
+
+        def lookup(self, owner: str, operation: Operation, index: int) -> Capability:
+            return Capability(
+                subject=owner,
+                leg=operation.legs[index],
+                expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+                supported=True,
+                automatic=True,
+                externally_enabled=True,
+                approved_plan=True,
+            )
+
+    proof_key = Ed25519PrivateKey.generate()
+
+    def _issue_proof(request: Any, grant: Any) -> DelegationProof:
+        claims = DelegationClaims(
+            sub=request.client_id,
+            provider_id=request.provider_id,
+            connection_id=request.connection_id,
+            tool_id=request.tool_id,
+            instrument=grant.instrument,
+            action=grant.action,
+            grant_id=grant.grant_id,
+            grant_version=grant.grant_version,
+            expires_at=int(time.time()) + 60,
+            intent_digest=intent_digest(request),
+        )
+        sig = base64.b64encode(proof_key.sign(canonical_json(claims.model_dump()))).decode()
+        return DelegationProof(claims=claims, signature=sig)
+
+    gateway = _DelegatedGateway()
+    configured_executor = service._build_delegated_executor(
+        str(state_path),
+        gateway_factory=lambda: gateway,
+        evidence_factory=_Evidence,
+        proof_issuer=_issue_proof,
+    )
+    dispatch_id = str(uuid4())
+    dispatch = DelegatedDispatch(
+        client_id=_OWNER_PRIMARY,
+        operation_id=dispatch_id,
+        source_task="parent-ok",
+        source_fence=1,
+        goal_id="reserve",
+        plan_version=1,
+        entitlement_version=1,
+        grant_id=_GRANT_ID,
+        agent_id="bank",
+        action="payment",
+        amount="10.00",
+        currency="RUB",
+    )
+
+    # Первая попытка: execute -> ExternalUncertain -> безопасный отказ без ложного "done".
+    with pytest.raises(Exception):
+        configured_executor(dispatch)
+    assert gateway.calls == [("execute", dispatch_id)]
+    assert len(gateway.effects) == 1
+
+    # Повторная доставка (reconciliation): get_status -> operation_completed, без повторного execute.
+    configured_executor(dispatch)
+    assert gateway.calls == [("execute", dispatch_id), ("get_status", dispatch_id)]
+    assert len(gateway.effects) == 1
+    with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db:
+        assert db.execute(
+            "SELECT status FROM limit_reservations WHERE reservation_id=%s", (f"{dispatch_id}:0",)
+        ).fetchone()[0] == "committed"

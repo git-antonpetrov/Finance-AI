@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..storage.goals import GoalNotFoundError
 from .scheduler import MAX_PRIORITY, Schedule, Scheduler
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_:.\-]{1,128}$")]
@@ -48,6 +49,7 @@ class ProviderSignal(Signal):
 
     provider: Identifier
     connection_id: Identifier
+    goal_id: Identifier | None = None
 
 
 class AgentSignal(Signal):
@@ -83,16 +85,38 @@ def publish(store: Scheduler, owner: str, signal: ProviderSignal | AgentSignal) 
         return {"task_id": saved["task_id"], "accepted": True}
     if not signal.significant():
         return {"accepted": False}
+    goal_id = signal.goal_id if isinstance(signal, ProviderSignal) else None
+    if goal_id is not None:
+        if not db.execute(
+            "SELECT 1 FROM goals WHERE goal_id=%s AND client_id=%s", (goal_id, owner)
+        ).fetchone():
+            raise GoalNotFoundError("Цель не найдена.")
     group = _key("stream", owner, *source, signal.topic) if signal.coalesce else event
-    plan = Schedule(event=event, activity="alerting" if signal.threshold is not None else "monitoring")
+    if goal_id is not None:
+        plan = Schedule(
+            source_task=f"goal:{goal_id}",
+            activity="alerting" if signal.threshold is not None else "forecasting",
+        )
+    else:
+        plan = Schedule(event=event, activity="alerting" if signal.threshold is not None else "monitoring")
     task = store.enqueue(owner, plan, priority=signal.priority, key="event:" + group)
     row = db.execute(
         "SELECT payload,fence FROM scheduled_tasks WHERE client_id=%s AND task_id=%s FOR UPDATE", (owner, task)
     ).fetchone()
     previous = store.read(owner, "scheduled_tasks", task, row["payload"])["event"]
     now = store.now()
-    if previous != event:
-        store.ack(owner, previous)
+    if goal_id is not None:
+        requeued = (
+            db.execute(
+                "SELECT 1 FROM task_events WHERE client_id=%s AND task_id=%s LIMIT 1", (owner, task)
+            ).fetchone()
+            is not None
+        )
+    else:
+        requeued = previous != event
+    if requeued:
+        if previous is not None:
+            store.ack(owner, previous)
         db.execute(
             """UPDATE scheduled_tasks SET payload=%s, status='queued', due_at=%s, priority=%s,
                       fence=fence+1,lease_owner=NULL,lease_until=NULL WHERE client_id=%s AND task_id=%s""",
@@ -107,7 +131,7 @@ def publish(store: Scheduler, owner: str, signal: ProviderSignal | AgentSignal) 
         store.notify()
     db.execute(
         """INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)""",
-        (owner, event, task, row["fence"] + int(previous != event), store.seal(owner, "task_events", event, data)),
+        (owner, event, task, row["fence"] + int(requeued), store.seal(owner, "task_events", event, data)),
     )
     db.execute(
         """INSERT INTO outbox (client_id,dedup_key,event_id,available_at,payload) VALUES (%s,%s,%s,%s,%s)""",

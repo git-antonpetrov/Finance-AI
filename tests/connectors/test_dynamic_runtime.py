@@ -733,6 +733,61 @@ def test_delegated_revocation_during_issue(delegated) -> None:
     assert store.db.execute("SELECT status FROM limit_reservations").fetchone()[0] == "released"
 
 
+def test_delegated_ownership_expiry_during_issue_blocks_dispatch(
+    delegated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Истечение срока подтверждения владения счетами во время выдачи доказательства блокирует отправку."""
+    from datetime import UTC, timedelta
+
+    from src.agent_runtime.agents.supervisor.policy import Capability, Ownership
+
+    runtime, store, call, kwargs, _ = delegated
+    issue = kwargs["issue_proof"]
+    base_now = store.now().astimezone(UTC)
+    clock = [base_now]
+    monkeypatch.setattr(AuthorityStore, "now", lambda self: clock[0])
+
+    class ShortLivedOwnershipProvider:
+        """Выдаёт подтверждение владения счётом со сроком действия ровно 1 секунда."""
+
+        def lookup(self, owner: str, operation, index: int) -> Capability:
+            """Формирует корректное подтверждение с 1-секундным сроком годности владения."""
+            leg = operation.legs[index]
+            ownership = tuple(
+                Ownership(
+                    account=account,
+                    subject=owner,
+                    authenticated=True,
+                    observed_at=base_now - timedelta(seconds=1),
+                    expires_at=base_now + timedelta(seconds=1),
+                )
+                for account in (leg.source, leg.destination)
+            )
+            return Capability(
+                subject=owner,
+                leg=leg,
+                expires_at=base_now + timedelta(hours=1),
+                supported=True,
+                automatic=True,
+                externally_enabled=True,
+                approved_plan=True,
+                ownership=ownership,
+            )
+
+    def delayed_issue(request, grant):
+        """Имитирует задержку издателя доказательств до истечения 1-секундного срока владения."""
+        proof = issue(request, grant)
+        clock[0] = base_now + timedelta(seconds=2)
+        return proof
+
+    kwargs["evidence"] = ShortLivedOwnershipProvider()
+    kwargs["issue_proof"] = delayed_issue
+    result = runtime.execute_delegated(call, **kwargs)
+    assert result["status"] == "operation_rejected"
+    assert runtime.gateway.call.call_count == 0
+    assert store.db.execute("SELECT status FROM limit_reservations").fetchone()[0] == "released"
+
+
 @pytest.mark.parametrize("phase", ["checkpoint", "claim", "sending", "response"])
 def test_restart_dispatch_through_runtime(delegated, phase: str) -> None:
     """Восстанавливает доставку по устойчивому идентификатору на четырёх границах сбоя."""

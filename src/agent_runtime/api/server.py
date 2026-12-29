@@ -18,11 +18,13 @@ from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
 from ..agents.supervisor.execution import execute, install_privacy_log_filter, validate_configuration
+from ..agents.supervisor.policy import EvidenceSource, Leg, Operation
 from ..jobs.events import ProviderSignal, publish
+from ..jobs.proactive import DelegatedDispatch
 from ..jobs.scheduler import Scheduler
 from ..jobs.queue import JobError, Jobs
 from ..jobs.worker import GramineWorker
-from ..privacy import PrivacyError, PrivacyKeyError, PrivacyStorageError
+from ..privacy import PrivacyEngine, PrivacyError, PrivacyKeyError, PrivacyPrincipal, PrivacyScope, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
 from .auth import Principal, RequestVerifier
 from ..storage import activity, authority, goals, memory, postgres
@@ -30,6 +32,9 @@ from ..storage.entitlements import EntitlementError, Entitlements, save_trusted_
 from ..shared.models import validate_identifier
 from ..agents.supervisor.graph import MAX_MESSAGE_LENGTH
 from ..shared.transport import API_PORT, HOST, uses_loopback
+from ..tools.connectors.gateway import ExternalGateway
+from ..tools.connectors.runtime import DelegatedCall, DynamicRuntime, ProofIssuer
+from src.common.wire.connector import ExternalToolV2
 
 _MAX_BODY = 64 * 1024
 
@@ -457,6 +462,82 @@ async def _report_loop(jobs: Jobs) -> None:
         await asyncio.sleep(30)
 
 
+def _build_delegated_executor(
+    path: str,
+    *,
+    gateway_factory: Callable[[], ExternalGateway | None] = ExternalGateway.from_env,
+    evidence_factory: Callable[[], EvidenceSource | None] | None = None,
+    proof_issuer: ProofIssuer | None = None,
+) -> Callable[[DelegatedDispatch], None]:
+    """Собирает fail-closed исполнитель делегированных поручений для фоновой очереди.
+
+    Без независимого издателя доказательств, источника подтверждений и внешнего шлюза
+    исполнитель отклоняет поручение без обращения к провайдерам (эскалация на ручной разбор).
+    """
+    def execute_dispatch(dispatch: DelegatedDispatch) -> None:
+        """Перепроверяет полномочия владельца и передаёт поручение в DynamicRuntime."""
+        if proof_issuer is None or evidence_factory is None:
+            raise authority.AuthorityError("Делегированное исполнение не настроено.")
+        gateway = gateway_factory()
+        evidence = evidence_factory()
+        if gateway is None or evidence is None:
+            raise authority.AuthorityError("Недоступен внешний шлюз или источник подтверждений.")
+        with closing(postgres.open_postgres(path, require_entitlements=True)) as db:
+            cipher = postgres.resolve_state_cipher(path)
+            store = authority.AuthorityStore(db, cipher, dispatch.client_id)
+            grant = store.active(dispatch.grant_id)
+            if (
+                grant.action != dispatch.action
+                or grant.agent_id != dispatch.agent_id
+                or grant.currency != dispatch.currency
+            ):
+                raise authority.AuthorityError("Параметры поручения не соответствуют полномочию.")
+            leg = Leg(
+                action=grant.action,
+                agent_id=grant.agent_id,
+                instrument=grant.instrument,
+                source=grant.source,
+                destination=grant.destination,
+                payee=grant.payee,
+                risk=grant.risk,
+                currency=dispatch.currency,
+                grant_id=grant.grant_id,
+                amount=dispatch.amount,
+                entitlement_version=dispatch.entitlement_version,
+            )
+            operation = Operation(
+                operation_id=dispatch.operation_id,
+                registry_version=store.registry.version,
+                action=grant.action,
+                legs=(leg,),
+            )
+        principal = PrivacyPrincipal(dispatch.client_id, PrivacyScope.DIALOG, f"goal:{dispatch.goal_id}")
+        with PrivacyEngine.for_runtime() as privacy:
+            runtime = DynamicRuntime(gateway, privacy, path)
+            candidates = [
+                candidate
+                for candidate in runtime.available(dispatch.client_id).values()
+                if isinstance(candidate, ExternalToolV2)
+                and candidate.delegated_write is True
+                and candidate.effect == "write"
+                and candidate.provider_id == grant.source.provider
+                and candidate.connection_id == grant.source.connection
+                and runtime.select_delegated_write(principal, candidate) == candidate
+            ]
+            if len(candidates) != 1:
+                raise authority.AuthorityError("Не найден однозначный инструмент делегированной записи.")
+            result = runtime.execute_delegated(
+                DelegatedCall(operation, candidates[0]),
+                principal=principal,
+                evidence=evidence,
+                issue_proof=proof_issuer,
+            )
+        if result.get("status") != "operation_completed":
+            raise authority.AuthorityError("Делегированная операция не завершена.")
+
+    return execute_dispatch
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Проверяет конфигурацию и открывает единую очередь. При остановке завершает её работников."""
@@ -468,11 +549,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.verifier = verifier
     if uses_loopback() and verifier.enabled and app.state.worker is None:
         raise RuntimeError("Для очереди Gramine требуется заранее запущенный процесс.")
+    delegated_executor = app.state.delegated_executor or _build_delegated_executor(path)
     # В Gramine один поток владеет каналом постоянного дочернего процесса.
     jobs = Jobs(
         path, execute, key_path=os.environ["AGENT_RUNTIME_JOBS_KEY_FILE"],
         workers=1 if uses_loopback() else 2, enabled=verifier.enabled,
         process=app.state.worker,
+        delegated_executor=delegated_executor,
     )
     app.state.jobs = jobs
     jobs.start()
@@ -488,11 +571,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.worker.close()
 
 
-def _create_app(worker: GramineWorker | None = None) -> FastAPI:
+def _create_app(
+    worker: GramineWorker | None = None,
+    *,
+    delegated_executor: Callable[[DelegatedDispatch], None] | None = None,
+) -> FastAPI:
     """Собирает API без схемы, отладочных страниц и перенаправлений."""
     install_privacy_log_filter()
     app = FastAPI(openapi_url=None, redirect_slashes=False, lifespan=_lifespan)
     app.state.worker = worker
+    app.state.delegated_executor = delegated_executor
 
     @app.exception_handler(JobError)
     async def job_error(request: Request, error: JobError) -> JSONResponse:
