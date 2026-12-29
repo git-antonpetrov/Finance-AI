@@ -33,6 +33,7 @@
         request_header X-Edge-Client-Subject {tls_client_subject}
 
         @retired_client header_regexp X-Edge-Client-Subject bank_service|bank_operator|bank-simulation|agent-runtime-sim
+        @user_client header_regexp X-Edge-Client-Subject user_device
 
         header {
             Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
@@ -44,6 +45,7 @@
         }
 
         abort @retired_client
+        abort @user_client
 
         # header_up удаляет поле после записи, поэтому маска там стирает
         # уже проверенные значения. Подделку снимает request_header.
@@ -72,6 +74,42 @@
                 read_timeout 180s
                 write_timeout 180s
             }
+        }
+    }
+}
+
+
+{$USER_DOMAIN:user.fin-ai-agent.ru}, {$USER_LOCAL_DOMAIN:user.fin-ai-agent.local} {
+    bind 10.90.10.10
+
+    tls /etc/caddy/edge/caddy.crt /etc/caddy/edge/caddy.key {
+        protocols tls1.3
+        client_auth {
+            mode {$CADDY_CLIENT_AUTH_MODE:require_and_verify}
+            trust_pool file {
+                pem_file /etc/caddy/certs/ca.crt
+                pem_file /etc/caddy/user-device/ca.crt
+            }
+        }
+    }
+
+    @user_api_disabled expression {$USER_API_ENABLED:false} != "true"
+    @non_user_client header_regexp X-Edge-Client-Subject (admin|bank_service|bank_operator|agent-runtime|rag|caddy)
+    route {
+        respond @user_api_disabled "Not Found" 404
+        request_header -X-Proxy-Secret
+        request_header -X-Client-Cert-*
+        abort @non_user_client
+        reverse_proxy user-edge:8080 {
+            header_up -X-Proxy-Secret
+            header_up X-Proxy-Secret "{$PROXY_USER_SECRET}"
+            header_up X-Client-Cert-Verify SUCCESS
+            header_up X-Client-Cert-Subject {tls_client_subject}
+            header_up X-Client-Cert-Issuer {tls_client_issuer}
+            header_up X-Client-Cert-Serial {tls_client_serial}
+            header_up X-Client-Cert-Fingerprint {tls_client_fingerprint}
+            header_up X-Client-Cert-Pem {tls_client_escaped_cert}
+            header_up X-Client-Cert-Der {tls_client_certificate_der_base64}
         }
     }
 }

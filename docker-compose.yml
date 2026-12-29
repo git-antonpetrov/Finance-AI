@@ -146,6 +146,7 @@ services:
       VECTOR_DB_PASSWORD: ${VECTOR_DB_PASSWORD:?VECTOR_DB_PASSWORD is required}
       DOCUMENT_DB_PASSWORD: ${DOCUMENT_DB_PASSWORD:?DOCUMENT_DB_PASSWORD is required}
       RAG_API_DB_PASSWORD: ${RAG_API_DB_PASSWORD:?RAG_API_DB_PASSWORD is required}
+      USER_DB_PASSWORD: ${USER_DB_PASSWORD:?USER_DB_PASSWORD is required}
     entrypoint: ["/bin/sh", "/usr/local/bin/postgres-wrapper.sh"]
     command:
       - postgres
@@ -174,6 +175,7 @@ services:
       - ./src/infra/storage/postgres/postgres-wrapper.sh:/usr/local/bin/postgres-wrapper.sh:ro
       - ./src/infra/storage/postgres/init_app_roles.sh:/docker-entrypoint-initdb.d/02-init_app_roles.sh:ro
       - ./src/infra/storage/postgres/document_registry.sql:/docker-entrypoint-initdb.d/document_registry.sql.inc:ro
+      - ./src/infra/storage/postgres/user_server.sql:/docker-entrypoint-initdb.d/user_server.sql.inc:ro
       - ./src/infra/storage/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./src/agent_runtime/storage/migrations:/runtime-migrations:ro
       - postgres_certs:/certs:ro
@@ -692,6 +694,78 @@ services:
     cpus: 1.0
     pids_limit: 100
 
+  user-server:
+    build:
+      context: .
+      dockerfile: src/user_server/Dockerfile
+    container_name: user-server
+    depends_on:
+      root-ca: {condition: service_completed_successfully}
+      postgres-db: {condition: service_healthy}
+      agent-runtime: {condition: service_healthy}
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=700]
+    environment:
+      USER_DB_PASSWORD: ${USER_DB_PASSWORD:?USER_DB_PASSWORD is required}
+      USER_CA_FILE: /app/certs/ca.crt
+      USER_STATE_KEY_FILE: /app/state/user.key
+      USER_API_KEY_FILE: /app/keys/api.key
+      USER_PROOF_KEY_FILE: /app/keys/proof.key
+      AGENT_RUNTIME_ISSUER_KEY: ${AGENT_RUNTIME_ISSUER_KEY:?AGENT_RUNTIME_ISSUER_KEY is required}
+      AGENT_RUNTIME_PROOF_KEY: ${AGENT_RUNTIME_PROOF_KEY:?AGENT_RUNTIME_PROOF_KEY is required}
+      AGENT_RUNTIME_CONNECTOR_KEY: ${AGENT_RUNTIME_CONNECTOR_KEY:?AGENT_RUNTIME_CONNECTOR_KEY is required}
+      AGENT_RUNTIME_SOCKET: /app/run/runtime.sock
+    volumes:
+      - user_server_keys:/app/keys:ro
+      - user_state:/app/state
+      - user_mobile_socket:/app/user-mobile
+      - user_issue_socket:/app/user-issue
+      - user_check_socket:/app/user-check
+      - user_runtime_socket:/app/run:ro
+      - postgres_certs:/app/certs:ro
+    networks: [data_net, runtime_pg_net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /app/user-mobile/mobile.sock && test -S /app/run/runtime.sock"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 64
+
+  user-edge:
+    build:
+      context: .
+      dockerfile: src/user_edge/Dockerfile
+    container_name: user-edge
+    depends_on:
+      user-server: {condition: service_healthy}
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PROXY_USER_SECRET: ${PROXY_USER_SECRET:?PROXY_USER_SECRET is required}
+      USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
+    volumes:
+      - user_mobile_socket:/app/user-mobile
+    networks: [edge_net, user_net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/user/v1/profile >/dev/null || test $$? -eq 401"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 48
+
   caddy-app:
     image: caddy:2-alpine
     container_name: caddy-app
@@ -717,11 +791,16 @@ services:
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.fin-ai-agent.ru}
       - ADMIN_LOCAL_DOMAIN=${ADMIN_LOCAL_DOMAIN:-admin.fin-ai-agent.local}
       - PROXY_APP_SECRET=${PROXY_APP_SECRET:?PROXY_APP_SECRET is required}
+      - USER_API_ENABLED=${USER_API_ENABLED:-false}
+      - USER_DOMAIN=${USER_DOMAIN:-user.fin-ai-agent.ru}
+      - USER_LOCAL_DOMAIN=${USER_LOCAL_DOMAIN:-user.fin-ai-agent.local}
+      - PROXY_USER_SECRET=${PROXY_USER_SECRET:-}
     volumes:
       - ./src/infra/caddy/Caddyfile.app:/etc/caddy/Caddyfile:ro
       - ca_public:/etc/caddy/certs:ro
       - edge_certs:/etc/caddy/edge:ro
       - admin_device_renewal_ca:/etc/caddy/admin-device-renewal:ro
+      - ca_public:/etc/caddy/user-device:ro
       - caddy_data:/data
       - caddy_config:/config
     healthcheck:
@@ -955,6 +1034,7 @@ services:
       - CONNECTOR_KIND=sandbox
       - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
     volumes:
+      - user_check_socket:/app/user-check:ro
       - connector_sandbox_socket:/app/run
       - connector_sandbox_drivers:/app/drivers:ro
       - ./.secrets/connectors/sandbox:/app/catalog:ro
@@ -965,6 +1045,7 @@ services:
       - CONNECTOR_KIND=api
       - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
     volumes:
+      - user_check_socket:/app/user-check:ro
       - connector_api_socket:/app/run
       - rag_driver_socket:/app/rag:ro
       - tavily_driver_socket:/app/tavily:ro
@@ -978,6 +1059,7 @@ services:
       - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
       - CONNECTOR_BROWSER_ORIGINS=${CONNECTOR_BROWSER_ORIGINS:-}
     volumes:
+      - user_check_socket:/app/user-check:ro
       - connector_browser_socket:/app/run
       - connector_browser_drivers:/app/drivers:ro
       - tbank_web_driver_socket:/app/tbank_web:ro
@@ -992,6 +1074,7 @@ services:
       - CONNECTOR_KIND=mcp
       - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
     volumes:
+      - user_check_socket:/app/user-check:ro
       - connector_mcp_socket:/app/run
       - connector_mcp_drivers:/app/drivers:ro
       - ./.secrets/connectors/mcp:/app/catalog:ro
@@ -1056,6 +1139,7 @@ services:
     environment:
       - AGENT_RUNTIME_CLIENT_ID=${AGENT_RUNTIME_CLIENT_ID:-}
       - AGENT_RUNTIME_ISSUER_KEY=${AGENT_RUNTIME_ISSUER_KEY:-}
+      - AGENT_RUNTIME_PROOF_KEY=${AGENT_RUNTIME_PROOF_KEY:-}
       - AGENT_RUNTIME_CONNECTOR_KEY=${AGENT_RUNTIME_CONNECTOR_KEY:-}
       - AGENT_RUNTIME_CONNECTOR_DIR=/app/connectors
       - AGENT_RUNTIME_CONNECTOR_WRITES=${AGENT_RUNTIME_CONNECTOR_WRITES:-false}
@@ -1082,6 +1166,8 @@ services:
     volumes:
       - agent_runtime_data:/legacy-state:ro
       - agent_runtime_socket:/app/run
+      - user_issue_socket:/app/user-issue:ro
+      - user_check_socket:/app/user-check:ro
       - agent_runtime_jobs_key:/app/jobs-key
       - connector_api_socket:/app/connectors/api:ro
       - connector_mcp_socket:/app/connectors/mcp:ro
@@ -1180,6 +1266,9 @@ networks:
     driver: bridge
   vertex_net:
     driver: bridge
+  user_net:
+    driver: bridge
+    internal: true
 
 volumes:
   root_ca_data:
@@ -1225,3 +1314,9 @@ volumes:
   sber_web_driver_socket:
   alfa_web_driver_socket:
   vtb_web_driver_socket:
+  user_server_keys:
+  user_state:
+  user_mobile_socket:
+  user_runtime_socket:
+  user_issue_socket:
+  user_check_socket:

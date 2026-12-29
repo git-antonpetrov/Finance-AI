@@ -47,6 +47,10 @@ _AGENT_RUNTIME_DEFAULTS: dict[str, str] = {
     "AGENT_RUNTIME_RAG_CLIENT_KEY": "/app/certs/rag_runtime.key",
     "AGENT_RUNTIME_RAG_SERVER_CERT": "/app/certs/admin_server.crt",
     "AGENT_RUNTIME_PRIVACY_KEY_FILE": "/app/jobs-key/privacy.key",
+    "USER_CA_FILE": "/app/certs/ca.crt",
+    "USER_STATE_KEY_FILE": "/app/state/user.key",
+    "USER_API_KEY_FILE": "/app/keys/api.key",
+    "USER_PROOF_KEY_FILE": "/app/keys/proof.key",
 }
 _DEPRECATED_ENV_KEYS: frozenset[str] = frozenset({
     "PROXY_INTERNAL_SECRET",
@@ -487,6 +491,8 @@ def setup_vps(
         "CHROMA_AUTH_TOKEN": ("chroma_token_secret_placeholder", lambda: secrets.token_urlsafe(24)),
         "PROXY_APP_SECRET": ("change_this_proxy_app_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_RAG_SECRET": ("change_this_proxy_rag_secret", lambda: secrets.token_urlsafe(32)),
+        "PROXY_USER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
+        "USER_DB_PASSWORD": ("", lambda: secrets.token_hex(24)),
     }
 
     for key, (placeholder_val, gen_fn) in placeholders.items():
