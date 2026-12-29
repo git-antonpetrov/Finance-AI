@@ -73,6 +73,7 @@ jobs:
         run: |
           docker build -t faa-runtime-smoke:local -t faa-direct-check:local -f src/agent_runtime/Dockerfile .
           docker build -t faa-connector-smoke:local -f src/connectors/Dockerfile .
+          docker build -t faa-browser-smoke:local -f src/connectors/browser/Dockerfile .
 
       - name: Verify Gramine Direct, TLS egress and signed connector updates
         timeout-minutes: 20
