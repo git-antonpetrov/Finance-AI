@@ -1,4 +1,4 @@
-"""Ð—Ð°Ð¿ÑƒÑÐºÐ°ÐµÑ‚ Ð·Ð°ÐºÑ€Ñ‹Ñ‚Ñ‹Ð¹ API Ð¸Ð´ÐµÐ½Ñ‚Ð¸Ñ„Ð¸ÐºÐ°Ñ†Ð¸Ð¸ Ð½Ð° ÑÐ¾ÐºÐµÑ‚Ðµ Ð¼Ð¾Ð±Ð¸Ð»ÑŒÐ½Ð¾Ð³Ð¾ ÑˆÐ»ÑŽÐ·Ð°."""
+"""Запускает закрытый API идентификации на сокете мобильного шлюза."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -111,10 +111,9 @@ def create_app(*, settings: Settings | None = None, store: UserStore | None = No
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    _install_owner_routes(server)
     return server
 
-
-app = create_app()
 
 # Ð’Ð½ÑƒÑ‚Ñ€ÐµÐ½Ð½Ð¸Ðµ owner-Ð¼ÐµÑ‚Ð¾Ð´Ñ‹ Ð´Ð¾ÑÑ‚ÑƒÐ¿Ð½Ñ‹ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ñ‡ÐµÑ€ÐµÐ· user-server socket Ð¸ Ð½Ðµ Ð¿ÑƒÐ±Ð»Ð¸ÐºÑƒÑŽÑ‚ÑÑ edge.
 _OWNER_ROUTES = {
@@ -163,4 +162,5 @@ def _install_owner_routes(server: FastAPI) -> None:
         route_path = path.replace("{thread_id}", "{thread_id}").replace("{task_id}", "{task_id}")
         server.add_api_route(route_path, lambda request, _scope=scope: invoke(request, _scope), methods=[method], include_in_schema=False)
 
-_install_owner_routes(server)
+
+app = create_app()

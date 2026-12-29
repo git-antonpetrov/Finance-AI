@@ -1,4 +1,4 @@
-"""User-server ?????."""
+"""Публичный пакет user-server."""
 from .app import app, create_app
 from .storage import UserStore
 

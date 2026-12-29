@@ -2,7 +2,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
-import json
 import socket
 import time
 from uuid import UUID, uuid4
