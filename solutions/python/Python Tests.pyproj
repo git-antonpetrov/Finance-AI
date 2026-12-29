@@ -196,6 +196,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_authority.py">
       <Link>Agent Runtime\test_authority.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_closed_loop.py">
+      <Link>Agent Runtime\test_closed_loop.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_digital_contract_authoring.py">
       <Link>Agent Runtime\test_digital_contract_authoring.py</Link>
     </Compile>

@@ -171,6 +171,48 @@ class _Gateway:
         )
 
 
+def test_ambiguous_write_breaker_survives_restart(tmp_path: Path) -> None:
+    """Прерывает сверку после трёх сбоев, сохраняя один идентификатор и одну отправку."""
+    gateway = _Gateway(tmp_path / "calls", _tool())
+    principal = PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread")
+    path = str(tmp_path / "state.db")
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(gateway, privacy, path)
+        draft = runtime.run(gateway.tool, arguments={"message": "test"}, principal=principal, allowed_tokens=())
+        refs = {name: draft["confirmation"][name] for name in ("operation_id", "draft_hash")}
+        assert runtime.resume(**refs, principal=principal, approved=True)["status"] == "operation_uncertain"
+        with patch.object(gateway, "call", side_effect=ExternalUncertain) as remote:
+            for _ in range(3):
+                result = DynamicRuntime(gateway, privacy, path).resume(**refs, principal=principal, approved=True)
+                assert result["status"] == "operation_uncertain"
+            assert DynamicRuntime(gateway, privacy, path).resume(
+                **refs, principal=principal, approved=True
+            )["requires_manual_review"]
+            assert remote.call_count == 3
+            for call in remote.call_args_list:
+                assert call.kwargs["method"] == "get_status"
+                assert call.kwargs["operation_id"] == refs["operation_id"]
+        assert gateway.path.read_text().splitlines() == ["execute " + refs["operation_id"]]
+
+
+def test_recheck_after_draft_consumption(tmp_path: Path) -> None:
+    """Закрывает отправку при отзыве после записи намерения и исключает обход при повторе."""
+    gateway = _Gateway(tmp_path / "calls", _tool())
+    principal = PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread")
+    guard = Mock(side_effect=[None, None, PermissionError()])
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(gateway, privacy, str(tmp_path / "state.db"))
+        draft = runtime.run(
+            gateway.tool, arguments={"message": "test"}, principal=principal, allowed_tokens=(), authorize=guard,
+        )
+        refs = {name: draft["confirmation"][name] for name in ("operation_id", "draft_hash")}
+        assert runtime.resume(**refs, principal=principal, approved=True)["status"] == "operation_rejected"
+        result = runtime.resume(**refs, principal=principal, approved=True, authorize=guard)
+        assert result["status"] == "operation_rejected"
+        assert guard.call_count == 3
+        assert not gateway.path.exists()
+
+
 class _Model:
     """Использует только предоставленный каталог без внутренних идентификаторов."""
 

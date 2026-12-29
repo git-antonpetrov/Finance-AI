@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from src.common.wire.connector import ExternalTool, ExternalToolV2, WireResult, canonical_json, validate_payload
 
-from . import selection
+from . import reconciliation, selection
 from .gateway import ExternalDenied, ExternalGateway, ExternalUncertain
 from ...privacy import TOKEN_REGEX, PrivacyEngine, PrivacyError, PrivacyPrincipal, PrivacyScope, TrustZone
 from ...privacy.models import SAFE_PLACEHOLDERS, EntityCategory
@@ -234,7 +234,8 @@ class DynamicRuntime:
                 allowed_principals=(principal,),
             )
             pre_commit = (lambda db: authorize(tool.tool_id, tool.domain, db)) if authorize is not None else None
-            self._save({"draft": draft, "status": "draft", "tokens": tokens}, principal, pre_commit=pre_commit)
+            state = {"draft": draft, "status": "draft", "tokens": tokens, "guarded": authorize is not None}
+            self._save(state, principal, pre_commit=pre_commit)
             return {
                 "status": "awaiting_confirmation", "requires_confirmation": True,
                 "message": "Подтверди отмену операции." if cancel_operation_id else "Подтверди операцию.",
@@ -270,6 +271,8 @@ class DynamicRuntime:
                 return state["result"]
             tool_id = draft["tool_id"]
             checking = state["status"] in _PENDING
+            if type(approved) is not bool or (approved and state.get("guarded") and authorize is None):
+                return _failure()
             if not approved and not checking:
                 return self._reject(state, principal, previous)
             client_id = principal.owner_client_id
@@ -281,10 +284,12 @@ class DynamicRuntime:
             target_id = draft["cancel_operation_id"] or operation_id
             if checking:
                 if not approved or not tool.supports_status:
-                    return uncertain
-                if authorize is not None:
-                    with closing(postgres.open_postgres(self.path)) as db, db:
-                        authorize(tool.tool_id, tool.domain, db)
+                    return reconciliation.escalate(uncertain)
+                claimed = reconciliation.claim_check(state)
+                if claimed is None:
+                    return reconciliation.escalate(uncertain)
+                state = claimed
+                previous = self._save(state, principal, previous)
                 method, arguments = "get_status", {}
             else:
                 if draft["cancel_operation_id"]:
@@ -305,10 +310,19 @@ class DynamicRuntime:
                 except (ValueError, PrivacyError):
                     return self._reject(state, principal, previous)
             try:
-                reply = self.gateway.call(
-                    tool, client_id=client_id, arguments=arguments, operation_id=target_id,
-                    method=method, confirmed=not checking,
-                )
+                # Удерживает блокировку смены тарифа вплоть до исхода отправки.
+                with closing(postgres.open_postgres(self.path)) as db, db:
+                    if authorize is not None:
+                        try:
+                            authorize(tool.tool_id, tool.domain, db)
+                        except PermissionError:
+                            if checking:
+                                return reconciliation.escalate(uncertain)
+                            return self._reject(state, principal, previous)
+                    reply = self.gateway.call(
+                        tool, client_id=client_id, arguments=arguments, operation_id=target_id,
+                        method=method, confirmed=not checking,
+                    )
                 status = reply.status
                 data = self._safe_data(reply, principal)
                 if draft["cancel_operation_id"] and status in {"cancelled", "succeeded"}:

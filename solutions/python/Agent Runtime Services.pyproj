@@ -283,6 +283,9 @@
     <Compile Include="..\..\src\agent_runtime\tools\connectors\gateway.py">
       <Link>Tools\Connectors\gateway.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\tools\connectors\reconciliation.py">
+      <Link>Tools\Connectors\reconciliation.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\tools\connectors\runtime.py">
       <Link>Tools\Connectors\runtime.py</Link>
     </Compile>
