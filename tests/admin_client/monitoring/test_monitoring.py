@@ -423,6 +423,51 @@ def test_monitoring_service_cache_single_flight_cooldown_and_generation_reset() 
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("count", "status"), [(5, "ok"), (6, "ok"), (6, "stale"), (0, "ok")])
+def test_runtime_subgraphs_through_local_api(count: int, status: str) -> None:
+    """Сохраняет порядок и показатели маршрутов без добавления отсутствующих данных."""
+    app = create_app(IPC_SECRET)
+    remote = app.state.remote_client
+    remote.access_token = "tok"
+    remote._authenticated_server_url = "https://admin.example.test"
+    sample = _sample_report()
+    sample["status"] = status
+    if status == "stale":
+        sample["snapshot"] = None
+    names = ("rag", "bank", "invest", "digital", "analytics", "strategies")
+    graphs = [
+        {"name": name, "processed": index, "errors": 0, "average_ms": None}
+        for index, name in enumerate(names[:count])
+    ]
+    if count:
+        sample["core"]["subgraphs"] = deepcopy(graphs)
+    else:
+        del sample["core"]
+
+    with (
+        patch.object(reports, "read_dashboard", return_value=sample),
+        TestClient(app, headers={"X-Local-Secret": IPC_SECRET}) as client,
+    ):
+        for path in ("/api/local/monitoring", "/api/local/monitoring/summary"):
+            response = client.get(path)
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["stale"] == (status == "stale")
+            if count:
+                assert payload["core"]["subgraphs"] == graphs
+            else:
+                assert payload["core"] is None
+
+
+@pytest.mark.parametrize("invalid", [None, {"name": " "}, {"name": 6}])
+def test_runtime_rejects_invalid_subgraph(invalid: object) -> None:
+    """Отклоняет повреждённую запись даже после корректной."""
+    report = _sample_report()
+    report["core"]["subgraphs"].append(invalid)
+    with pytest.raises(MonitoringValidationError, match="subgraphs"):
+        validate_report(report)
+
+
 def test_monitoring_api_endpoints_and_validation_failure() -> None:
     """Проверяет полный и специализированные маршруты мониторинга и 502 при битом отчёте."""
     app = create_app(IPC_SECRET)
