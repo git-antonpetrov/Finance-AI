@@ -220,6 +220,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_runtime_postgres.py">
       <Link>Agent Runtime\test_runtime_postgres.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_runtime_usage.py">
+      <Link>Agent Runtime\test_runtime_usage.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_runtime_vps_contracts.py">
       <Link>Agent Runtime\test_runtime_vps_contracts.py</Link>
     </Compile>

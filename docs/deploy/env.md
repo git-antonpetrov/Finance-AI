@@ -21,6 +21,10 @@
 | `VERTEX_PROJECT` | Проект Google Cloud |
 | `VERTEX_LOCATION` | Регион моделей. В примере `global` |
 | `MAIN_MODEL_NAME` | Модель Supervisor в Vertex AI. По умолчанию `vertex_ai/gemini-4-neon` |
+| `CLASSIFIER_MODEL_NAME` | Модель L1 в формате `vertex_ai/gemini-…`. Если переменная отсутствует, классификация L1 отключена |
+| `AGENT_RUNTIME_CONTEXT_TOKENS` | Общий бюджет контекста L1 и L2 на экземпляр модели. Положительное целое число, по умолчанию `131072` |
+| `AGENT_RUNTIME_CALLS_PER_MINUTE` | Максимум попыток L1 и L2 одного владельца за скользящую минуту, включая оборванные вызовы. Положительное целое число, по умолчанию `30` |
+| `AGENT_RUNTIME_LLM_PRICES_JSON` | Непустой JSON-объект с тарифами по точным именам моделей. Пример `{"vertex_ai/gemini-main":{"version":"v1","currency":"USD","input_per_million":"1.25","output_per_million":2}}`. Ставки за миллион токенов задаются неотрицательными целыми числами или десятичными строками. Без тарифа стоимость неизвестна |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Путь к JSON-ключу сервисного аккаунта GCP. Compose задаёт его как `/app/data/gcp-service-account.json` для `agent-runtime`, `rag-api` и `vector-worker` |
 
 Клиенты используют LiteLLM и Google Application Default Credentials (ADC). Для ядра Compose направляет TLS к Google через [vertex-egress](../architecture/gramine.md). При изменении VERTEX_LOCATION пересоздай шлюз и agent-runtime вместе.
