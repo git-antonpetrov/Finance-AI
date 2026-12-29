@@ -328,7 +328,7 @@ def test_mobile_state_routes_and_denials(mobile_chain: tuple) -> None:
             assert client.post(prefix + route, headers=headers, json={}).status_code == 404
             assert private.post(prefix + route, headers=direct, json={}).status_code == 404
     for action in ("grants", "revoke", "stop"):
-        assert client.post("/user/v1/authority/" + action, headers=headers, json={}).status_code == 503
+        assert client.post("/user/v1/authority/" + action, headers=headers, json={}).status_code == 422
     for domain in ("schedules", "authority", "activity", "goals"):
         response = client.post(f"/user/v1/{domain}/list", headers=headers, json={})
         assert response.status_code == 200, domain

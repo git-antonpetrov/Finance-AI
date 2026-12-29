@@ -10,12 +10,12 @@ from uuid import UUID
 import asyncpg
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
-from . import connections, entitlements, events, storage
+from . import connections, entitlements, events, evidence, storage
 from .identity import verify_device_certificate
 from .settings import Settings
 from .storage import UserStore
 
-_COMMANDS = ("enroll", "revoke-device", "tier", "bind", "unbind", "event", "reconcile")
+_COMMANDS = ("enroll", "revoke-device", "tier", "bind", "unbind", "event", "reconcile", "approve-evidence")
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict:
@@ -51,6 +51,8 @@ async def execute(store: UserStore, command: str, data: dict) -> bool:
     elif command == "tier" and fields == {"subject", "tier", "modes"} and isinstance(data["tier"], str):
         rid = await entitlements.prepare(store, UUID(data["subject"]), data["tier"], data["modes"])
         return await entitlements.deliver(store, settings, rid)
+    elif command == "approve-evidence":
+        await evidence.approve(store, data)
     elif command == "event":
         rid = await events.ingest(store, data)
         return await entitlements.deliver(store, settings, rid)
@@ -68,6 +70,7 @@ async def _run(command: str) -> bool:
     if not isinstance(data, dict):
         raise ValueError("expected object")
     config = Settings.from_env()
+    config.verified_proof_key()
     pool = await storage.open_pool(config)
     try:
         if await pool.fetchval("SELECT array_agg(version) FROM schema_migrations") != [1]:

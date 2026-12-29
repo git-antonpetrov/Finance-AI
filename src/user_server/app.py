@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 import json
+from pathlib import Path
+from uuid import UUID
 
 import asyncpg
 from cryptography.exceptions import InvalidTag
@@ -11,7 +13,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
 
-from . import entitlements, storage
+from . import authority, entitlements, issuer, storage
 from .identity import IdentityError
 from .mobile import current_subject, router
 from .runtime_client import OWNER_ROUTES, RuntimeClient, RuntimeProtocolError, validate_request_id
@@ -89,8 +91,11 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             application.state.sessions = SessionService(application.state.user_store)
             worker = asyncio.create_task(entitlements.recover(application.state.user_store, config))
             try:
-                yield
+                async with issuer.listeners(application.state.user_store):
+                    yield
             finally:
+                if mobile := getattr(application.state, "mobile_socket", None):
+                    mobile.unlink(missing_ok=True)
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
@@ -173,13 +178,22 @@ def _owner_handler(scope: str) -> Callable[[Request], Awaitable[Response]]:
             request_id = validate_request_id(request.headers.get("x-request-id", ""))
         except RuntimeProtocolError:
             return Response(status_code=400)
-        if scope in _GATED:
-            return JSONResponse({"detail": "authority unavailable"}, status_code=503)
         settings = request.app.state.settings
         key = settings.runtime_key
         if key is None:
             return JSONResponse({"detail": "runtime unavailable"}, status_code=503)
         client = RuntimeClient(settings.runtime_socket, key)
+        if scope in _GATED:
+            try:
+                result = await authority.mutate(
+                    request.app.state.user_store, client, subject, UUID(request_id),
+                    request.scope["path"].removeprefix("/user"), request.state.raw_body,
+                )
+                return _runtime_response(result)
+            except ValueError:
+                return Response(status_code=422)
+            except (httpx.HTTPError, OSError):
+                return Response(status_code=503)
         try:
             signed = client.build(
                 request.method, request.scope["path"].removeprefix("/user"), request.state.raw_body,
@@ -198,3 +212,23 @@ def _owner_handler(scope: str) -> Callable[[Request], Awaitable[Response]]:
 
 
 app = create_app()
+
+
+def main() -> None:
+    """Запускает мобильный канал с правами 0600 и закрытыми каналами издателя."""
+    import uvicorn
+
+    mobile = Path("/app/user-mobile/mobile.sock")
+    with issuer.private_socket(mobile) as listener:
+        app.state.mobile_socket = mobile
+        try:
+            server = uvicorn.Server(uvicorn.Config(app, access_log=False, proxy_headers=False, ws="none"))
+            server.run(sockets=[listener])
+            if not server.started:
+                raise SystemExit(1)
+        finally:
+            mobile.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

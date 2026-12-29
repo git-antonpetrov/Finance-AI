@@ -141,7 +141,11 @@ async def deliver(store: UserStore, settings: Settings, rid: UUID) -> bool:
 
 async def reconcile(store: UserStore, settings: Settings) -> bool:
     """Восстанавливает пропущенные регистрации, продлевает права и повторяет доставку без открытой транзакции."""
+    from . import authority
+
     success = True
+    if settings.runtime_key is not None:
+        success = await authority.reconcile(store, RuntimeClient(settings.runtime_socket, settings.runtime_key))
     last = None
     while True:
         owners = await store.pool.fetch(
