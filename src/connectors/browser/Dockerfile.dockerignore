@@ -3,6 +3,7 @@
 !src/common/__init__.py
 !src/common/wire/__init__.py
 !src/common/wire/connector.py
+!src/common/wire/user_issuer.py
 !src/connectors/__init__.py
 !src/connectors/service.py
 !src/connectors/drivers.py
