@@ -750,7 +750,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      PROXY_USER_SECRET: ${PROXY_USER_SECRET:?PROXY_USER_SECRET is required}
+      PROXY_USER_SECRET: ${PROXY_USER_SECRET:-}
+      USER_API_ENABLED: ${USER_API_ENABLED:-false}
       USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
     volumes:
       - user_mobile_socket:/app/user-mobile
