@@ -1,7 +1,8 @@
 """Принимает подписанные отчёты состояния рантайма и заявки на отсутствующие документы."""
 
 from datetime import UTC, datetime
-from typing import Annotated
+import json
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -23,7 +24,6 @@ from src.common.wire.rag import (
     GAP_REQUEST_PATH,
     GAP_SOURCES,
     REPORT_PATH,
-    REPORT_SUBGRAPHS,
     REQUEST_PATH,
     TOPICS,
 )
@@ -33,6 +33,36 @@ _CORPUS = "main"
 router = APIRouter(tags=["RAG Runtime"])
 
 __all__ = ["Core", "RuntimeReport", "StructuredGapRequest", "Subgraph", "Totals", "router"]
+
+
+def _reject_json_constant(value: str) -> Any:
+    """Отклоняет нестандартные JSON-константы ``NaN``, ``Infinity`` и ``-Infinity``."""
+    raise ValueError(f"Недопустимая константа JSON: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Отклоняет JSON-объекты с повторяющимися ключами."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Повторяющийся ключ JSON: {key}")
+        result[key] = value
+    return result
+
+
+def _parse_json_object(body: bytes) -> dict[str, Any]:
+    """Разбирает UTF-8 JSON-объект, отклоняя дубликаты ключей и не-объектный корень."""
+    try:
+        data = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise ValueError("Некорректный JSON-объект") from None
+    if not isinstance(data, dict):
+        raise ValueError("Ожидается JSON-объект")
+    return data
 
 
 class TopicRequest(BaseModel):
@@ -92,15 +122,10 @@ async def runtime_report(request: Request, db: Annotated[AsyncSession, Depends(g
     nonce, canonical = await verified_request(request, body)
     now = datetime.now(UTC)
     try:
+        _parse_json_object(body)
         report = RuntimeReport.model_validate_json(body)
-        names = [item.name for item in report.subgraphs]
-        if len(names) != len(set(names)) or not set(names).issubset(REPORT_SUBGRAPHS):
-            raise ValueError
         if report.started_at.tzinfo is None or report.started_at > now:
             raise ValueError
-        for item in [report, *report.subgraphs]:
-            if item.errors > item.processed or bool(item.processed) != (item.average_ms is not None):
-                raise ValueError
     except ValueError:
         raise HTTPException(status_code=422, detail="Некорректный отчёт", headers=NO_STORE_HEADERS) from None
     await db.execute(text("SELECT 1 FROM document_registry.revisions LIMIT 1"))
@@ -124,7 +149,7 @@ async def suggest_document(request: Request, db: Annotated[AsyncSession, Depends
     body = await read_request_body(request, 256)
     nonce, canonical = await verified_request(request, body)
     try:
-        topic = TopicRequest.model_validate_json(body).topic
+        topic = TopicRequest.model_validate(_parse_json_object(body)).topic
         if topic not in TOPICS:
             raise ValueError
     except ValueError:
@@ -161,7 +186,7 @@ async def report_knowledge_gap(request: Request, db: Annotated[AsyncSession, Dep
     body = await read_request_body(request, 512)
     nonce, canonical = await verified_request(request, body)
     try:
-        gap = StructuredGapRequest.model_validate_json(body)
+        gap = StructuredGapRequest.model_validate(_parse_json_object(body))
     except ValueError:
         raise HTTPException(
             status_code=422, detail="Некорректная заявка о пробеле знаний", headers=NO_STORE_HEADERS

@@ -27,7 +27,13 @@ from src.agent_runtime.privacy import PrivacyEngine
 from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
 from src.common.wire.connector import canonical_json
 from tests.agent_runtime.test_agent_runtime_knowledge import OfflineGateway
-from src.agent_runtime.agents.knowledge.rag.reporting import PendingKnowledgeGapStore, RagReportingClient
+from src.agent_runtime.agents.knowledge.graph import KnowledgeAgent
+from src.agent_runtime.agents.knowledge.models import Plan
+from src.agent_runtime.agents.knowledge.rag.reporting import (
+    PendingKnowledgeGapStore,
+    RagReportingClient,
+    reset_default_gap_store,
+)
 from src.common.wire.rag import (
     GAP_PROTOCOL_VERSION,
     GAP_REQUEST_PATH,
@@ -708,3 +714,55 @@ def test_report_rejects_oversized_body(
     _mock_http_client(monkeypatch, lambda request: pytest.fail("Неожиданный запрос"))
     with pytest.raises(ValueError, match="4096"):
         _client(client_key, receipt_key).report({"subgraphs": [{"name": "strategies"}] * 200})
+
+
+def test_knowledge_agent_lookup_forwards_gap_once_and_counts_without_double_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: rsa.RSAPrivateKey,
+    receipt_key: rsa.RSAPrivateKey,
+) -> None:
+    """При общем default gap_store отправляет пробел один раз, считает 2 повтора и отдельно шлёт закон."""
+    sent_topics: list[dict[str, object]] = []
+    sent_gaps: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Проверяет подпись и разделяет заявки на законы и структурированные пробелы."""
+        _assert_request_signature(request, client_key)
+        if request.url.path == REQUEST_PATH:
+            sent_topics.append(json.loads(request.content))
+        elif request.url.path == GAP_REQUEST_PATH:
+            sent_gaps.append(json.loads(request.content))
+        else:
+            pytest.fail(f"Неожиданный путь запроса: {request.url.path}")
+        return _json_reply(request, receipt_key, {"ok": True})
+
+    _mock_http_client(monkeypatch, handle)
+    shared_store = reset_default_gap_store()
+    try:
+        reporting = _client(client_key, receipt_key)
+        gateway = SearchGateway(())
+        agent = KnowledgeAgent(gateway, gateway.owner, suggest_topic=reporting.suggest_topic)
+        assert agent.gap_store is shared_store
+        assert reporting._gap_store is shared_store
+
+        plan = Plan(reading="rag_read", refinement="")
+        agent._lookup({"query": "Какая комиссия за перевод СБП по карте?", "plan": plan}, "rag")
+        agent._lookup({"query": "Тариф и лимит кэшбэк по банковской карте", "plan": plan}, "rag")
+        agent._lookup({"query": "Что говорит 115-ФЗ о проверке операций?", "plan": plan}, "rag")
+
+        assert sent_gaps == [
+            {
+                "version": GAP_PROTOCOL_VERSION,
+                "category": "banking_tariff",
+                "source": "knowledge",
+                "reason_code": "rag.empty",
+            }
+        ]
+        assert sent_topics == [{"topic": "115-ФЗ"}]
+        owner_records = shared_store.list_pending_gaps(owner_scope=gateway.owner)
+        assert len(owner_records) == 1
+        assert owner_records[0]["category"] == "banking_tariff"
+        assert owner_records[0]["occurrence_count"] == 2
+        assert shared_store.list_pending_gaps(owner_scope="shared") == []
+    finally:
+        reset_default_gap_store()

@@ -421,3 +421,29 @@ def test_signed_structured_gap_returns_503_when_db_unavailable(rag_system, monke
     response = client.post(GAP_REQUEST_PATH, content=body, headers=headers)
     assert response.status_code == 503
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_signed_structured_gap_rejects_duplicate_json_keys(rag_system, monkeypatch) -> None:
+    """Отклоняет дублирующиеся ключи JSON и не-объектный JSON с кодом 422 и Cache-Control: no-store."""
+    client, engine, models, cert, key, _, _ = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
+
+    duplicate_gap = (
+        f'{{"category":"private-sentinel","category":"general_finance",'
+        f'"version":"{GAP_PROTOCOL_VERSION}","source":"knowledge","reason_code":"rag.empty"}}'
+    ).encode("utf-8")
+    for raw_body in (duplicate_gap, b'["not-an-object"]'):
+        headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, raw_body)
+        response = client.post(GAP_REQUEST_PATH, content=raw_body, headers=headers)
+        assert response.status_code == 422
+        assert response.headers["Cache-Control"] == "no-store"
+
+    duplicate_topic = b'{"topic":"private-sentinel","topic":"115-\xd0\xa4\xd0\x97"}'
+    topic_headers, _ = _authorized_headers(cert, key, "POST", REQUEST_PATH, duplicate_topic)
+    topic_response = client.post(REQUEST_PATH, content=duplicate_topic, headers=topic_headers)
+    assert topic_response.status_code == 422
+    assert topic_response.headers["Cache-Control"] == "no-store"
+
+    with Session(engine) as session:
+        assert session.query(models.AgentRequest).count() == 0

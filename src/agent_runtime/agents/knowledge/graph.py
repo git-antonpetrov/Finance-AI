@@ -177,17 +177,33 @@ class KnowledgeAgent:
                 is_law_topic = match_fixed_topic(query) is not None
                 bound_self = getattr(self.suggest_topic, "__self__", None)
                 same_reporting_store = (
-                    isinstance(bound_self, RagReportingClient) and bound_self._gap_store is self.gap_store
+                    isinstance(bound_self, RagReportingClient)
+                    and getattr(self.suggest_topic, "__func__", None) is RagReportingClient.suggest_topic
+                    and self.gap_store is not None
+                    and bound_self._gap_store is self.gap_store
                 )
-                if self.suggest_topic and (is_law_topic or not same_reporting_store):
-                    self.suggest_topic(query)
-                if self.gap_store is not None:
+                recorded = (
                     self.gap_store.record_gap(
                         query,
                         domain="knowledge",
                         reason_code="rag.empty",
                         owner_scope=self.owner,
                     )
+                    if self.gap_store is not None
+                    else None
+                )
+                if self.suggest_topic:
+                    if is_law_topic or not same_reporting_store:
+                        self.suggest_topic(query)
+                    elif recorded is not None and not recorded.get("deduplicated", False):
+                        try:
+                            bound_self.report_knowledge_gap(
+                                recorded["category"],
+                                source="knowledge",
+                                reason_code="rag.empty",
+                            )
+                        except RagSearchError:
+                            pass
             if facts:
                 if family == "web":
                     action = "web_extract"

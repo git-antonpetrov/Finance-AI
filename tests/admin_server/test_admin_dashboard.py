@@ -212,6 +212,10 @@ def test_monitoring_core_report_accepts_six_and_legacy_five_subgraphs(
     "forbidden_owner_field",
     "forbidden_quota_field",
     "too_many_subgraphs",
+    "unknown_subgraph_name",
+    "duplicate_subgraph_name",
+    "errors_exceed_processed",
+    "inconsistent_average_ms",
     "nan_average",
     "redis_error",
 ])
@@ -254,6 +258,19 @@ def test_monitoring_core_report_degrades_safely(monkeypatch, tmp_path: Path, cas
             )
         elif case == "too_many_subgraphs":
             redis_client.get.return_value = json.dumps(_core_report((*REPORT_SUBGRAPHS, "extra")))
+        elif case == "unknown_subgraph_name":
+            redis_client.get.return_value = json.dumps(_core_report(("rag", "owner-sentinel")))
+        elif case == "duplicate_subgraph_name":
+            redis_client.get.return_value = json.dumps(_core_report(("rag", "rag")))
+        elif case == "errors_exceed_processed":
+            payload = _core_report(("rag",))
+            payload["subgraphs"][0]["errors"] = payload["subgraphs"][0]["processed"] + 1
+            redis_client.get.return_value = json.dumps(payload)
+        elif case == "inconsistent_average_ms":
+            payload = _core_report(("rag",))
+            payload["subgraphs"][0]["processed"] = 0
+            payload["subgraphs"][0]["average_ms"] = 1.5
+            redis_client.get.return_value = json.dumps(payload)
         elif case == "nan_average":
             raw = json.dumps(_core_report(REPORT_SUBGRAPHS)).replace("15.0", "NaN")
             redis_client.get.return_value = raw
