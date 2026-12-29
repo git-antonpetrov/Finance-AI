@@ -19,7 +19,7 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from src.common.wire.rag import SUBGRAPHS
+from src.common.wire.rag import REPORT_SUBGRAPHS
 
 from . import proactive, worker
 from .proactive import DelegatedDispatch
@@ -131,7 +131,7 @@ class Jobs:
         self._condition = Condition()
         self._started_at = datetime.now(UTC).isoformat()
         self._total = _Totals()
-        self._routes = {name: _Totals() for name in SUBGRAPHS}
+        self._routes = {name: _Totals() for name in REPORT_SUBGRAPHS}
         self._stop = Event()
         self._failed = Event()
         self._threads = [Thread(target=self._worker, name=f"jobs-{i}") for i in range(workers)] if enabled else []

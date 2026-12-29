@@ -7,11 +7,13 @@ from pathlib import Path
 from tests.helpers import pg_support
 import time
 from typing import Any, Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
 from src.agent_runtime.jobs.queue import JobError, Jobs
 from src.agent_runtime.jobs.worker import _outcome
+from src.common.wire.rag import REPORT_SUBGRAPHS
 
 
 def _execute(**params: Any) -> dict[str, Any]:
@@ -781,3 +783,20 @@ def test_dispatch_restart(tmp_path: Path, crash: str, monkeypatch: pytest.Monkey
         assert [item.operation_id for item in calls] == [task] * (2 if crash == "delivered" else 1)
         assert db.execute("SELECT status FROM scheduled_tasks").fetchone()[0] == "done"
         assert db.execute("SELECT count(*) FROM task_events").fetchone()[0] == 1
+
+
+def test_jobs_strategies_metrics(tmp_path: Path) -> None:
+    """Проверяет учёт успеха и ошибки стратегии при имитации соединения с БД."""
+    jobs = Jobs(str(tmp_path / "state.db"), _execute, enabled=False)
+    jobs._db = MagicMock()
+    jobs._db.execute.return_value.rowcount = 1
+    jobs._db.execute.return_value.fetchone.return_value = (0, 0, 0)
+    for status, duration in (("succeeded", 0.1), ("failed", 0.3)):
+        row = {"owner": "private", "task_id": status}
+        assert jobs._commit_outcome(row, None, status, None, None, None, duration, "strategies")
+    routes = jobs.metrics()["subgraphs"]
+    assert tuple(item["name"] for item in routes) == REPORT_SUBGRAPHS
+    assert len(routes) == 6
+    assert next(item for item in routes if item["name"] == "strategies") == {
+        "name": "strategies", "processed": 2, "errors": 1, "average_ms": 200.0,
+    }

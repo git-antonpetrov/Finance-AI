@@ -28,7 +28,7 @@ from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
 from src.common.wire.connector import canonical_json
 from tests.agent_runtime.test_agent_runtime_knowledge import OfflineGateway
 from src.agent_runtime.agents.knowledge.rag.reporting import RagReportingClient
-from src.common.wire.rag import receipt_payload, request_payload, response_receipt
+from src.common.wire.rag import REPORT_SUBGRAPHS, receipt_payload, request_payload, response_receipt
 
 _ORIGIN = "https://rag.example.test:8443"
 _TLS_ENV = (
@@ -540,3 +540,38 @@ def test_http_missing_law_forwards_only_fixed_topic(
     client.suggest_topic("Найди opalquartz 115-ФЗ, [EMAIL_1]")
     client.suggest_topic("Найди opalquartz 1115-ФЗ")
     assert topics == [{"topic": "115-ФЗ"}]
+
+
+def test_report_sends_only_six_subgraph_aggregates(
+    monkeypatch: pytest.MonkeyPatch, client_key: rsa.RSAPrivateKey, receipt_key: rsa.RSAPrivateKey
+) -> None:
+    """Проверяет подпись и отсутствие пользовательских полей на обоих уровнях отчёта."""
+    totals = dict(processed=2, errors=1, average_ms=12.5)
+    routes = [dict(name=name, **totals) for name in REPORT_SUBGRAPHS]
+    expected = dict(
+        started_at="2026-01-01T00:00:00+00:00", healthy=True, authorized_api=True,
+        active_dialogs=1, running=1, queued=0, subgraphs=routes, **totals,
+    )
+    private = dict(owner_id="private", grant="private", individual_quota=4, email="private")
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Проверяет подпись фактически отправленных байтов."""
+        _assert_request_signature(request, client_key)
+        sent.append(json.loads(request.content))
+        return _json_reply(request, receipt_key, {})
+
+    _mock_http_client(monkeypatch, handle)
+    metrics = dict(expected, **private)
+    metrics["subgraphs"] = [dict(route, **private) for route in routes] + [dict(name="unknown", **totals)]
+    _client(client_key, receipt_key).report(metrics)
+    assert sent == [expected]
+
+
+def test_report_rejects_oversized_body(
+    monkeypatch: pytest.MonkeyPatch, client_key: rsa.RSAPrivateKey, receipt_key: rsa.RSAPrivateKey
+) -> None:
+    """Проверяет отказ до сетевого запроса при превышении лимита тела отчёта."""
+    _mock_http_client(monkeypatch, lambda request: pytest.fail("Неожиданный запрос"))
+    with pytest.raises(ValueError, match="4096"):
+        _client(client_key, receipt_key).report({"subgraphs": [{"name": "strategies"}] * 200})

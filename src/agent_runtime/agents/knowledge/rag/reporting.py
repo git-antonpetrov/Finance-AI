@@ -23,6 +23,7 @@ import httpx
 
 from src.common.wire.rag import (
     REPORT_PATH,
+    REPORT_SUBGRAPHS,
     REQUEST_PATH,
     SUBGRAPHS,
     TOPICS,
@@ -51,6 +52,7 @@ _CA_ENV = "AGENT_RUNTIME_RAG_CA"
 _CERT_ENV = "AGENT_RUNTIME_RAG_CLIENT_CERT"
 _KEY_ENV = "AGENT_RUNTIME_RAG_CLIENT_KEY"
 _SERVER_CERT_ENV = "AGENT_RUNTIME_RAG_SERVER_CERT"
+_MAX_REPORT_BYTES = 4096
 _TIMEOUT = httpx.Timeout(10.0, connect=3.0)
 _SEARCH_ERROR = "Сервис поиска не вернул пригодный результат."
 _LEGACY_SUBGRAPHS = frozenset(SUBGRAPHS)
@@ -119,6 +121,34 @@ def sanitize_legacy_report_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]
         else:
             sanitized[key] = value
     return sanitized
+
+
+def _report_totals(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Оставляет только числовые показатели завершённых заданий."""
+    totals = {key: metrics[key] for key in ("processed", "errors") if type(metrics.get(key)) is int}
+    if "average_ms" in metrics and type(metrics["average_ms"]) in (int, float, type(None)):
+        totals["average_ms"] = metrics["average_ms"]
+    return totals
+
+
+def sanitize_report_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Формирует отчёт из разрешённых агрегатов процесса и известных маршрутов."""
+    report = _report_totals(metrics)
+    for key in ("active_dialogs", "running", "queued"):
+        if type(metrics.get(key)) is int:
+            report[key] = metrics[key]
+    for key in ("healthy", "authorized_api"):
+        if isinstance(metrics.get(key), bool):
+            report[key] = metrics[key]
+    if isinstance(started_at := metrics.get("started_at"), str):
+        report["started_at"] = datetime.fromisoformat(started_at).isoformat()
+    if isinstance(routes := metrics.get("subgraphs"), list):
+        report["subgraphs"] = [
+            dict(name=item["name"], **_report_totals(item))
+            for item in routes
+            if isinstance(item, Mapping) and item.get("name") in REPORT_SUBGRAPHS
+        ]
+    return report
 
 
 class PendingKnowledgeGapStore:
@@ -377,10 +407,11 @@ class RagReportingClient:
         if self._gap_store is not None:
             self._gap_store.record_gap(query, domain="knowledge", reason_code="rag.empty")
 
-    def report(self, metrics: dict) -> None:
-        """Отправляет обезличенные legacy-показатели 5 подграфов и проверяет подписанную квитанцию."""
-        legacy_payload = sanitize_legacy_report_metrics(metrics)
-        content = json.dumps(legacy_payload, allow_nan=False).encode()
+    def report(self, metrics: Mapping[str, Any]) -> None:
+        """Отправляет агрегаты шести подграфов и отклоняет превышение лимита до подписи."""
+        content = json.dumps(sanitize_report_metrics(metrics), allow_nan=False).encode("utf-8")
+        if len(content) > _MAX_REPORT_BYTES:
+            raise ValueError("Размер отчёта рантайма превышает 4096 байт.")
         self._request("POST", REPORT_PATH, content, "application/json", 1024)
 
     def _request(self, method: str, path: str, content: bytes, media_type: str, limit: int) -> bytes:
