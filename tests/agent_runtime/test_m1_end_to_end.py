@@ -762,7 +762,7 @@ def test_events_ingest_goal_id_and_fail_closed_vs_configured_delegated_executor(
             content=sync_body,
         ).status_code == 200
 
-        # Отсутствующая цель -> 404.
+        # Отсутствующая цель -> 404 (в том числе для сигнала ниже порога значимости).
         missing_goal_body = json.dumps({
             "provider": "bank-sim",
             "connection_id": "conn-1",
@@ -775,6 +775,23 @@ def test_events_ingest_goal_id_and_fail_closed_vs_configured_delegated_executor(
             "/v1/events/ingest",
             headers=_signed_headers(issuer, "/v1/events/ingest", "events:ingest", missing_goal_body),
             content=missing_goal_body,
+        ).status_code == 404
+
+        below_threshold_missing_goal = json.dumps({
+            "provider": "bank-sim",
+            "connection_id": "conn-1",
+            "event_id": "ev-missing-below",
+            "topic": "balance",
+            "value": 100,
+            "previous": 100,
+            "significance": 10,
+            "trigger": "change",
+            "goal_id": "unknown-goal",
+        }).encode()
+        assert client.post(
+            "/v1/events/ingest",
+            headers=_signed_headers(issuer, "/v1/events/ingest", "events:ingest", below_threshold_missing_goal),
+            content=below_threshold_missing_goal,
         ).status_code == 404
 
         # Создаём цель владельца через подписанный API.
@@ -860,13 +877,19 @@ def test_events_ingest_goal_id_and_fail_closed_vs_configured_delegated_executor(
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db:
+                goal_task_status = db.execute(
+                    "SELECT status FROM scheduled_tasks WHERE task_id=%s", (task_id,)
+                ).fetchone()[0]
                 fc_status = db.execute(
                     "SELECT status FROM scheduled_tasks WHERE task_id=%s", (fc_task_id,)
                 ).fetchone()[0]
-                if fc_status == "failed":
+                if goal_task_status == "done" and fc_status == "failed":
                     break
             time.sleep(0.05)
+        assert goal_task_status == "done"
         assert fc_status == "failed"
+        with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db:
+            assert db.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NULL").fetchone()[0] == 0
 
     # 2. Настроенный _build_delegated_executor (шлюз + evidence + proof issuer) завершает отправку и сверку.
     text = {"type": "string"}
@@ -973,33 +996,150 @@ def test_events_ingest_goal_id_and_fail_closed_vs_configured_delegated_executor(
         evidence_factory=_Evidence,
         proof_issuer=_issue_proof,
     )
-    dispatch_id = str(uuid4())
-    dispatch = DelegatedDispatch(
-        client_id=_OWNER_PRIMARY,
-        operation_id=dispatch_id,
-        source_task="parent-ok",
-        source_fence=1,
-        goal_id="reserve",
-        plan_version=1,
-        entitlement_version=1,
-        grant_id=_GRANT_ID,
-        agent_id="bank",
-        action="payment",
-        amount="10.00",
-        currency="RUB",
+    with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db, db:
+        sched = Scheduler(db, cipher)
+        parent_row_ok = {"client_id": _OWNER_PRIMARY, "task_id": "parent-ok", "fence": 1}
+        plan_ok = Schedule(activity="replanning", grant_id=_GRANT_ID, agent_id="bank", action="payment")
+        proactive._enqueue_dispatch(
+            sched,
+            parent_row_ok,
+            plan_ok,
+            "reserve",
+            {"plan_version": 1, "version": 1, "alternatives": {"daily": "10.00"}, "measurement": {"currency": "RUB"}},
+        )
+        dispatch_id = db.execute(
+            "SELECT task_id FROM scheduled_tasks WHERE dedup_key='dispatch:parent-ok:1'"
+        ).fetchone()[0]
+
+    with closing(
+        Jobs(
+            str(state_path),
+            _offline_execute,
+            key_path=jobs_key_path,
+            enabled=False,
+            delegated_executor=configured_executor,
+        )
+    ) as jobs:
+        jobs.start()
+
+        # Первая попытка через Jobs._background_step(): execute -> ExternalUncertain -> перенос в queued для сверки.
+        with jobs._db:
+            claim1 = jobs._background_step()
+        assert isinstance(claim1, Jobs._DispatchClaim)
+        assert claim1.dispatch.operation_id == dispatch_id and claim1.fence == 1
+        jobs._deliver(claim1)
+        assert gateway.calls == [("execute", dispatch_id)]
+        assert len(gateway.effects) == 1
+        with jobs._db:
+            row1 = jobs._db.execute(
+                "SELECT status, fence, lease_owner, due_at FROM scheduled_tasks WHERE task_id=%s",
+                (dispatch_id,),
+            ).fetchone()
+            assert row1["status"] == "queued" and row1["fence"] == 1 and row1["lease_owner"] is None
+            ev1 = jobs._db.execute(
+                "SELECT payload FROM task_events WHERE client_id=%s AND event_id=%s",
+                (_OWNER_PRIMARY, f"dispatch:{dispatch_id}:1"),
+            ).fetchone()
+            assert Scheduler(jobs._db, cipher).read(
+                _OWNER_PRIMARY, "task_events", f"dispatch:{dispatch_id}:1", ev1["payload"]
+            ) == {"status": "reconciliation_required", "attempt": 1}
+
+            # Подвигаем due_at, чтобы _background_step() немедленно передоставил ту же задачу.
+            jobs._db.execute("UPDATE scheduled_tasks SET due_at=now() WHERE task_id=%s", (dispatch_id,))
+            claim2 = jobs._background_step()
+
+        assert isinstance(claim2, Jobs._DispatchClaim)
+        assert claim2.dispatch.operation_id == dispatch_id and claim2.fence == 2
+        jobs._deliver(claim2)
+        assert gateway.calls == [("execute", dispatch_id), ("get_status", dispatch_id)]
+        assert len(gateway.effects) == 1
+        with jobs._db:
+            row2 = jobs._db.execute(
+                "SELECT status, fence, lease_owner FROM scheduled_tasks WHERE task_id=%s",
+                (dispatch_id,),
+            ).fetchone()
+            assert row2["status"] == "done" and row2["fence"] == 2 and row2["lease_owner"] is None
+            assert jobs._db.execute(
+                "SELECT status FROM limit_reservations WHERE reservation_id=%s", (f"{dispatch_id}:0",)
+            ).fetchone()[0] == "committed"
+
+    # 3. Ограничение числа сверок: при бесконечном ExternalUncertain задача переходит в failed + requires_manual_review.
+    class _AlwaysUncertainGateway(_DelegatedGateway):
+        """Всегда отвечает ExternalUncertain на execute и get_status."""
+
+        def call(
+            self,
+            tool: ExternalToolV2,
+            *,
+            client_id: str,
+            arguments: dict[str, Any],
+            operation_id: str,
+            method: str = "execute",
+            confirmed: bool = False,
+            proof: DelegationProof | None = None,
+        ) -> WireResult:
+            self.calls.append((method, operation_id))
+            if method == "execute":
+                self.effects.add(operation_id)
+            raise ExternalUncertain("persistent provider timeout")
+
+    stuck_gateway = _AlwaysUncertainGateway()
+    stuck_executor = service._build_delegated_executor(
+        str(state_path),
+        gateway_factory=lambda: stuck_gateway,
+        evidence_factory=_Evidence,
+        proof_issuer=_issue_proof,
     )
+    with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db, db:
+        sched = Scheduler(db, cipher)
+        parent_row_stuck = {"client_id": _OWNER_PRIMARY, "task_id": "parent-stuck", "fence": 1}
+        plan_stuck = Schedule(activity="replanning", grant_id=_GRANT_ID, agent_id="bank", action="payment")
+        proactive._enqueue_dispatch(
+            sched,
+            parent_row_stuck,
+            plan_stuck,
+            "reserve",
+            {"plan_version": 1, "version": 1, "alternatives": {"daily": "10.00"}, "measurement": {"currency": "RUB"}},
+        )
+        stuck_id = db.execute(
+            "SELECT task_id FROM scheduled_tasks WHERE dedup_key='dispatch:parent-stuck:1'"
+        ).fetchone()[0]
 
-    # Первая попытка: execute -> ExternalUncertain -> безопасный отказ без ложного "done".
-    with pytest.raises(Exception):
-        configured_executor(dispatch)
-    assert gateway.calls == [("execute", dispatch_id)]
-    assert len(gateway.effects) == 1
+    with closing(
+        Jobs(
+            str(state_path),
+            _offline_execute,
+            key_path=jobs_key_path,
+            enabled=False,
+            delegated_executor=stuck_executor,
+        )
+    ) as jobs:
+        jobs.start()
+        for expected_fence in range(1, 5):
+            with jobs._db:
+                jobs._db.execute("UPDATE scheduled_tasks SET due_at=now() WHERE task_id=%s", (stuck_id,))
+                claim = jobs._background_step()
+            assert isinstance(claim, Jobs._DispatchClaim)
+            assert claim.dispatch.operation_id == stuck_id and claim.fence == expected_fence
+            jobs._deliver(claim)
 
-    # Повторная доставка (reconciliation): get_status -> operation_completed, без повторного execute.
-    configured_executor(dispatch)
-    assert gateway.calls == [("execute", dispatch_id), ("get_status", dispatch_id)]
-    assert len(gateway.effects) == 1
-    with closing(postgres.open_postgres(state_path, require_entitlements=True)) as db:
-        assert db.execute(
-            "SELECT status FROM limit_reservations WHERE reservation_id=%s", (f"{dispatch_id}:0",)
-        ).fetchone()[0] == "committed"
+        with jobs._db:
+            final_row = jobs._db.execute(
+                "SELECT status, fence FROM scheduled_tasks WHERE task_id=%s", (stuck_id,)
+            ).fetchone()
+            assert final_row["status"] == "failed" and final_row["fence"] == 4
+            final_ev = jobs._db.execute(
+                "SELECT payload FROM task_events WHERE client_id=%s AND event_id=%s",
+                (_OWNER_PRIMARY, f"dispatch:{stuck_id}:4"),
+            ).fetchone()
+            assert Scheduler(jobs._db, cipher).read(
+                _OWNER_PRIMARY, "task_events", f"dispatch:{stuck_id}:4", final_ev["payload"]
+            ) == {"status": "failed", "requires_manual_review": True}
+            assert jobs._background_step() is False
+        assert stuck_gateway.calls == [
+            ("execute", stuck_id),
+            ("get_status", stuck_id),
+            ("get_status", stuck_id),
+            ("get_status", stuck_id),
+        ]
+        assert len(stuck_gateway.effects) == 1

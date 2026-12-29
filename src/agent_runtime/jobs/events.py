@@ -63,6 +63,15 @@ def _key(*parts: str) -> str:
     return sha256(json.dumps(parts).encode()).hexdigest()
 
 
+def _normalize_event_payload(payload: dict) -> dict:
+    """Убирает отсутствующий goal_id для совместимости повторов со старыми событиями."""
+    if payload.get("goal_id") is None and "goal_id" in payload:
+        normalized = dict(payload)
+        normalized.pop("goal_id")
+        return normalized
+    return payload
+
+
 def publish(store: Scheduler, owner: str, signal: ProviderSignal | AgentSignal) -> dict:
     """Атомарно сохраняет событие, задачу и уведомление с дедупликацией по источнику."""
     if not store.db.in_transaction:
@@ -78,19 +87,19 @@ def publish(store: Scheduler, owner: str, signal: ProviderSignal | AgentSignal) 
     saved = db.execute(
         "SELECT task_id,payload FROM task_events WHERE client_id=%s AND event_id=%s", (owner, event)
     ).fetchone()
-    data = signal.model_dump()
+    data = _normalize_event_payload(signal.model_dump())
     if saved:
-        if store.read(owner, "task_events", event, saved["payload"]) != data:
+        if _normalize_event_payload(store.read(owner, "task_events", event, saved["payload"])) != data:
             raise ValueError
         return {"task_id": saved["task_id"], "accepted": True}
-    if not signal.significant():
-        return {"accepted": False}
     goal_id = signal.goal_id if isinstance(signal, ProviderSignal) else None
     if goal_id is not None:
         if not db.execute(
             "SELECT 1 FROM goals WHERE goal_id=%s AND client_id=%s", (goal_id, owner)
         ).fetchone():
             raise GoalNotFoundError("Цель не найдена.")
+    if not signal.significant():
+        return {"accepted": False}
     group = _key("stream", owner, *source, signal.topic) if signal.coalesce else event
     if goal_id is not None:
         plan = Schedule(
@@ -133,8 +142,9 @@ def publish(store: Scheduler, owner: str, signal: ProviderSignal | AgentSignal) 
         """INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)""",
         (owner, event, task, row["fence"] + int(requeued), store.seal(owner, "task_events", event, data)),
     )
-    db.execute(
-        """INSERT INTO outbox (client_id,dedup_key,event_id,available_at,payload) VALUES (%s,%s,%s,%s,%s)""",
-        (owner, event, event, now, store.seal(owner, "outbox", event, data)),
-    )
+    if plan.event is not None:
+        db.execute(
+            """INSERT INTO outbox (client_id,dedup_key,event_id,available_at,payload) VALUES (%s,%s,%s,%s,%s)""",
+            (owner, event, event, now, store.seal(owner, "outbox", event, data)),
+        )
     return {"task_id": task, "accepted": True}

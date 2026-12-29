@@ -31,6 +31,16 @@ from ..storage.activity import Activity
 from ..storage.entitlements import ClaimedJobContext, Consultation, finalize_consultation
 
 _INTERACTIVE_BURST = 8
+_MAX_DISPATCH_RECONCILIATION_ATTEMPTS = 3
+
+
+class DispatchReconciliationPending(Exception):
+    """Сигнализирует, что делегированная операция требует повторной сверки статуса."""
+
+    def __init__(self, *, requires_manual_review: bool = False) -> None:
+        """Различает допустимую автоматическую сверку и обязательный ручной разбор."""
+        super().__init__("dispatch_reconciliation_pending")
+        self.requires_manual_review = requires_manual_review
 
 
 def _is_advisory_delivery(job_status: str, payload: dict[str, Any] | None) -> bool:
@@ -730,14 +740,52 @@ class Jobs:
         if self._delegated_executor is None:
             return
         dispatch = claim.dispatch
+        reconciliation: DispatchReconciliationPending | None = None
         try:
             self._delegated_executor(dispatch)
             status = "done"
+        except DispatchReconciliationPending as error:
+            reconciliation = error
+            status = "failed"
         except Exception:
             # Не повторяет неоднозначную отправку по исключению обработчика.
             status = "failed"
         owner, task = dispatch.client_id, dispatch.operation_id
         with self._condition, self._db:
+            store = Scheduler(self._db, self._state_cipher)
+            if reconciliation is not None:
+                prior_attempts = self._db.execute(
+                    """SELECT count(*) FROM task_events
+                       WHERE client_id=%s AND task_id=%s AND starts_with(event_id,'dispatch:')""",
+                    (owner, task),
+                ).fetchone()[0]
+                if (
+                    not reconciliation.requires_manual_review
+                    and prior_attempts < _MAX_DISPATCH_RECONCILIATION_ATTEMPTS
+                ):
+                    attempt = prior_attempts + 1
+                    due = store.now() + timedelta(seconds=2**prior_attempts)
+                    changed = self._db.execute(
+                        """UPDATE scheduled_tasks
+                           SET status='queued', due_at=%s, lease_owner=NULL, lease_until=NULL
+                           WHERE client_id=%s AND task_id=%s AND fence=%s AND lease_owner=%s
+                           AND status='running' AND lease_until>clock_timestamp()""",
+                        (due, owner, task, claim.fence, claim.lease_owner),
+                    ).rowcount
+                    if changed != 1:
+                        return
+                    key = f"dispatch:{task}:{claim.fence}"
+                    payload = store.seal(
+                        owner, "task_events", key, {"status": "reconciliation_required", "attempt": attempt}
+                    )
+                    self._db.execute(
+                        "INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)",
+                        (owner, key, task, claim.fence, payload),
+                    )
+                    return
+                event_payload: dict[str, Any] = {"status": "failed", "requires_manual_review": True}
+            else:
+                event_payload = {"status": status}
             changed = self._db.execute(
                 """UPDATE scheduled_tasks SET status=%s, lease_owner=NULL, lease_until=NULL
                    WHERE client_id=%s AND task_id=%s AND fence=%s AND lease_owner=%s
@@ -746,9 +794,8 @@ class Jobs:
             ).rowcount
             if changed != 1:
                 return
-            store = Scheduler(self._db, self._state_cipher)
             key = f"dispatch:{task}:{claim.fence}"
-            payload = store.seal(owner, "task_events", key, {"status": status})
+            payload = store.seal(owner, "task_events", key, event_payload)
             self._db.execute(
                 "INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)",
                 (owner, key, task, claim.fence, payload),

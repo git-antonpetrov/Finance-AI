@@ -22,7 +22,7 @@ from ..agents.supervisor.policy import EvidenceSource, Leg, Operation
 from ..jobs.events import ProviderSignal, publish
 from ..jobs.proactive import DelegatedDispatch
 from ..jobs.scheduler import Scheduler
-from ..jobs.queue import JobError, Jobs
+from ..jobs.queue import DispatchReconciliationPending, JobError, Jobs
 from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyEngine, PrivacyError, PrivacyKeyError, PrivacyPrincipal, PrivacyScope, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
@@ -532,8 +532,12 @@ def _build_delegated_executor(
                 evidence=evidence,
                 issue_proof=proof_issuer,
             )
-        if result.get("status") != "operation_completed":
-            raise authority.AuthorityError("Делегированная операция не завершена.")
+        status = result.get("status")
+        if status == "operation_completed":
+            return
+        if status in ("operation_uncertain", "reconciliation_required", "pending"):
+            raise DispatchReconciliationPending()
+        raise authority.AuthorityError("Делегированная операция не завершена.")
 
     return execute_dispatch
 

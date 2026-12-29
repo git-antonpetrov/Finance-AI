@@ -328,3 +328,36 @@ def test_dispatch_checkpoint_atomicity_and_headroom(state, reserved: bool) -> No
         assert request.plan_version == result["plan_version"] == 1
         assert request.amount == "10.00" and request.goal_id == "reserve" and request.source_fence == 2
         assert request.operation_id == child["task_id"] and child["due_at"] == now
+
+
+def test_legacy_provider_event_replay_without_goal_id(state) -> None:
+    """Проверяет идемпотентный повтор старого события без ключа goal_id в task_events."""
+    from src.agent_runtime.jobs.events import _key
+
+    db, cipher = state
+    signal = ProviderSignal(
+        provider="bank",
+        connection_id="conn-legacy",
+        event_id="ev-legacy-1",
+        topic="balance",
+        value=42.5,
+    )
+    legacy_payload = signal.model_dump()
+    legacy_payload.pop("goal_id")
+    assert "goal_id" not in legacy_payload
+
+    with db:
+        store = Scheduler(db, cipher)
+        event = _key("alice", "provider", signal.provider, signal.connection_id, signal.event_id)
+        task_id = store.enqueue("alice", Schedule(event=event, activity="monitoring"), key="event:" + event)
+        db.execute(
+            "INSERT INTO task_events (client_id,event_id,task_id,fence,payload) VALUES (%s,%s,%s,%s,%s)",
+            ("alice", event, task_id, 0, store.seal("alice", "task_events", event, legacy_payload)),
+        )
+        # Идентичный повтор с goal_id=None обязан возвращать сохранённую квитанцию без 422.
+        assert publish(store, "alice", signal) == {"task_id": task_id, "accepted": True}
+        # Конфликт по goal_id или значению по-прежнему отклоняется.
+        with pytest.raises(ValueError):
+            publish(store, "alice", signal.model_copy(update={"goal_id": "reserve"}))
+        with pytest.raises(ValueError):
+            publish(store, "alice", signal.model_copy(update={"value": 43.0}))
