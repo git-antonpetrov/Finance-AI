@@ -128,6 +128,148 @@ def test_monitoring_permissions_and_snapshot(monkeypatch, tmp_path: Path) -> Non
         }
 
 
+def _core_report(
+    subgraphs: tuple[str, ...],
+    *,
+    checked_at: datetime | None = None,
+    **extra: object,
+) -> dict:
+    """Строит сериализуемый отчёт ядра для хранения в Redis под REPORT_KEY."""
+    now = checked_at or datetime.now(UTC)
+    started_at = now - timedelta(minutes=10)
+    routes = [
+        {"name": name, "processed": index + 1, "errors": 0, "average_ms": 12.5 + index}
+        for index, name in enumerate(subgraphs)
+    ]
+    return {
+        "started_at": started_at.isoformat(),
+        "checked_at": now.isoformat(),
+        "healthy": True,
+        "authorized_api": True,
+        "active_dialogs": 2,
+        "running": 1,
+        "queued": 0,
+        "processed": sum(item["processed"] for item in routes),
+        "errors": 0,
+        "average_ms": 15.0,
+        "subgraphs": routes,
+        **extra,
+    }
+
+
+@pytest.mark.parametrize("expected_subgraphs", [
+    ("rag", "bank", "invest", "digital", "analytics", "strategies"),
+    ("rag", "bank", "invest", "digital", "analytics"),
+])
+def test_monitoring_core_report_accepts_six_and_legacy_five_subgraphs(
+    monkeypatch,
+    tmp_path: Path,
+    expected_subgraphs: tuple[str, ...],
+) -> None:
+    """Принимает 6-подграфный отчёт с strategies и legacy-отчёт из 5 подграфов без пользовательских полей."""
+    from src.admin.servers.app.app import app
+    from src.admin.servers.app.routers import dashboard
+    from src.admin.servers.app.services.monitoring import snapshot
+    from src.admin.servers.shared.db.rag_schemas import REPORT_KEY
+
+    monkeypatch.setattr(snapshot, "_SNAPSHOT_PATH", tmp_path / "missing-snapshot.json")
+    monkeypatch.setattr(dashboard, "diagnostics", AsyncMock(return_value=([], [])))
+    redis_client = MagicMock()
+    payload = _core_report(expected_subgraphs)
+    redis_client.get.side_effect = lambda key: json.dumps(payload) if key == REPORT_KEY else None
+    monkeypatch.setattr(dashboard, "get_redis_blacklist", lambda: redis_client)
+
+    response = TestClient(app).get("/api/monitoring", headers=_headers("auditor"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    core = body["core"]
+    assert core is not None
+    assert [item["name"] for item in core["subgraphs"]] == list(expected_subgraphs)
+    assert set(core) == {
+        "started_at", "checked_at", "healthy", "authorized_api",
+        "active_dialogs", "running", "queued", "processed", "errors", "average_ms", "subgraphs",
+    }
+    forbidden = {
+        "owner", "client_id", "sub", "grants", "authority",
+        "quota", "free_quota", "entitlements", "events", "aggregates",
+    }
+    assert forbidden.isdisjoint(core)
+    assert all(forbidden.isdisjoint(item) for item in core["subgraphs"])
+    rag_check = next(item for item in body["checks"] if item["name"] == "RAG")
+    assert rag_check["status"] == "ok"
+    assert rag_check["checked_at"] == core["checked_at"]
+
+
+@pytest.mark.parametrize("case", [
+    "no_redis",
+    "missing_key",
+    "empty_str",
+    "empty_bytes",
+    "stale",
+    "future",
+    "corrupt_json",
+    "forbidden_owner_field",
+    "forbidden_quota_field",
+    "too_many_subgraphs",
+    "nan_average",
+    "redis_error",
+])
+def test_monitoring_core_report_degrades_safely(monkeypatch, tmp_path: Path, case: str) -> None:
+    """Безопасно переводит core в None и RAG check в unavailable при отсутствии, устаревании или сбое отчёта."""
+    from redis.exceptions import RedisError
+
+    from src.admin.servers.app.app import app
+    from src.admin.servers.app.routers import dashboard
+    from src.admin.servers.app.services.monitoring import snapshot
+    from src.admin.servers.shared.db.rag_schemas import REPORT_TTL
+    from src.common.wire.rag import REPORT_SUBGRAPHS
+
+    monkeypatch.setattr(snapshot, "_SNAPSHOT_PATH", tmp_path / "missing-snapshot.json")
+    monkeypatch.setattr(dashboard, "diagnostics", AsyncMock(return_value=([], [])))
+
+    if case == "no_redis":
+        monkeypatch.setattr(dashboard, "get_redis_blacklist", lambda: None)
+    else:
+        redis_client = MagicMock()
+        if case == "missing_key":
+            redis_client.get.return_value = None
+        elif case == "empty_str":
+            redis_client.get.return_value = ""
+        elif case == "empty_bytes":
+            redis_client.get.return_value = b""
+        elif case == "stale":
+            stale_at = datetime.now(UTC) - timedelta(seconds=REPORT_TTL + 1)
+            redis_client.get.return_value = json.dumps(_core_report(REPORT_SUBGRAPHS, checked_at=stale_at))
+        elif case == "future":
+            future_at = datetime.now(UTC) + timedelta(seconds=5)
+            redis_client.get.return_value = json.dumps(_core_report(REPORT_SUBGRAPHS, checked_at=future_at))
+        elif case == "corrupt_json":
+            redis_client.get.return_value = "{corrupt"
+        elif case == "forbidden_owner_field":
+            redis_client.get.return_value = json.dumps(_core_report(REPORT_SUBGRAPHS, owner="user-1", grants=[]))
+        elif case == "forbidden_quota_field":
+            redis_client.get.return_value = json.dumps(
+                _core_report(REPORT_SUBGRAPHS, quota={"remaining": 3}, entitlements={"tier": "Free"})
+            )
+        elif case == "too_many_subgraphs":
+            redis_client.get.return_value = json.dumps(_core_report((*REPORT_SUBGRAPHS, "extra")))
+        elif case == "nan_average":
+            raw = json.dumps(_core_report(REPORT_SUBGRAPHS)).replace("15.0", "NaN")
+            redis_client.get.return_value = raw
+        elif case == "redis_error":
+            redis_client.get.side_effect = RedisError("redis unavailable")
+        monkeypatch.setattr(dashboard, "get_redis_blacklist", lambda: redis_client)
+
+    response = TestClient(app).get("/api/monitoring", headers=_headers("auditor"))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["core"] is None
+    rag_check = next(item for item in body["checks"] if item["name"] == "RAG")
+    assert rag_check["status"] == "unavailable"
+    assert rag_check["checked_at"] is None
+
+
 def test_network_catalog_is_read_only_and_reloaded(monkeypatch, tmp_path: Path) -> None:
     """Перечитывает правку оператора без рестарта и сохраняет TCP при сбое справочника."""
     from src.admin.servers.app.app import app
