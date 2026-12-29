@@ -8,13 +8,13 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from src.common.wire.rag import SUBGRAPHS
+from src.common.wire.rag import REPORT_SUBGRAPHS
 
 from ..privacy.store import StateCipher
 from .entitlements import FREE_DAILY_LIMIT, EntitlementError, current_entitlements
 from .postgres import Connection, Row
 
-_AGENTS = (*SUBGRAPHS, "supervisor")
+_AGENTS = (*REPORT_SUBGRAPHS, "supervisor")
 _SAFE_REASONS = frozenset({
     "access_denied", "invalid_request", "privacy_rejected", "branch_unavailable",
     "consultation_quota_exhausted", "plan_limit", "model_error", "lease_expired",
@@ -77,7 +77,7 @@ class Activity:
         """Записывает безопасный итог в общей транзакции очереди и консультации."""
         self._append("terminal:" + task, task, {
             "kind": "terminal", "status": status, "reason": reason if reason in _SAFE_REASONS else status,
-            "agent": route if route in SUBGRAPHS else "supervisor",
+            "agent": route if route in REPORT_SUBGRAPHS else "supervisor",
         })
 
     def trace(self, task: str | None, level: str, reason: str, agent: str = "supervisor") -> None:
@@ -173,7 +173,7 @@ class Activity:
         return totals
 
     def free_quota(self) -> dict[str, Any] | None:
-        """Читает остаток Free с резервами и момент сброса в одной транзакции."""
+        """Читает расход, резерв, остаток Free и момент сброса в одной транзакции."""
         if not self.db.entitlements_available:
             return None
         with self._write_tx():
@@ -184,7 +184,26 @@ class Activity:
                 return None
             row = self.db.execute(
                 """WITH today AS (SELECT (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date AS d)
-                   SELECT COALESCE(reserved + consumed, 0), (d + 1)::timestamp AT TIME ZONE 'Europe/Moscow'
-                   FROM today LEFT JOIN consultation_counters ON quota_day=d AND client_id=%s""", (self.owner,),
+                   SELECT COALESCE(consumed, 0), COALESCE(reserved, 0),
+                          (d + 1)::timestamp AT TIME ZONE 'Europe/Moscow'
+                   FROM today LEFT JOIN consultation_counters ON quota_day=d AND client_id=%s""",
+                (self.owner,),
             ).fetchone()
-            return {"remaining": max(0, FREE_DAILY_LIMIT - row[0]), "reset_at": row[1].isoformat()}
+            consumed, reserved, reset_at = int(row[0]), int(row[1]), row[2]
+            return {
+                "consumed": consumed,
+                "reserved": reserved,
+                "remaining": max(0, FREE_DAILY_LIMIT - (consumed + reserved)),
+                "reset_at": reset_at.isoformat(),
+            }
+
+    def entitlement_summary(self) -> dict[str, Any] | None:
+        """Возвращает тариф и режимы владельца или None при недоступных либо просроченных настройках."""
+        if not self.db.entitlements_available:
+            return None
+        with self._write_tx():
+            try:
+                settings = current_entitlements(self.db, self.cipher, self.owner)
+            except EntitlementError:
+                return None
+        return {"tier": settings.tier, "modes": dict(settings.modes)}

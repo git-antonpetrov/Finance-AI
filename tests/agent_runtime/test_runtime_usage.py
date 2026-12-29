@@ -97,7 +97,11 @@ def test_signed_usage_restart(issuer, monkeypatch: pytest.MonkeyPatch) -> None:
         assert totals["calls"] == 5 and totals["unknown_cost"] == 2
         assert totals["input_tokens"] == 100 and totals["output_tokens"] == 25
         assert Decimal(totals["costs"]["USD"]) == Decimal("0.00009")
-        assert log.free_quota()["remaining"] == 1 and log.free_quota()["reset_at"]
+        quota = log.free_quota()
+        assert quota is not None
+        assert quota["consumed"] == 4 and quota["reserved"] == 0 and quota["remaining"] == 1
+        assert quota["reset_at"]
+        assert log.entitlement_summary() == {"tier": "Free", "modes": {}}
         for (payload,) in db.execute("SELECT payload FROM usage_records"):
             assert payload.startswith(b"PENC1\0") and b"gemini" not in payload
 
@@ -240,7 +244,10 @@ def test_autocommit_quota_and_nested_reservation(issuer) -> None:
     with closing(postgres.open_postgres(path)) as db:
         log = Activity(db, postgres.resolve_state_cipher(path), "alice")
         assert not db.in_transaction
-        assert log.free_quota()["remaining"] == 5
+        quota = log.free_quota()
+        assert quota is not None
+        assert (quota["consumed"], quota["reserved"], quota["remaining"]) == (0, 0, 5)
+        assert quota["reset_at"]
         assert not db.in_transaction
         with pytest.raises(RuntimeError, match="rollback"), db:
             assert log.reserve(None, "L2", "supervisor", _MAIN, 1)
@@ -341,3 +348,76 @@ def test_escaped_request_without_context(offline_sdk: SimpleNamespace, explicit:
             response_schema=vertex._default_route_schema(external=True),
         )
     provider.assert_not_called()
+
+
+def test_activity_strategies_quota_and_entitlement_summary(issuer) -> None:
+    """Проверяет учёт strategies, детализацию квоты Free и безопасную сводку тарифа."""
+    from src.common.wire.rag import REPORT_SUBGRAPHS
+
+    with TestClient(server._create_app()) as client:
+        _sync_entitlements(client, issuer, tier="Free", modes={"payment": "manual"})
+        thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
+        path = f"{_DIALOGS}/{thread}/messages"
+        body = json.dumps({"message": "Привет"}).encode()
+        sent = client.post(path, headers=_signed(issuer, path, "messages:send", body), content=body)
+        assert sent.status_code == 202
+        task_id = sent.json()["task_id"]
+        _result(client, issuer, task_id)
+
+    state_path = postgres.state_locator()
+    cipher = postgres.resolve_state_cipher(state_path)
+    with closing(postgres.open_postgres(state_path)) as db:
+        log = Activity(db, cipher, "alice")
+        with db:
+            call_id = log.reserve(None, "L2", "strategies", _MAIN, 10)
+            assert call_id is not None
+            log.finish(
+                None,
+                call_id,
+                "ok",
+                {"input_tokens": 30, "output_tokens": 12, "cost": "0.0005", "currency": "USD"},
+                cache_key="secret-cache-key",
+                label="other",
+            )
+            log.trace(None, "L2", "plan_abstained", agent="strategies")
+            db.execute("DELETE FROM usage_records WHERE client_id = 'alice' AND usage_id = %s", ("terminal:" + task_id,))
+            log.terminal(task_id, "answer", "answer", route="strategies")
+            db.execute(
+                """INSERT INTO consultation_counters (client_id, quota_day, reserved, consumed)
+                   VALUES ('alice', (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date, 1, 2)
+                   ON CONFLICT (client_id, quota_day) DO UPDATE SET reserved = 1, consumed = 2"""
+            )
+
+        events = log.history()
+        strategy_events = [event for event in events if event["agent"] == "strategies"]
+        assert {event["kind"] for event in strategy_events} == {"call", "trace", "terminal"}
+        assert "secret-cache-key" not in str(events)
+
+        aggregates = log.aggregates()
+        assert set(aggregates.keys()) == {*REPORT_SUBGRAPHS, "supervisor"}
+        assert aggregates["strategies"] == {
+            "calls": 1,
+            "unknown_cost": 0,
+            "costs": {"USD": "0.0005"},
+            "input_tokens": 30,
+            "output_tokens": 12,
+        }
+
+        quota = log.free_quota()
+        assert quota is not None
+        assert quota["consumed"] == 2
+        assert quota["reserved"] == 1
+        assert quota["remaining"] == 2
+        assert quota["reset_at"]
+        assert log.entitlement_summary() == {"tier": "Free", "modes": {"payment": "manual"}}
+
+        bob = Activity(db, cipher, "bob")
+        assert bob.free_quota() is None
+        assert bob.entitlement_summary() is None
+
+        with db:
+            db.execute("DELETE FROM schema_migrations WHERE version = 4")
+    with closing(postgres.open_postgres(state_path)) as db:
+        degraded = Activity(db, cipher, "alice")
+        assert degraded.free_quota() is None
+        assert degraded.entitlement_summary() is None

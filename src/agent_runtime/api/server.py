@@ -25,7 +25,7 @@ from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyError, PrivacyKeyError, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
 from .auth import Principal, RequestVerifier
-from ..storage import authority, goals, memory, postgres
+from ..storage import activity, authority, goals, memory, postgres
 from ..storage.entitlements import EntitlementError, Entitlements, save_trusted_entitlements
 from ..shared.models import validate_identifier
 from ..agents.supervisor.graph import MAX_MESSAGE_LENGTH
@@ -166,6 +166,23 @@ class AuthorityList(AuthorityRequest):
     def apply(self, store: authority.AuthorityStore) -> dict:
         """Возвращает полномочия и остановки владельца."""
         return {"records": store.records()}
+
+
+class ActivityList(StateRequest):
+    """Ограничивает размер выборки активности владельца без селектора клиента."""
+
+    limit: int = Field(default=100, ge=1, le=1000)
+
+    def execute(self, path: str, owner: str) -> dict:
+        """Возвращает события, агрегаты, квоту Free и сводку тарифа владельца."""
+        with closing(postgres.open_postgres(path, require_core=True)) as db:
+            log = activity.Activity(db, postgres.resolve_state_cipher(path), owner)
+            return {
+                "events": log.history(self.limit),
+                "aggregates": log.aggregates(self.limit),
+                "quota": log.free_quota(),
+                "entitlements": log.entitlement_summary(),
+            }
 
 
 class GoalList(StateRequest):
@@ -560,6 +577,7 @@ def _create_app(worker: GramineWorker | None = None) -> FastAPI:
     app.post("/v1/authority/revoke")(_state_endpoint("authority:revoke", RevokeGrant))
     app.post("/v1/authority/stop")(_state_endpoint("authority:stop", EmergencyStop))
     app.post("/v1/authority/list")(_state_endpoint("authority:read", AuthorityList))
+    app.post("/v1/activity/list")(_state_endpoint("activity:read", ActivityList))
     app.post("/v1/entitlements/sync")(_state_endpoint("entitlements:sync", EntitlementSync))
     app.post("/v1/goals/list")(_state_endpoint("goals:read", GoalList))
     app.post("/v1/goals/upsert")(_state_endpoint("goals:write", GoalUpsert))

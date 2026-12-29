@@ -289,6 +289,7 @@ _ROUTES = {
     "authority/revoke": "authority:revoke",
     "authority/stop": "authority:stop",
     "authority/list": "authority:read",
+    "activity/list": "activity:read",
     "entitlements/sync": "entitlements:sync",
     "goals/list": "goals:read",
     "goals/upsert": "goals:write",
@@ -708,3 +709,104 @@ def test_signed_event_and_schedules(issuer: Ed25519PrivateKey) -> None:
                 assert client.post(path, headers=headers, content=body).status_code == status
                 if status == 422:
                     assert client.post(path, headers=headers, content=body).status_code == 401
+
+
+def test_signed_activity_list_and_isolation(issuer: Ed25519PrivateKey) -> None:
+    """Проверяет подписанное чтение активности, изоляцию владельца и граничные отказы."""
+    from src.agent_runtime.storage import postgres
+    from src.agent_runtime.storage.activity import Activity
+    from src.common.wire.rag import REPORT_SUBGRAPHS
+
+    with TestClient(service._create_app()) as client:
+        _sync_entitlements(client, issuer, tier="Free", modes={"payment": "manual"})
+        thread = client.post(_DIALOGS, headers=_signed(issuer)).json()["thread_id"]
+        msg_path = f"{_DIALOGS}/{thread}/messages"
+        raw_query = "Секретный вопрос клиента про перевод"
+        msg_body = json.dumps({"message": raw_query}).encode()
+        sent = client.post(msg_path, headers=_signed(issuer, msg_path, "messages:send", msg_body), content=msg_body)
+        assert sent.status_code == 202
+        task_id = sent.json()["task_id"]
+        _result(client, issuer, task_id)
+
+        state_path = postgres.state_locator()
+        cipher = postgres.resolve_state_cipher(state_path)
+        with closing(postgres.open_postgres(state_path, require_core=True)) as db, db:
+            log = Activity(db, cipher, "alice")
+            call_id = log.reserve(None, "L2", "strategies", "vertex_ai/gemini-main", 10)
+            assert call_id is not None
+            log.finish(
+                None,
+                call_id,
+                "ok",
+                {"input_tokens": 15, "output_tokens": 7, "cost": "0.0002", "currency": "USD"},
+                cache_key="hidden-cache-key",
+                label="other",
+            )
+            db.execute("DELETE FROM usage_records WHERE client_id = 'alice' AND usage_id = %s", ("terminal:" + task_id,))
+            log.terminal(task_id, "answer", "answer", route="strategies")
+            db.execute(
+                """UPDATE consultation_counters SET reserved = 1
+                   WHERE client_id = 'alice' AND quota_day = (clock_timestamp() AT TIME ZONE 'Europe/Moscow')::date"""
+            )
+
+        alice = _post_state(client, issuer, "activity/list", {})
+        assert set(alice.keys()) == {"events", "aggregates", "quota", "entitlements"}
+        assert set(alice["aggregates"].keys()) == {*REPORT_SUBGRAPHS, "supervisor"}
+        assert alice["aggregates"]["strategies"] == {
+            "calls": 1,
+            "unknown_cost": 0,
+            "costs": {"USD": "0.0002"},
+            "input_tokens": 15,
+            "output_tokens": 7,
+        }
+        assert any(event["agent"] == "strategies" and event["kind"] == "terminal" for event in alice["events"])
+        assert alice["quota"]["consumed"] == 1
+        assert alice["quota"]["reserved"] == 1
+        assert alice["quota"]["remaining"] == 3
+        assert alice["quota"]["reset_at"]
+        assert alice["entitlements"] == {"tier": "Free", "modes": {"payment": "manual"}}
+        serialized = json.dumps(alice, ensure_ascii=False)
+        assert raw_query not in serialized and "hidden-cache-key" not in serialized
+
+        limited = _post_state(client, issuer, "activity/list", {"limit": 1})
+        assert len(limited["events"]) == 1
+
+        bob = _post_state(client, issuer, "activity/list", {}, sub="bob")
+        assert bob["events"] == []
+        assert all(group["calls"] == 0 for group in bob["aggregates"].values())
+        assert bob["quota"] is None
+        assert bob["entitlements"] is None
+
+        path = "/v1/activity/list"
+        scope = "activity:read"
+        # Неверная область доступа.
+        assert client.post(path, content=b"{}", headers=_signed(issuer, path, "goals:read", b"{}")).status_code == 403
+        # Подмена метода, пути и тела.
+        assert client.post(path, content=b"{}", headers=_signed(issuer, path, scope, b"{}", method="GET")).status_code == 401
+        assert client.post(path, content=b"{}", headers=_signed(issuer, "/v1/goals/list", scope, b"{}")).status_code == 401
+        assert client.post(path, content=b'{"limit":1}', headers=_signed(issuer, path, scope, b"{}")).status_code == 401
+        # Повтор одноразового токена.
+        once = _signed(issuer, path, scope, b"{}")
+        assert client.post(path, content=b"{}", headers=once).status_code == 200
+        assert client.post(path, content=b"{}", headers=once).status_code == 401
+        # Запрещённые поля и невалидный limit.
+        for bad in ({"owner_id": "alice"}, {"client_id": "alice"}, {"limit": 0}, {"limit": 1001}, {"limit": True}, {"limit": "10"}):
+            _post_state(client, issuer, "activity/list", bad, 422)
+        # Повторённый ключ JSON.
+        dup_body = b'{"limit":1,"limit":2}'
+        assert client.post(path, content=dup_body, headers=_signed(issuer, path, scope, dup_body)).status_code == 422
+        # Параметры URL и Content-Encoding.
+        headers = _signed(issuer, path, scope, b"{}")
+        assert client.post(path + "?x=1", content=b"{}", headers=headers).status_code == 400
+        assert client.post(path, content=b"{}", headers={**headers, "Content-Encoding": "gzip"}).status_code == 400
+        # Превышение лимита 65536 байт.
+        oversized = b"{}".ljust(65537)
+        assert client.post(path, content=oversized, headers=_signed(issuer, path, scope, oversized)).status_code == 413
+
+        with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+            db.execute("DELETE FROM schema_migrations WHERE version = 4")
+        degraded = _post_state(client, issuer, "activity/list", {})
+        assert degraded["quota"] is None and degraded["entitlements"] is None
+        with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+            db.execute("DELETE FROM schema_migrations WHERE version = 3")
+        _post_state(client, issuer, "activity/list", {}, 503)
