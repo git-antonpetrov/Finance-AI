@@ -315,7 +315,7 @@ class _UnavailableDatabase:
         yield
 
 
-def test_signed_structured_gap_persists_and_deduplicates(rag_system) -> None:
+def test_signed_structured_gap_persists_and_deduplicates(rag_system, monkeypatch) -> None:
     """Проверяет приём подписанного структурированного пробела, квитанцию и дедупликацию."""
     client, engine, models, cert, key, signer, _ = rag_system
     payload = {
@@ -325,6 +325,12 @@ def test_signed_structured_gap_persists_and_deduplicates(rag_system) -> None:
         "reason_code": "rag.empty",
     }
     body = json.dumps(payload).encode("utf-8")
+
+    driver_headers, _ = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
+    assert client.post(GAP_REQUEST_PATH, content=body, headers=driver_headers).status_code == 403
+
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
 
     headers_first, canonical_first = _authorized_headers(cert, key, "POST", GAP_REQUEST_PATH, body)
     first = client.post(GAP_REQUEST_PATH, content=body, headers=headers_first)
@@ -349,9 +355,11 @@ def test_signed_structured_gap_persists_and_deduplicates(rag_system) -> None:
         assert GAP_PROTOCOL_VERSION in record.justification_en
 
 
-def test_signed_structured_gap_rejects_invalid_extra_and_oversized(rag_system) -> None:
+def test_signed_structured_gap_rejects_invalid_extra_and_oversized(rag_system, monkeypatch) -> None:
     """Отклоняет неизвестные поля, сырые запросы, неверные значения перечислимых полей и тело > 512 Б."""
     client, engine, models, cert, key, _, _ = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
     valid = {
         "version": GAP_PROTOCOL_VERSION,
         "category": "tax_reporting",
@@ -397,6 +405,8 @@ def test_signed_structured_gap_returns_503_when_db_unavailable(rag_system, monke
     rag_server = import_module("src.admin.servers.rag.api.app")
     shared_db = import_module("src.admin.servers.shared.db.database")
     client, _, _, cert, key, _, _ = rag_system
+    monkeypatch.setenv("RAG_DRIVER_CERT_SHA256", "2" * 64)
+    monkeypatch.setenv("RAG_CLIENT_CERT_SHA256", cert.fingerprint(hashes.SHA256()).hex())
     monkeypatch.setitem(rag_server.app.dependency_overrides, shared_db.get_db, lambda: _UnavailableDatabase(error))
 
     body = json.dumps(

@@ -22,6 +22,11 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import httpx
 
 from src.common.wire.rag import (
+    GAP_CATEGORIES,
+    GAP_PROTOCOL_VERSION,
+    GAP_REASONS,
+    GAP_REQUEST_PATH,
+    GAP_SOURCES,
     REPORT_PATH,
     REPORT_SUBGRAPHS,
     REQUEST_PATH,
@@ -53,19 +58,13 @@ _CERT_ENV = "AGENT_RUNTIME_RAG_CLIENT_CERT"
 _KEY_ENV = "AGENT_RUNTIME_RAG_CLIENT_KEY"
 _SERVER_CERT_ENV = "AGENT_RUNTIME_RAG_SERVER_CERT"
 _MAX_REPORT_BYTES = 4096
+_MAX_GAP_BYTES = 512
 _TIMEOUT = httpx.Timeout(10.0, connect=3.0)
 _SEARCH_ERROR = "Сервис поиска не вернул пригодный результат."
 _LEGACY_SUBGRAPHS = frozenset(SUBGRAPHS)
 _GAP_TABLE = "knowledge.pending_gaps"
 
-NON_LAW_GAP_CATEGORIES: tuple[str, ...] = (
-    "banking_tariff",
-    "investment_instrument",
-    "digital_ruble_rules",
-    "tax_reporting",
-    "macro_rates",
-    "general_finance",
-)
+NON_LAW_GAP_CATEGORIES: tuple[str, ...] = GAP_CATEGORIES
 _CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("digital_ruble_rules", ("цифров", "смарт-контракт", "кошел", "эскроу")),
     ("investment_instrument", ("облигац", "акци", "брокер", "купон", "дивиденд", "иис", "вклад", "инвест")),
@@ -394,8 +393,35 @@ class RagReportingClient:
             gap_store=get_default_gap_store(),
         )
 
+    def report_knowledge_gap(
+        self,
+        category: str,
+        *,
+        source: str = "knowledge",
+        reason_code: str = "rag.empty",
+    ) -> None:
+        """Отправляет строго ограниченный структурированный сигнал о пробеле знаний без сырого текста."""
+        if not isinstance(category, str) or category not in GAP_CATEGORIES:
+            raise ValueError("Недопустимая категория пробела знаний.")
+        if not isinstance(source, str) or source not in GAP_SOURCES:
+            raise ValueError("Недопустимый источник пробела знаний.")
+        if not isinstance(reason_code, str) or reason_code not in GAP_REASONS:
+            raise ValueError("Недопустимый код причины пробела знаний.")
+        content = json.dumps(
+            {
+                "version": GAP_PROTOCOL_VERSION,
+                "category": category,
+                "source": source,
+                "reason_code": reason_code,
+            },
+            allow_nan=False,
+        ).encode("utf-8")
+        if len(content) > _MAX_GAP_BYTES:
+            raise ValueError("Размер заявки о пробеле знаний превышает 512 байт.")
+        self._request("POST", GAP_REQUEST_PATH, content, "application/json", 1024)
+
     def suggest_topic(self, query: str) -> None:
-        """Передаёт только известный номер закона из ``TOPICS``, а ненормативные пробелы сохраняет локально."""
+        """Передаёт известный номер закона из ``TOPICS`` или структурированный пробел без сырого текста."""
         topic = match_fixed_topic(query)
         if topic is not None:
             try:
@@ -405,7 +431,16 @@ class RagReportingClient:
                 pass
             return
         if self._gap_store is not None:
-            self._gap_store.record_gap(query, domain="knowledge", reason_code="rag.empty")
+            recorded = self._gap_store.record_gap(query, domain="knowledge", reason_code="rag.empty")
+            if not recorded.get("deduplicated", False):
+                try:
+                    self.report_knowledge_gap(
+                        recorded["category"],
+                        source="knowledge",
+                        reason_code="rag.empty",
+                    )
+                except RagSearchError:
+                    pass
 
     def report(self, metrics: Mapping[str, Any]) -> None:
         """Отправляет агрегаты шести подграфов и отклоняет превышение лимита до подписи."""
