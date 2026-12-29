@@ -1,112 +1,113 @@
-"""????????? ???????? user-server ? ????? fail-closed ?????? T3."""
-from __future__ import annotations
-from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
-from .identity import DeviceIdentity, IdentityError, login_identifier, validate_consent
-from .sessions import SessionError, authenticate_access, create_session, rotate_refresh, password_hash, verify_password
-from .storage import Profile, UserStore
-from .settings import Settings
-from datetime import UTC, datetime
-from uuid import UUID, uuid4
+"""Обрабатывает запросы профиля и сессий из отдельного сокета мобильного шлюза."""
 
-class RegisterRequest(BaseModel):
-    """??????? ?????? ???????????."""
+from base64 import b64decode
+import re
+from typing import TypeVar
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .identity import IdentityError, verify_device_certificate
+
+
+class Credentials(BaseModel):
+    """Описывает закрытый набор полей для входа."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
     login: str = Field(min_length=1, max_length=320)
     password: str = Field(min_length=12, max_length=512)
+
+
+class Registration(Credentials):
+    """Принимает явное согласие и необязательные данные профиля."""
+
     consent: bool
-    profile: dict[str, object] = Field(default_factory=dict)
+    profile: dict[str, str] = Field(default_factory=dict, max_length=32)
 
-class LoginRequest(BaseModel):
-    """??????? ?????? ?????."""
+
+class Refresh(BaseModel):
+    """Проверяет формат одноразового токена обновления."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
-    login: str = Field(min_length=1, max_length=320)
-    password: str = Field(min_length=12, max_length=512)
+    refresh_token: str = Field(pattern=r"^[a-zA-Z0-9_-]{64}$")
 
-class RefreshRequest(BaseModel):
-    """?????? ??????? refresh-??????."""
-    model_config = ConfigDict(extra="forbid", strict=True)
-    refresh_token: str = Field(min_length=20, max_length=256)
 
-class T3AuthorityPending(RuntimeError):
-    """????????? ?????????? ??????? ?? T3."""
+def device_fingerprint(request: Request) -> bytes:
+    """Проверяет один сертификат, переданный шлюзом через закрытый сокет."""
+    values = request.headers.getlist("x-client-cert-der")
+    if len(values) != 1 or len(values[0]) > 44000:
+        raise IdentityError("missing device")
+    try:
+        der = b64decode(values[0], validate=True)
+    except ValueError as exc:
+        raise IdentityError("invalid DER") from exc
+    return verify_device_certificate(der, request.app.state.root)
 
-def build_mobile_router(store: UserStore, settings: Settings, identity: DeviceIdentity | None = None) -> APIRouter:
-    """??????? ????????, ??????????? ? ?????? ???????????? ???????????."""
-    router = APIRouter(prefix="/user/v1")
 
-    def current(authorization: str | None = Header(default=None)):
-        """????????? access bearer ? ??? device binding."""
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(401, "missing bearer token")
-        try:
-            return authenticate_access(store, authorization[7:].strip())
-        except SessionError as exc:
-            raise HTTPException(401, str(exc)) from exc
+def bearer(request: Request) -> str:
+    """Требует один заголовок авторизации с непрозрачным токеном."""
+    values = request.headers.getlist("authorization")
+    if len(values) != 1 or not re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", values[0], re.ASCII | re.IGNORECASE):
+        raise IdentityError("missing token")
+    return values[0][7:]
 
-    @router.post("/register")
-    def register(request: RegisterRequest):
-        """???????????? ?????? ??????? ??????????? ??????????."""
-        if identity is None:
-            raise HTTPException(503, "device identity is unavailable")
-        try:
-            validate_consent(request.consent)
-            login_hash = login_identifier(request.login)
-            salt, hashed = password_hash(request.password)
-        except (IdentityError, SessionError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-        with store.lock:
-            device = store.device_for(identity.fingerprint)
-            if device is None or device.revoked_at is not None:
-                raise HTTPException(403, "device is not enrolled")
-            if device.subject is not None:
-                raise HTTPException(409, "device is already registered")
-            if any(p.login_hash == login_hash for p in store.profiles.values()):
-                raise HTTPException(409, "login already exists")
-            subject = identity.subject
-            store.profiles[subject] = Profile(subject, login_hash, salt, hashed, request.profile, datetime.now(UTC))
-            device.subject = subject
-        return create_session(store, identity.subject, identity.fingerprint, settings)
 
-    @router.post("/login")
-    def login(request: LoginRequest):
-        """????????? ???? ????????? ?? ??? ??????????? ??????????."""
-        login_hash = login_identifier(request.login)
-        with store.lock:
-            profile = next((p for p in store.profiles.values() if p.login_hash == login_hash), None)
-            device = store.device_for(identity.fingerprint) if identity else None
-            if profile is None or device is None or device.subject != profile.subject or device.revoked_at:
-                raise HTTPException(401, "invalid credentials")
-            if not verify_password(request.password, profile.password_salt, profile.password_hash):
-                raise HTTPException(401, "invalid credentials")
-            return create_session(store, profile.subject, device.fingerprint, settings)
+async def current_subject(request: Request) -> UUID:
+    """Возвращает владельца актуальной сессии для пользовательских операций."""
+    return await request.app.state.sessions.authenticate(device_fingerprint(request), bearer(request))
 
-    @router.post("/refresh")
-    def refresh(request: RefreshRequest):
-        """???????? refresh ?????? ??? ????????? ????."""
-        try:
-            return rotate_refresh(store, request.refresh_token, settings)
-        except SessionError as exc:
-            raise HTTPException(401, str(exc)) from exc
 
-    @router.get("/profile")
-    def profile(session=Depends(current)):
-        """?????????? ??????? ?????? ????????? ????????? ??????."""
-        row = store.profiles.get(session.subject)
-        if row is None:
-            raise HTTPException(404, "profile not found")
-        return {"subject": str(row.subject), "profile": row.profile}
+T = TypeVar("T", bound=BaseModel)
 
-    @router.post("/logout")
-    def logout(session=Depends(current)):
-        """???????? ??????? ??????."""
-        with store.lock:
-            session.revoked_at = datetime.now(UTC)
-        return {"logged_out": True}
 
-    @router.post("/authority/{operation}")
-    def authority(operation: str, session=Depends(current)):
-        """????????? ??????? ?????????? ????????? ?? T3."""
-        raise HTTPException(503, "authority is unavailable until T3")
+def _parse(request: Request, model: type[T]) -> T:
+    """Разбирает JSON с запретом лишних полей без отражения секретов в ответе."""
+    try:
+        return model.model_validate(request.state.payload)
+    except ValidationError as exc:
+        raise HTTPException(422, "invalid request") from exc
 
-    return router
+
+router = APIRouter(prefix="/user/v1")
+
+
+@router.post("/register", status_code=201)
+async def register(request: Request) -> dict[str, str]:
+    """Регистрирует нового владельца на одобренном устройстве."""
+    identity = device_fingerprint(request)
+    details = _parse(request, Registration)
+    if not details.consent:
+        raise HTTPException(422, "consent required")
+    return await request.app.state.sessions.register(identity, details.login, details.password, details.profile)
+
+
+@router.post("/login")
+async def login(request: Request) -> dict[str, str]:
+    """Проверяет пароль и соответствие устройства владельцу."""
+    identity = device_fingerprint(request)
+    details = _parse(request, Credentials)
+    return await request.app.state.sessions.login(identity, details.login, details.password)
+
+
+@router.post("/refresh")
+async def refresh(request: Request) -> dict[str, str]:
+    """Обновляет сессию только с исходного устройства."""
+    identity = device_fingerprint(request)
+    return await request.app.state.sessions.rotate(identity, _parse(request, Refresh).refresh_token)
+
+
+@router.get("/profile")
+async def profile(request: Request) -> dict:
+    """Возвращает расшифрованный профиль текущего владельца."""
+    subject = await current_subject(request)
+    store = request.app.state.user_store
+    encrypted = await store.pool.fetchval("SELECT profile_ciphertext FROM profiles WHERE subject=$1", subject)
+    return {"subject": str(subject), "profile": store.unseal(encrypted, b"profile:" + subject.bytes)}
+
+
+@router.post("/logout")
+async def logout(request: Request) -> dict[str, bool]:
+    """Закрывает текущую сессию вместе с токеном обновления."""
+    await request.app.state.sessions.authenticate(device_fingerprint(request), bearer(request), logout=True)
+    return {"logged_out": True}

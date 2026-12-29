@@ -1,72 +1,93 @@
-"""????????? user-server ? ?????????? ?????????? ? ?????? ??? ?????????? ???????."""
-from __future__ import annotations
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from threading import RLock
+"""Управляет пулом PostgreSQL, привязками устройств и зашифрованным состоянием."""
+
+import json
+import secrets
+import ssl
 from uuid import UUID
 
-@dataclass
-class Profile:
-    """??????? ????????? ? ??? ????????? ????????."""
-    subject: UUID
-    login_hash: bytes
-    password_salt: bytes
-    password_hash: bytes
-    profile: dict
-    created_at: datetime
+import asyncpg
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-@dataclass
-class Device:
-    """??????-??????????? ??????????."""
-    fingerprint: bytes
-    subject: UUID | None = None
-    revoked_at: datetime | None = None
+from .identity import IdentityError
+from .settings import Settings
 
-@dataclass
-class Session:
-    """????????? access ? refresh ??????."""
-    access_hash: bytes
-    refresh_hash: bytes
-    subject: UUID
-    fingerprint: bytes
-    access_expires_at: datetime
-    refresh_expires_at: datetime
-    revoked_at: datetime | None = None
+
+class Throttled(Exception):
+    """Указывает на превышение числа попыток входа."""
+
+
+async def open_pool(settings: Settings) -> asyncpg.Pool:
+    """Подключается только к базе пользователей с проверкой имени и цепочки TLS."""
+    context = ssl.create_default_context(cafile=str(settings.ca_file))
+    return await asyncpg.create_pool(
+        host="postgres-db", port=5432, database="user_db", user="user_app", password=settings.password,
+        ssl=context, min_size=1, max_size=12, timeout=5, command_timeout=10,
+    )
+
 
 class UserStore:
-    """????????????? ??????????? ????????? ????????, ????????? ? ??????."""
-    def __init__(self) -> None:
-        """?????????????? ?????? ?????????."""
-        self.lock = RLock()
-        self.profiles: dict[UUID, Profile] = {}
-        self.devices: dict[bytes, Device] = {}
-        self.sessions: dict[bytes, Session] = {}
-        self.refresh: dict[bytes, Session] = {}
-        self.throttles: dict[str, tuple[int, float]] = {}
+    """Хранит общее состояние владельцев в схеме user_service."""
 
-    def enroll_device(self, fingerprint: bytes, subject: UUID | None = None) -> Device:
-        """????????? fingerprint ?????? ? ????????? ???????? ?????????."""
-        with self.lock:
-            old = self.devices.get(fingerprint)
-            if old and old.subject != subject:
-                raise ValueError("device fingerprint already enrolled")
-            d = old or Device(fingerprint, subject)
-            d.subject = subject
-            d.revoked_at = None
-            self.devices[fingerprint] = d
-            return d
+    def __init__(self, pool: asyncpg.Pool, settings: Settings) -> None:
+        """Связывает пул и ключ с одним экземпляром сервиса."""
+        self.pool = pool
+        self.settings = settings
+        self._cipher = AESGCM(settings.state_key)
 
-    def revoke_device(self, fingerprint: bytes) -> None:
-        """???????? ???????? ?????????? ? ??? ??? ??????."""
-        with self.lock:
-            d = self.devices.get(fingerprint)
-            if d is None:
-                return
-            d.revoked_at = datetime.now(UTC)
-            for session in self.sessions.values():
-                if session.fingerprint == fingerprint:
-                    session.revoked_at = d.revoked_at
+    def seal(self, value: dict, context: bytes) -> bytes:
+        """Шифрует JSON с привязкой к назначению и субъекту."""
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        nonce = secrets.token_bytes(12)
+        return nonce + self._cipher.encrypt(nonce, raw, context)
 
-    def device_for(self, fingerprint: bytes) -> Device | None:
-        """?????????? ?????????? ?? fingerprint."""
-        return self.devices.get(fingerprint)
+    def unseal(self, data: bytes, context: bytes) -> dict:
+        """Проверяет подлинность и привязку до разбора JSON."""
+        return json.loads(self._cipher.decrypt(data[:12], data[12:], context))
+
+    async def enroll_device(self, fingerprint: bytes, subject: UUID | None = None) -> None:
+        """Регистрирует устройство по решению оператора без отмены отзыва и смены владельца."""
+        async with self.pool.acquire() as db, db.transaction():
+            await db.execute(
+                "INSERT INTO devices(fingerprint, subject) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                fingerprint, subject,
+            )
+            if await lock_device(db, fingerprint) != subject:
+                raise IdentityError("device ownership conflict")
+
+    async def revoke_device(self, fingerprint: bytes) -> None:
+        """Атомарно отзывает устройство и закрывает все его сессии."""
+        async with self.pool.acquire() as db, db.transaction():
+            await db.execute(
+                "UPDATE devices SET revoked_at=now() WHERE fingerprint=$1 AND revoked_at IS NULL", fingerprint
+            )
+            await db.execute(
+                "UPDATE sessions SET revoked_at=now() WHERE fingerprint=$1 AND revoked_at IS NULL", fingerprint
+            )
+
+    async def count_attempt(self, fingerprint: bytes) -> None:
+        """Фиксирует попытку до проверки пароля в отдельной транзакции на пять минут."""
+        async with self.pool.acquire() as db, db.transaction():
+            await lock_device(db, fingerprint)
+            attempts = await db.fetchval(
+                """INSERT INTO throttles(bucket_hash, attempts, expires_at)
+                   VALUES ($1, 1, now() + interval '5 minutes')
+                   ON CONFLICT (bucket_hash) DO UPDATE SET
+                       attempts = CASE WHEN throttles.expires_at <= now() THEN 1
+                                       ELSE LEAST(throttles.attempts + 1, 11) END,
+                       expires_at = CASE WHEN throttles.expires_at <= now() THEN excluded.expires_at
+                                         ELSE throttles.expires_at END
+                   RETURNING attempts""",
+                fingerprint,
+            )
+        if attempts > 10:
+            raise Throttled
+
+
+async def lock_device(db: asyncpg.Connection, fingerprint: bytes) -> UUID | None:
+    """Блокирует устройство перед сессией и возвращает привязку или отказ."""
+    row = await db.fetchrow(
+        "SELECT subject FROM devices WHERE fingerprint=$1 AND revoked_at IS NULL FOR UPDATE", fingerprint
+    )
+    if row is None:
+        raise IdentityError("device not enrolled")
+    return row["subject"]

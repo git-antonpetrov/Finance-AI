@@ -1,67 +1,71 @@
-"""????????????? ????????? ?? mTLS-??????????? ? DTO ???????????."""
-from __future__ import annotations
-from dataclasses import dataclass
-from datetime import UTC, datetime
+"""Проверяет сертификат устройства независимо от пограничного сервиса."""
+
+from datetime import UTC, datetime, timedelta
 import hashlib
 import re
 from uuid import UUID
 
-try:
-    from cryptography import x509
-    from cryptography.hazmat.backends import default_backend
-    from cryptography.hazmat.primitives import hashes
-except ImportError:  # pragma: no cover
-    x509 = None
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-@dataclass(frozen=True)
-class DeviceIdentity:
-    """??????????? ???????????? ??????????."""
-    subject: UUID
-    fingerprint: bytes
-    der: bytes
-    common_name: str
 
 class IdentityError(ValueError):
-    """?????????? ??? DTO ?? ?????? ????????."""
+    """Обозначает отказ в проверке учётных данных."""
 
-def verify_device_certificate(der: bytes, *, now: datetime | None = None) -> DeviceIdentity:
-    """????????? DER-??????? user_device ? ?????????? ?????????? fingerprint."""
-    if not der or len(der) > 32 * 1024 or x509 is None:
-        raise IdentityError("invalid device certificate")
-    try:
-        cert = x509.load_der_x509_certificate(der, default_backend())
-    except Exception as exc:
-        raise IdentityError("invalid DER certificate") from exc
+
+def verify_device_certificate(der: bytes, root: x509.Certificate, *, now: datetime | None = None) -> bytes:
+    """Сверяет подпись, профиль и срок действия листа и возвращает его SHA-256."""
     current = now or datetime.now(UTC)
-    if cert.not_valid_before_utc > current or cert.not_valid_after_utc <= current:
-        raise IdentityError("device certificate is outside validity")
-    attrs = {a.oid: a.value for a in cert.subject}
-    if attrs.get(x509.NameOID.ORGANIZATIONAL_UNIT_NAME) != "user_device":
-        raise IdentityError("invalid device certificate profile")
+    if not 0 < len(der) <= 32768:
+        raise IdentityError("invalid device")
     try:
-        subject = UUID(attrs[x509.NameOID.COMMON_NAME])
-    except (KeyError, ValueError) as exc:
-        raise IdentityError("invalid device subject") from exc
-    try:
-        usages = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-        if x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in usages:
-            raise IdentityError("client authentication usage is required")
-    except x509.extensions.ExtensionNotFound as exc:
-        raise IdentityError("client authentication usage is required") from exc
-    return DeviceIdentity(subject, cert.fingerprint(hashes.SHA256()), der, str(subject))
+        leaf = x509.load_der_x509_certificate(der)
+        leaf.verify_directly_issued_by(root)
+        cn, = leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        name = x509.Name([
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Platform"),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "user_device"),
+            cn,
+        ])
+        key = leaf.public_key()
+        expected_usage = x509.KeyUsage(True, False, False, False, False, False, False, False, False)
+        extensions = leaf.extensions
+        if (
+            not root.not_valid_before_utc <= current < root.not_valid_after_utc
+            or not leaf.not_valid_before_utc <= current < leaf.not_valid_after_utc <= root.not_valid_after_utc
+            or leaf.not_valid_after_utc - leaf.not_valid_before_utc > timedelta(days=90)
+            or leaf.subject != name
+            or not re.fullmatch(r"user-[0-9a-f-]{36}", cn.value)
+            or UUID(cn.value[5:]).version != 4
+            or str(UUID(cn.value[5:])) != cn.value[5:]
+            or not isinstance(key, rsa.RSAPublicKey)
+            or not 2048 <= key.key_size <= 4096
+            or key.public_numbers().e != 65537
+            or not isinstance(leaf.signature_hash_algorithm, hashes.SHA256)
+            or extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+            or extensions.get_extension_for_class(x509.KeyUsage).value != expected_usage
+            or list(extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+            != [ExtendedKeyUsageOID.CLIENT_AUTH]
+            or any(ext.critical and not isinstance(ext.value, (x509.BasicConstraints, x509.KeyUsage))
+                   for ext in extensions)
+        ):
+            raise IdentityError("invalid profile")
+    except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm, x509.ExtensionNotFound,
+            x509.DuplicateExtension) as exc:
+        raise IdentityError("invalid device") from exc
+    return leaf.fingerprint(hashes.SHA256())
+
 
 def login_identifier(value: str) -> bytes:
-    """???????????? ????? ? ?????????? ??????????? SHA-256 ?????????????."""
+    """Нормализует логин перед вычислением поискового хеша."""
     normalized = value.strip().casefold()
-    if not 1 <= len(normalized) <= 320 or "\x00" in normalized:
+    if not 1 <= len(normalized) <= 320 or not normalized.isprintable():
         raise IdentityError("invalid login")
-    return hashlib.sha256(normalized.encode("utf-8")).digest()
-
-def validate_consent(value: object) -> bool:
-    """????????? ?????? ????????? bool, ??? ????????? ??????????."""
-    if type(value) is not bool:
-        raise IdentityError("consent must be boolean")
-    return value
+    return hashlib.sha256(normalized.encode()).digest()
 
 
 
