@@ -155,7 +155,7 @@ def test_storage_services_and_application_roles() -> None:
     assert retired.isdisjoint(services)
     assert "simulation_net" not in compose["networks"]
     postgres = services["postgres-db"]
-    assert postgres["networks"] == ["data_net", "runtime_pg_net"]
+    assert postgres["networks"] == ["data_net", "runtime_pg_net", "user_pg_net"]
     assert postgres["environment"]["POSTGRES_DB"] == "admin_db"
     assert "./src/agent_runtime/storage/migrations:/runtime-migrations:ro" in postgres["volumes"]
     assert any((root / "src/agent_runtime/storage/migrations").glob("*.sql"))
@@ -555,7 +555,7 @@ def test_vector_worker_does_not_receive_proxy_secret():
     for name, secret in (("app", "PROXY_APP_SECRET"), ("rag", "PROXY_RAG_SECRET")):
         for service in (f"caddy-{name}", "app-server" if name == "app" else "rag-api"):
             env = services[service]["environment"]
-            assert {item.split("=")[0] for item in env if item.startswith("PROXY_")} == {secret}
+            assert {item.split("=")[0] for item in env if item.startswith("PROXY_")} == ({secret, "PROXY_USER_SECRET"} if service == "caddy-app" else {secret})
     assert "rag_api_certs:/certs:ro" in services["rag-api"]["volumes"]
     admin_env = services["app-server"]["environment"]
     assert any("PROXY_APP_SECRET" in item for item in admin_env)
@@ -643,6 +643,8 @@ def test_agent_runtime_service_isolation_environment_and_db_sentinel():
     assert runtime["volumes"] == [
         "agent_runtime_data:/legacy-state:ro",
         "agent_runtime_socket:/app/run",
+        "user_issue_socket:/app/user-issue:ro",
+        "user_check_socket:/app/user-check:ro",
         "agent_runtime_jobs_key:/app/jobs-key",
         "connector_api_socket:/app/connectors/api:ro",
         "connector_mcp_socket:/app/connectors/mcp:ro",
@@ -887,3 +889,4 @@ def test_app_server_and_vector_worker_hardening_and_minio_least_privilege() -> N
     assert "mc admin policy create storage vector-worker /vector-policy.json" in setup_text
     assert "mc admin user add storage vector-worker" in setup_text
     assert "mc admin policy attach storage vector-worker --user vector-worker" in setup_text
+
