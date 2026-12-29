@@ -1,4 +1,4 @@
-"""Запускает закрытый API идентификации на сокете мобильного шлюза."""
+"""Ð—Ð°Ð¿ÑƒÑÐºÐ°ÐµÑ‚ Ð·Ð°ÐºÑ€Ñ‹Ñ‚Ñ‹Ð¹ API Ð¸Ð´ÐµÐ½Ñ‚Ð¸Ñ„Ð¸ÐºÐ°Ñ†Ð¸Ð¸ Ð½Ð° ÑÐ¾ÐºÐµÑ‚Ðµ Ð¼Ð¾Ð±Ð¸Ð»ÑŒÐ½Ð¾Ð³Ð¾ ÑˆÐ»ÑŽÐ·Ð°."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -18,7 +18,7 @@ from .storage import Throttled, UserStore
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict:
-    """Отклоняет повторы полей на любом уровне вложенности."""
+    """ÐžÑ‚ÐºÐ»Ð¾Ð½ÑÐµÑ‚ Ð¿Ð¾Ð²Ñ‚Ð¾Ñ€Ñ‹ Ð¿Ð¾Ð»ÐµÐ¹ Ð½Ð° Ð»ÑŽÐ±Ð¾Ð¼ ÑƒÑ€Ð¾Ð²Ð½Ðµ Ð²Ð»Ð¾Ð¶ÐµÐ½Ð½Ð¾ÑÑ‚Ð¸."""
     result = dict(pairs)
     if len(result) != len(pairs):
         raise ValueError("duplicate field")
@@ -26,7 +26,7 @@ def _unique(pairs: list[tuple[str, object]]) -> dict:
 
 
 async def _bounded_request(request: Request, limit: int) -> None:
-    """Проверяет границы сообщения и сохраняет точные байты для подписи."""
+    """ÐŸÑ€Ð¾Ð²ÐµÑ€ÑÐµÑ‚ Ð³Ñ€Ð°Ð½Ð¸Ñ†Ñ‹ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ñ Ð¸ ÑÐ¾Ñ…Ñ€Ð°Ð½ÑÐµÑ‚ Ñ‚Ð¾Ñ‡Ð½Ñ‹Ðµ Ð±Ð°Ð¹Ñ‚Ñ‹ Ð´Ð»Ñ Ð¿Ð¾Ð´Ð¿Ð¸ÑÐ¸."""
     if (
         request.scope["query_string"] or request.headers.get("content-encoding")
         or request.scope.get("raw_path") != request.scope["path"].encode()
@@ -65,12 +65,12 @@ async def _bounded_request(request: Request, limit: int) -> None:
     request.state.payload = data
 
 
-def create_app(*, settings: Settings | None = None) -> FastAPI:
-    """Создаёт приложение без публичной схемы и без подключения до старта."""
+def create_app(*, settings: Settings | None = None, store: UserStore | None = None) -> FastAPI:
+    """Ð¡Ð¾Ð·Ð´Ð°Ñ‘Ñ‚ Ð¿Ñ€Ð¸Ð»Ð¾Ð¶ÐµÐ½Ð¸Ðµ Ð±ÐµÐ· Ð¿ÑƒÐ±Ð»Ð¸Ñ‡Ð½Ð¾Ð¹ ÑÑ…ÐµÐ¼Ñ‹ Ð¸ Ð±ÐµÐ· Ð¿Ð¾Ð´ÐºÐ»ÑŽÑ‡ÐµÐ½Ð¸Ñ Ð´Ð¾ ÑÑ‚Ð°Ñ€Ñ‚Ð°."""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        """Проверяет доверенный корень и схему хранилища до обработки запросов."""
+        """ÐŸÑ€Ð¾Ð²ÐµÑ€ÑÐµÑ‚ Ð´Ð¾Ð²ÐµÑ€ÐµÐ½Ð½Ñ‹Ð¹ ÐºÐ¾Ñ€ÐµÐ½ÑŒ Ð¸ ÑÑ…ÐµÐ¼Ñƒ Ñ…Ñ€Ð°Ð½Ð¸Ð»Ð¸Ñ‰Ð° Ð´Ð¾ Ð¾Ð±Ñ€Ð°Ð±Ð¾Ñ‚ÐºÐ¸ Ð·Ð°Ð¿Ñ€Ð¾ÑÐ¾Ð²."""
         config = settings or Settings.from_env()
         application.state.settings = config
         application.state.root = config.root
@@ -89,7 +89,7 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
 
     @server.middleware("http")
     async def validate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        """Ограничивает тело до обработки и запрещает кэширование учётных данных."""
+        """ÐžÐ³Ñ€Ð°Ð½Ð¸Ñ‡Ð¸Ð²Ð°ÐµÑ‚ Ñ‚ÐµÐ»Ð¾ Ð´Ð¾ Ð¾Ð±Ñ€Ð°Ð±Ð¾Ñ‚ÐºÐ¸ Ð¸ Ð·Ð°Ð¿Ñ€ÐµÑ‰Ð°ÐµÑ‚ ÐºÑÑˆÐ¸Ñ€Ð¾Ð²Ð°Ð½Ð¸Ðµ ÑƒÑ‡Ñ‘Ñ‚Ð½Ñ‹Ñ… Ð´Ð°Ð½Ð½Ñ‹Ñ…."""
         if not hasattr(request.app.state, "settings"):
             return Response(status_code=503)
         try:
@@ -115,3 +115,52 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
 
 
 app = create_app()
+
+# Ð’Ð½ÑƒÑ‚Ñ€ÐµÐ½Ð½Ð¸Ðµ owner-Ð¼ÐµÑ‚Ð¾Ð´Ñ‹ Ð´Ð¾ÑÑ‚ÑƒÐ¿Ð½Ñ‹ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ñ‡ÐµÑ€ÐµÐ· user-server socket Ð¸ Ð½Ðµ Ð¿ÑƒÐ±Ð»Ð¸ÐºÑƒÑŽÑ‚ÑÑ edge.
+_OWNER_ROUTES = {
+    ("POST", "/v1/dialogs"): "dialogs:create",
+    ("POST", "/v1/dialogs/{thread_id}/messages"): "messages:send",
+    ("POST", "/v1/dialogs/{thread_id}/decisions"): "operations:decide",
+    ("GET", "/v1/tasks/{task_id}"): "tasks:read",
+    ("POST", "/v1/tasks/{task_id}/cancel"): "tasks:cancel",
+    ("POST", "/v1/events/ingest"): "events:ingest",
+    ("POST", "/v1/schedules/list"): "schedules:read",
+    ("POST", "/v1/schedules/cancel"): "schedules:cancel",
+    ("POST", "/v1/authority/grants"): "authority:grant",
+    ("POST", "/v1/authority/revoke"): "authority:revoke",
+    ("POST", "/v1/authority/stop"): "authority:stop",
+    ("POST", "/v1/authority/list"): "authority:read",
+    ("POST", "/v1/activity/list"): "activity:read",
+    ("POST", "/v1/entitlements/sync"): "entitlements:sync",
+    ("POST", "/v1/goals/list"): "goals:read",
+    ("POST", "/v1/goals/upsert"): "goals:write",
+    ("POST", "/v1/goals/archive"): "goals:archive",
+    ("POST", "/v1/memory/list"): "memory:read",
+    ("POST", "/v1/memory/upsert"): "memory:write",
+    ("POST", "/v1/memory/delete"): "memory:delete",
+}
+
+def _install_owner_routes(server: FastAPI) -> None:
+    """Ð ÐµÐ³Ð¸ÑÑ‚Ñ€Ð¸Ñ€ÑƒÐµÑ‚ owner-Ð¼Ð°Ñ€ÑˆÑ€ÑƒÑ‚Ñ‹ Ñ ÐµÐ´Ð¸Ð½Ñ‹Ð¼ runtime-ÐºÐ»Ð¸ÐµÐ½Ñ‚Ð¾Ð¼ Ð¸ scope."""
+    async def invoke(request: Request, scope: str) -> Response:
+        subject = await __import__("src.user_server.mobile", fromlist=["current_subject"]).current_subject(request)
+        settings = request.app.state.settings
+        key = settings.runtime_key
+        if key is None:
+            return JSONResponse({"detail": "authority unavailable"}, status_code=503)
+        from .runtime_client import RuntimeClient
+        body = getattr(request.state, "raw_body", b"")
+        client = RuntimeClient(settings.runtime_socket, key)
+        result = client.build(request.method, request.url.path, body, subject, scope)
+        raw = await __import__("asyncio").to_thread(client.send, result)
+        payload = raw.split(b"\r\n\r\n", 1)[-1]
+        try:
+            data = json.loads(payload)
+        except Exception:
+            data = {"raw": payload.decode("utf-8", "replace")}
+        return JSONResponse(data, status_code=200)
+    for (method, path), scope in _OWNER_ROUTES.items():
+        route_path = path.replace("{thread_id}", "{thread_id}").replace("{task_id}", "{task_id}")
+        server.add_api_route(route_path, lambda request, _scope=scope: invoke(request, _scope), methods=[method], include_in_schema=False)
+
+_install_owner_routes(server)
