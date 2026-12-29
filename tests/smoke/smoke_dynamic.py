@@ -74,6 +74,24 @@ def docker(*args: str, data: bytes | None = None, environment: dict[str, str] | 
     return result.stdout.decode("utf-8").strip()
 
 
+def verify_packaged_modules(runtime: str, connector: str, browser: str) -> None:
+    """Проверяет, что образы содержат модули своего execution boundary."""
+    docker(
+        "run", "--rm", "--network", "none", "--entrypoint", "python", runtime,
+        "-c", "import src.agent_runtime.agents.supervisor.tool_loop, "
+        "src.agent_runtime.agents.digital_ruble.program",
+    )
+    docker(
+        "run", "--rm", "--network", "none", "--entrypoint", "python", connector,
+        "-c", "import src.connectors.mcp.discovery, src.connectors.sandbox.interpreter",
+    )
+    docker(
+        "run", "--rm", "--network", "none", "--entrypoint", "python", browser,
+        "-c", "import src.connectors.browser.interaction",
+    )
+    print("PASS packaged module imports", flush=True)
+
+
 def public_key(key: Ed25519PrivateKey) -> str:
     """Возвращает открытый ключ тестового издателя в формате настроек сервиса."""
     return base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")
@@ -593,6 +611,8 @@ def main() -> None:
         stack.callback(docker, "image", "rm", tag)
         runtime = docker("image", "inspect", "--format", "{{.Id}}", tag)
         connector = docker("image", "inspect", "--format", "{{.Id}}", "faa-connector-smoke:local")
+        browser = docker("image", "inspect", "--format", "{{.Id}}", "faa-browser-smoke:local")
+        verify_packaged_modules(runtime, connector, browser)
 
         def new_volume() -> str:
             """Регистрирует освобождение временного тома сразу после его создания."""

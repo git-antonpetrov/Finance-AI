@@ -3,12 +3,14 @@
 import base64
 import json
 from pathlib import Path
+import sys
 import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 import pytest
 
+from scripts.security.build_provider_catalog import declarations, main, mapped_method
 from scripts.security.sign_connector_catalog import publish_catalog
 from src.common.wire.connector import verify_catalog
 
@@ -66,3 +68,55 @@ def test_publish_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(ValueError, match="понижение"):
         publish_catalog(source, key_file, directory, "api", public)
     assert target.read_bytes() == signed_v2
+
+
+@pytest.mark.parametrize(("provider", "actions"), [
+    ("sber_web", ["observe", "navigate", "commit"]),
+    ("digital_demo", ["run_program"]),
+])
+def test_optional_actions(provider: str, actions: list[str]) -> None:
+    """Сохраняет прежний набор чтения до явного выбора дополнительных возможностей."""
+    legacy = declarations("alice", provider, "one")
+    assert len(legacy) == 1 and legacy[0].effect == "read"
+    for action in actions:
+        tool, = declarations("alice", provider, "one", action=action)
+        assert tool.tool_id.split(".")[1] == action
+        assert (tool.effect == "write") == tool.supports_status == (action == "commit")
+    with pytest.raises(ValueError):
+        declarations("alice", provider, "one", action="unclassified")
+
+
+def test_build_mapped_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes],
+) -> None:
+    """Сверяет привязку произвольного метода после сборки, подписи и чтения каталога."""
+    schema = {"type": "object", "properties": {"mode": {"type": "integer"}}, "additionalProperties": False}
+    mapping = dict(name="Schedule.Change", input_schema=schema, output_schema=schema, effect="write",
+                   supports_status=True, supports_cancel=True, description="Изменить расписание")
+    path = tmp_path / "method.json"
+    path.write_text(json.dumps(mapping))
+    argv = ["builder", "mcp", "--revision", "1", "--expires-at", str(int(time.time()) + 600),
+            "--mcp-method", "alice", "one", str(path)]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    source = tmp_path / "unsigned.json"
+    source.write_bytes(capsysbinary.readouterr().out)
+    signer = Ed25519PrivateKey.generate()
+    key = tmp_path / "authority.pem"
+    key.write_bytes(signer.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    public = base64.b64encode(signer.public_key().public_bytes_raw()).decode()
+    directory = tmp_path / "mcp"
+    directory.mkdir()
+    publish_catalog(source, key, directory, "mcp", public)
+    tool, = verify_catalog((directory / "catalog.json").read_bytes(), "mcp", public).catalog.tools
+    assert tool == mapped_method("alice", "one", mapping)
+    assert tool.tool_id.startswith("tinvest_mcp.m_") and tool.mcp_method.name == mapping["name"]
+    assert tool.input_schema["properties"] == {"arg_mode": {"type": "integer"}}
+    for change in ({"effect": "unknown"}, {"owner": "mallory"}, {"supports_status": False}):
+        path.write_text(json.dumps(mapping | change))
+        with pytest.raises(SystemExit) as error:
+            main()
+        assert error.value.code == 2 and not capsysbinary.readouterr().out
+    monkeypatch.setattr(sys, "argv", argv + ["--revoke-all"])
+    with pytest.raises(SystemExit):
+        main()

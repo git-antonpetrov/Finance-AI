@@ -16,7 +16,7 @@ from typing import Any, get_args
 import httpx
 
 from . import routing
-from ..agents.supervisor.planning import MAX_MODEL_CALLS, plan_schema
+from ..agents.supervisor.planning import MAX_MODEL_CALLS, plan_schema, remaining_time
 from ..storage import postgres
 from ..storage.activity import Activity
 from ..privacy.engine import ActivePrivacyContext, get_active_privacy_context, validate_active_llm_egress
@@ -51,6 +51,7 @@ def _default_route_schema(*, external: bool = False) -> dict[str, Any]:
             "tool_id": {"type": "string"},
             "arguments": {"type": "object", "additionalProperties": True},
             "cancel_operation_id": {"type": "string"},
+            "continue_after_result": {"type": "boolean"},
         })
     return schema
 
@@ -142,6 +143,7 @@ class VertexModel:
         self._sdk = _load_litellm()
         self._lock = Lock()
         self._calls = 0
+        self._classifier_calls = 0
         self._context_left = config.context_tokens
         self._frequency = config.calls_per_minute
 
@@ -275,6 +277,8 @@ class VertexModel:
         agent = routing.agent_for(schema)
         call = None
         with self._lock:
+            if remaining_time() <= 0 or level == "L1" and self._classifier_calls >= 1:
+                raise ModelCallError(_REQUEST_ERROR)
             if budget > self._context_left or (level == "L2" and self._calls >= MAX_MODEL_CALLS):
                 if context is not None:
                     reason = "context_limit" if budget > self._context_left else "call_limit"
@@ -288,12 +292,17 @@ class VertexModel:
                     raise ModelCallError(_REQUEST_ERROR)
             if level == "L2":
                 self._calls += 1
+            else:
+                self._classifier_calls += 1
             self._context_left -= budget
         response = None
         label = None
         reason = "provider_error"
         try:
-            with httpx.Client(timeout=_TIMEOUT_SECONDS, verify=True, follow_redirects=False, trust_env=False) as http:
+            timeout = min(_TIMEOUT_SECONDS, remaining_time())
+            if timeout <= 0:
+                raise ModelCallError(_REQUEST_ERROR)
+            with httpx.Client(timeout=timeout, verify=True, follow_redirects=False, trust_env=False) as http:
                 response = self._complete(
                     _http_handler(http), instruction, message, response_schema=schema,
                     model=model, output=output,
@@ -344,7 +353,7 @@ class VertexModel:
                     "responseJsonSchema": schema,
                 },
             },
-            timeout=_TIMEOUT_SECONDS,
+            timeout=min(_TIMEOUT_SECONDS, remaining_time()),
             num_retries=0,
             stream=False,
             client=client,

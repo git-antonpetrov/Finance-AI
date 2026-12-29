@@ -24,7 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.common.wire.connector import decode_json
+from src.common.wire.connector import BANK_PROVIDERS, decode_json
 
 from ...llm.vertex import _default_route_schema
 from ...privacy import (
@@ -81,9 +81,10 @@ from ..knowledge.routing import (
     requires_check,
     valid_question,
 )
-from .coordination import Coordinator, stopped
+from . import tool_loop
+from .coordination import Coordinator, PlanLimit, stopped
 from .instructions import EXTERNAL_INSTRUCTION, SANDBOX_INSTRUCTION, SUPERVISOR_INSTRUCTION
-from .planning import Plan
+from .planning import JOB_DEADLINE, Plan, remaining_time
 
 if TYPE_CHECKING:
     from src.common.wire.connector import ExternalTool
@@ -302,6 +303,7 @@ class _Decision(BaseModel):
     knowledge_query: str | None = Field(default=None, min_length=1, max_length=400)
     tool_id: str | None = Field(default=None, min_length=1, max_length=128)
     arguments: dict[str, Any] | None = None
+    continue_after_result: bool = False
     cancel_operation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
@@ -317,7 +319,9 @@ class _Decision(BaseModel):
         if self.route == "external":
             if not self.tool_id or self.arguments is None or self.text is not None:
                 raise ValueError("Внешний вызов требует идентификатора и аргументов.")
-        elif self.model_fields_set.intersection({"tool_id", "arguments", "cancel_operation_id"}):
+        elif self.model_fields_set.intersection({
+            "tool_id", "arguments", "cancel_operation_id", "continue_after_result",
+        }):
             raise ValueError("Аргументы внешнего вызова не относятся к этому маршруту.")
         return self
 
@@ -376,6 +380,7 @@ class Supervisor:
         self,
         model: SupervisorModel | None = None,
         *,
+        continuation_model: Callable[[], Any] | None = None,
         suggest_topic: Callable[[str], None] | None = None,
         analytics_runtime: AnalyticsRuntime | None = None,
         local_analytics_runtime: AnalyticsRuntime | None = None,
@@ -398,6 +403,7 @@ class Supervisor:
             entitlement_guard: Проверка контекста задачи, тарифных ограничений и квоты или ``None``.
         """
         self._model = model
+        self._continuation_model = continuation_model
         self._analytics = analytics_runtime
         self._dynamic = dynamic_runtime
         self._suggest_topic = suggest_topic
@@ -610,7 +616,9 @@ class Supervisor:
             if not self._thread_owner_store.claim_thread_owner(resolved_thread_id, clean_client_id):
                 raise PermissionError("Идентификатор потока принадлежит другому клиенту.")
 
-            return Context().run(
+            context = Context()
+            context.run(JOB_DEADLINE.set, JOB_DEADLINE.get())
+            return context.run(
                 self._dispatch_message, message, clean_client_id, resolved_thread_id, job_context
             )
 
@@ -731,7 +739,10 @@ class Supervisor:
                             catalog = {key: tool for key, tool in catalog.items() if tool.effect == "read"}
 
                     try:
-                        decision = self._get_decision(safe_message, catalog)
+                        budget = tool_loop.Budget()
+                        decision = self._get_decision(safe_message, catalog, budget)
+                    except PlanLimit:
+                        return SupervisorResult(thread_id=thread_id, **stopped("plan_limit"))
                     except _InvalidDecision:
                         return SupervisorResult(
                             thread_id=thread_id, status="model_error", route=None, message=_MODEL_ERROR_MESSAGE,
@@ -788,60 +799,22 @@ class Supervisor:
                                 thread_id=thread_id,
                                 message="Внешний инструмент недоступен.",
                             )
-                        run_kwargs: dict[str, Any] = {
-                            "principal": dialog_principal,
-                            "arguments": decision.arguments or {},
-                            "allowed_tokens": depersonalized.tokens_used,
-                            "cancel_operation_id": decision.cancel_operation_id,
-                        }
-                        if tool.kind == "sandbox":
-                            try:
-                                if decision.cancel_operation_id is not None:
-                                    raise ValueError
-                                run_kwargs["arguments"] = digital_planning.compile_program(
-                                    safe_message, decision.arguments or {},
-                                )
-                            except ValueError:
-                                return SupervisorResult(
-                                    status="clarify", route="clarify", thread_id=thread_id,
-                                    message="Уточни условие оплаты, сумму, срок и учебные данные для симуляции.",
-                                )
-                        if tool.effect == "write" and self._entitlement_guard is not None:
-                            if client_id is None:
-                                return SupervisorResult(
-                                    status="branch_unavailable",
-                                    route="external",
-                                    thread_id=thread_id,
-                                    message="Финансовое исполнение недоступно на текущем тарифе.",
-                                )
-                            try:
-                                self._entitlement_guard.authorize_write_action(client_id, tool.tool_id, tool.domain)
-                            except PermissionError:
-                                return SupervisorResult(
-                                    status="branch_unavailable",
-                                    route="external",
-                                    thread_id=thread_id,
-                                    message="Финансовое исполнение недоступно на текущем тарифе.",
-                                )
-                            run_kwargs["authorize"] = partial(
-                                self._entitlement_guard.authorize_write_action, client_id
-                            )
                         try:
-                            outcome = self._dynamic.run(tool, **run_kwargs)
-                        except PermissionError:
-                            return SupervisorResult(
-                                status="branch_unavailable",
-                                route="external",
-                                thread_id=thread_id,
-                                message="Финансовое исполнение недоступно на текущем тарифе.",
+                            budget.admit(tool, decision.arguments or {}, decision.cancel_operation_id)
+                            outcome = self._invoke_external(
+                                dialog_principal, safe_message, depersonalized.tokens_used,
+                                tool, decision.arguments or {}, decision.cancel_operation_id,
                             )
-                        if tool.kind == "sandbox":
-                            outcome = digital_planning.report(run_kwargs["arguments"], outcome)
+                            if decision.continue_after_result:
+                                outcome = self._advance(
+                                    dialog_principal, safe_message, budget, outcome, depersonalized.tokens_used,
+                                )
+                        except PlanLimit:
+                            return SupervisorResult(thread_id=thread_id, **stopped("plan_limit"))
+                        except (ValueError, ModelCallError, PermissionError):
+                            outcome = {"status": "branch_unavailable", "message": "Внешний инструмент недоступен."}
                         return SupervisorResult(
-                            route="external",
-                            thread_id=thread_id,
-                            knowledge_data=evidence,
-                            **outcome,
+                            route="external", thread_id=thread_id, knowledge_data=evidence, **outcome,
                         )
                     if summary or route == "analytics" or (
                         route is None
@@ -961,6 +934,88 @@ class Supervisor:
         )
         return _result_from_payload(result_payload, thread_id=thread_id)
 
+    def _authorization(
+        self, principal: PrivacyPrincipal, provider: str, arguments: dict, cancel: str | None,
+    ) -> Callable | None:
+        """Связывает применение тарифа с подтверждаемым действием, включая отмену исходного проекта."""
+        if not self._entitlement_guard:
+            return None
+        if cancel and provider in BANK_PROVIDERS:
+            saved = self._dynamic._read(cancel, principal)
+            if not saved:
+                raise PermissionError
+            arguments = saved[0]["draft"]["arguments"]
+        action = None
+        if provider in BANK_PROVIDERS:
+            preview = arguments.get("preview")
+            if not isinstance(preview, str):
+                raise PermissionError
+            action = decode_json(preview.encode()).get("action")
+            if not isinstance(action, str) or action not in _DOMAIN_ACTIONS["bank"]:
+                raise PermissionError
+        elif provider == "tinvest_mcp":
+            action = "investment"
+
+        def authorize(tool_id: str, domain: str, db: postgres.Connection | None = None) -> None:
+            """Сверяет тариф и запреты под блокировкой перед созданием и исполнением проекта."""
+            if remaining_time() <= 15:
+                raise PermissionError
+            self._entitlement_guard.authorize_write_action(principal.owner_client_id, action or tool_id, domain, db)
+
+        return authorize
+
+    def _invoke_external(
+        self, principal: PrivacyPrincipal, message: str, tokens: tuple[str, ...],
+        tool: ExternalTool, arguments: dict, cancel: str | None,
+    ) -> dict:
+        """Проверяет разрешение, компилирует учебную программу и передаёт вызов в журнал."""
+        options = dict(principal=principal, allowed_tokens=tokens, cancel_operation_id=cancel)
+        if tool.effect == "write":
+            authorize = self._authorization(principal, tool.provider_id, arguments, cancel)
+            if authorize:
+                authorize(tool.tool_id, tool.domain)
+                options["authorize"] = authorize
+        if tool.kind == "sandbox":
+            legacy = tool.tool_id.startswith("digital_demo.simulate.")
+            compile_inputs = digital_planning.compile_program if legacy else getattr(
+                digital_planning, "compile_artifact", None,
+            )
+            report = digital_planning.report if legacy else getattr(digital_planning, "program_report", None)
+            if cancel or not callable(compile_inputs) or not callable(report):
+                raise ValueError("Программа недоступна.")
+            try:
+                arguments = compile_inputs(message, arguments)
+            except ValueError:
+                return {"status": "clarify", "message": "Уточни условия и учебные данные для симуляции."}
+        outcome = self._dynamic.run(tool, arguments=arguments, **options)
+        return report(arguments, outcome) if tool.kind == "sandbox" else outcome
+
+    def _advance(
+        self, principal: PrivacyPrincipal, message: str, budget: tool_loop.Budget, outcome: dict,
+        tokens: tuple[str, ...] = (),
+    ) -> dict:
+        """Снова получает права и каталог владельца после каждого наблюдения."""
+        def catalog() -> dict:
+            """Не допускает отозванные инструменты и запись при снижении тарифа."""
+            owner = principal.owner_client_id
+            tools = self._dynamic.available(owner)
+            if self._entitlement_guard:
+                _, settings = self._entitlement_guard.load_entitlements(owner)
+                if settings is None:
+                    raise PermissionError
+                if settings.tier == "Free":
+                    tools = {key: item for key, item in tools.items() if item.effect == "read"}
+            return tools
+
+        model = self._model
+        if model is None and self._continuation_model:
+            model = self._continuation_model()
+        return tool_loop.advance(
+            request=message, budget=budget, outcome=outcome, model=model, catalog=catalog,
+            invoke=partial(self._invoke_external, principal, message, tokens), runtime=self._dynamic,
+            principal=principal,
+        )
+
     def resume(
         self,
         *,
@@ -1008,7 +1063,12 @@ class Supervisor:
                 principal = self._dialog_principal(clean_client_id, clean_thread_id)
                 authorize: Callable[[str, str, postgres.Connection], None] | None = None
                 if approved and self._entitlement_guard is not None:
-                    authorize = partial(self._entitlement_guard.authorize_write_action, clean_client_id)
+                    saved = self._dynamic._read(clean_op_id, principal)
+                    if saved and not saved[0].get("delegated"):
+                        draft = saved[0]["draft"]
+                        authorize = self._authorization(
+                            principal, draft["provider_id"], draft["arguments"], draft["cancel_operation_id"],
+                        )
                 resume_kwargs: dict[str, Any] = {
                     "principal": principal,
                     "draft_hash": clean_hash,
@@ -1018,6 +1078,18 @@ class Supervisor:
                     resume_kwargs["authorize"] = authorize
                 outcome = self._dynamic.resume(clean_op_id, **resume_kwargs)
                 if outcome is not None:
+                    if approved and outcome["status"] in {"operation_completed", "operation_cancelled"}:
+                        try:
+                            continuation = tool_loop.claim_continuation(self._dynamic, principal, clean_op_id)
+                            if continuation:
+                                with self._privacy_engine.use_principal(principal):
+                                    outcome = self._advance(
+                                        principal, continuation["request"],
+                                        tool_loop.Budget(**continuation["budget"]), outcome,
+                                    )
+                        except (ValueError, ModelCallError, PrivacyError, PlanLimit, PermissionError):
+                            # Сбой следующего решения не отменяет проверенную квитанцию.
+                            pass
                     return SupervisorResult(route="external", thread_id=clean_thread_id, **outcome)
             if approved and self._entitlement_guard is not None:
                 schema_v4, entitlements = self._entitlement_guard.load_entitlements(clean_client_id)
@@ -1124,34 +1196,38 @@ class Supervisor:
             decision_dict["text"] = sanitize_analytics_text(dep_text)
         return {**reset, "decision_data": decision_dict}
 
-    def _get_decision(self, message: str, catalog: dict[str, ExternalTool]) -> _Decision | None:
+    def _get_decision(
+        self, message: str, catalog: dict[str, ExternalTool], budget: tool_loop.Budget | None = None,
+    ) -> _Decision | None:
         """Запрашивает и проверяет одно решение до запуска ветки с побочными эффектами."""
         if self._model is None:
             return None
         try:
             if catalog:
-                fields = {"tool_id", "domain", "version", "description", "effect", "input_schema", "supports_cancel"}
-                tools = []
+                tools = tool_loop.descriptors(catalog)
+                # Сохраняет прежний контракт маршрутизатора без структурированных решений.
+                if not callable(getattr(self._model, "generate_structured", None)) and not digital_planning.conditions(
+                    message
+                ):
+                    tools = [item for item in tools if not item["tool_id"].startswith("digital_demo.simulate.")]
                 instruction = SUPERVISOR_INSTRUCTION + EXTERNAL_INSTRUCTION
-                for item in catalog.values():
-                    descriptor = item.model_dump(mode="json", include=fields)
-                    if item.kind == "sandbox":
-                        if not digital_planning.conditions(message):
-                            continue
-                        descriptor["input_schema"] = digital_planning.author_schema()
-                        if SANDBOX_INSTRUCTION not in instruction:
-                            instruction += SANDBOX_INSTRUCTION
-                    tools.append(descriptor)
+                if any(item.kind == "sandbox" for item in catalog.values()):
+                    instruction += SANDBOX_INSTRUCTION
                 prompt = json.dumps({"request": message, "tools": tools}, ensure_ascii=False, sort_keys=True)
+                schema = _default_route_schema(external=True)
+                if budget:
+                    budget.reserve(instruction, prompt, schema)
                 generate = getattr(self._model, "generate_structured", None)
                 if callable(generate):
-                    raw_decision = generate(instruction, prompt, response_schema=_default_route_schema(external=True))
+                    raw_decision = generate(instruction, prompt, response_schema=schema)
                 else:
                     raw_decision = self._model.generate(instruction, prompt)
             else:
                 raw_decision = self._model.generate(SUPERVISOR_INSTRUCTION, message)
             if not isinstance(raw_decision, str) or len(raw_decision) > MAX_DECISION_LENGTH:
                 raise _InvalidDecision
+            if catalog and budget:
+                budget.charge(raw_decision)
             data = decode_json(raw_decision.encode("utf-8"))
             try:
                 return _Decision.model_validate(data)

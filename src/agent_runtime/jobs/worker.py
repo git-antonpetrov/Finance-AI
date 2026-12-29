@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from ..agents.supervisor.execution import ERROR_STATUSES, install_privacy_log_filter
+from ..agents.supervisor.planning import JOB_DEADLINE
 from ..privacy import (
     PrivacyAuthSecretInputError,
     PrivacyBindingError,
@@ -36,8 +37,10 @@ def _execute(
     execute: Execute,
     params: dict[str, Any],
     job_context: dict[str, Any] | None = None,
+    deadline: float = float("inf"),
 ) -> bytes:
     """Формирует JSON либо фиксированный код отказа без текста исключения."""
+    token = JOB_DEADLINE.set(deadline)
     try:
         clean_params = {key: value for key, value in params.items() if key != "job_context"}
         if job_context is not None:
@@ -57,6 +60,8 @@ def _execute(
     except Exception:
         # Неизвестное исключение может возникнуть уже после отправки поручения.
         return b"reconciliation_required"
+    finally:
+        JOB_DEADLINE.reset(token)
 
 
 def _outcome(raw: bytes) -> Outcome:
@@ -76,13 +81,14 @@ def _invoke(
     execute: Execute,
     params: dict[str, Any],
     job_context: dict[str, Any] | None = None,
+    deadline: float = float("inf"),
 ) -> None:
     """Обслуживает одно задание в отдельном процессе обычного Python."""
     install_privacy_log_filter()
     Thread(target=_watch_parent, daemon=True).start()
     with send:
         if multiprocessing.parent_process().is_alive():
-            send.send_bytes(_execute(execute, params, job_context))
+            send.send_bytes(_execute(execute, params, job_context, deadline))
 
 
 def _serve(pipe: Connection, execute: Execute) -> None:
@@ -97,7 +103,7 @@ def _serve(pipe: Connection, execute: Execute) -> None:
             envelope = json.loads(request)
             params = envelope["params"]
             job_context = envelope.get("job_context")
-            pipe.send_bytes(Context().run(_execute, execute, params, job_context))
+            pipe.send_bytes(Context().run(_execute, execute, params, job_context, envelope["deadline"]))
             del request
 
 
@@ -161,7 +167,7 @@ class GramineWorker:
         def exchange() -> None:
             """Ограничивает ожидание даже при частичной передаче кадра через Pipe."""
             try:
-                envelope = {"params": params, "job_context": job_context}
+                envelope = {"params": params, "job_context": job_context, "deadline": deadline}
                 self._pipe.send_bytes(json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode())
                 response.append(self._pipe.recv_bytes(_MAX_RESULT))
             except (EOFError, OSError, ValueError):
@@ -231,8 +237,8 @@ def run(
     """
     ctx = multiprocessing.get_context("spawn")
     receive, send = ctx.Pipe(duplex=False)
-    child = ctx.Process(target=_invoke, args=(send, execute, params, job_context), daemon=True)
     deadline = time.monotonic() + timeout
+    child = ctx.Process(target=_invoke, args=(send, execute, params, job_context, deadline), daemon=True)
     uncertain: Outcome = ("interrupted", "reconciliation_required", None)
     with receive, send:
         try:

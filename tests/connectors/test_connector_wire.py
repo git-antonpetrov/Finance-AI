@@ -17,13 +17,20 @@ from src.agent_runtime.tools.connectors.gateway import ExternalDenied, ExternalG
 from src.agent_runtime.privacy import PrivacyEngine, PrivacyPrincipal, PrivacyScope
 from src.common.wire.connector import (
     MAX_WIRE_BYTES,
+    CatalogV2,
     DeclaredTool,
     DelegationVerifier,
     WireRequest,
     canonical_json,
     decode_json,
+    mcp_declaration,
+    mcp_payload,
     parse_request,
+    provider_schemas,
+    provider_tool_id,
     validate_payload,
+    validate_result,
+    WireResult,
     verify_catalog,
     verify_request,
 )
@@ -402,3 +409,59 @@ def test_delegated_scope_requires_signed_live_decision() -> None:
     claims["intent_digest"] = hashlib.sha256(canonical_json(dict(context, mode="delegated"))).hexdigest()
     with pytest.raises(ValueError, match="Делегирование недоступно"):
         verify_request(restricted, parse_request(signed()), "execute", verifier=verifier)
+
+
+def test_mcp_signed_mapping() -> None:
+    """Проверяет привязку имени и схем с обратимым экранированием служебных полей."""
+    schema = {
+        "type": "object", "additionalProperties": False, "required": ["mode", "arg_mode"],
+        "properties": {"mode": {"type": "integer"}, "arg_mode": {"type": "boolean"}},
+    }
+    tool = mcp_declaration("alice", "one", "Portfolio.Get", schema, schema, "read", "Портфель")
+    body = dict(protocol=2, kind="mcp", revision=1, expires_at=1, tools=[tool.model_dump()])
+    assert CatalogV2.model_validate(body).tools[0] == tool
+    assert tool.tool_id.startswith("tinvest_mcp.m_")
+    original = {"mode": 3, "arg_mode": False}
+    wrapped = mcp_payload(original, restore=False)
+    validate_payload(tool.input_schema, wrapped)
+    assert mcp_payload(wrapped, restore=True) == original
+    for change in (
+        {"mcp_method": dict(tool.mcp_method.model_dump(), name="Another")},
+        {"output_schema": dict(tool.output_schema, required=[])},
+        {"input_schema": schema},
+        {"effect": "write", "supports_status": True, "delegated_write": True},
+    ):
+        with pytest.raises(ValueError):
+            CatalogV2.model_validate(dict(body, tools=[tool.model_dump() | change]))
+    with pytest.raises(ValueError):
+        mcp_declaration("alice", "one", "Unknown", schema, schema, "unknown", "Метод")
+
+
+def test_program_binding_and_canonical_fields() -> None:
+    """Не пропускает подмену программы, неканонический контекст или чужой результат."""
+    signer = Ed25519PrivateKey.generate()
+    domain, inputs, outputs = provider_schemas("digital_demo", "run_program")
+    tool_id = provider_tool_id("digital_demo", "run_program", "alice", "one")
+    declaration = dict(
+        tool_id=tool_id, domain=domain, version=1, provider_id="digital_demo", owners=["alice"], connection_id="one",
+        effect="read", description="Выполнить", input_schema=inputs, output_schema=outputs,
+    )
+    body = dict(protocol=2, kind="sandbox", revision=1, expires_at=int(time.time()) + 60, tools=[declaration])
+    snapshot = verify_catalog(_signed(signer, body), "sandbox", _key(signer))
+    program = canonical_json({"version": 1})
+    digest = hashlib.sha256(program).hexdigest()
+    args = dict(program=program.decode(), artifact_hash=digest, context="{}")
+    request = parse_request(dict(
+        protocol=2, authorization={"mode": "read"}, client_id="alice", connection_id="one", provider_id="digital_demo",
+        tool_id=tool_id, operation_id="op", arguments=args, digest=snapshot.digest,
+    ))
+    tool = verify_request(snapshot, request, "execute")
+    for change in ({"artifact_hash": "0" * 64}, {"context": "{ }"}, {"context": '{"x":"' + "я" * 8192 + '"}'}):
+        with pytest.raises(ValueError):
+            verify_request(snapshot, request.model_copy(update={"arguments": args | change}), "execute")
+    result = dict(artifact_hash=digest, outcome="{}", trace="{}")
+    validate_result(tool, request, WireResult(operation_id="op", status="succeeded", data=result))
+    with pytest.raises(ValueError):
+        validate_result(tool, request, WireResult(operation_id="op", status="succeeded", data=dict(
+            result, artifact_hash="0" * 64,
+        )))

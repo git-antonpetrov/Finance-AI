@@ -195,7 +195,7 @@ def execute(
     """Выполняет сообщение или отдельное решение пользователя и возвращает ответ в формате CLI.
 
     Идентичность получает от вызывающей стороны, не подставляя клиента из окружения.
-    Для решения требует постоянный журнал операций и не инициализирует модель.
+    Для решения загружает модель только после подтверждённого результата с продолжением.
     Вызывает ValueError при неверных реквизитах и PermissionError при несовпадении владельца.
     Закрывает все хранилища задания при успехе и ошибке.
     """
@@ -293,6 +293,7 @@ def _open_supervisor(
 
     return Supervisor(
         bounded,
+        continuation_model=(lambda: _BoundedModel(VertexModel(VertexModelConfig.from_env()))) if decision else None,
         dynamic_runtime=dynamic,
         suggest_topic=reporting.suggest_topic if reporting else None,
         analytics_runtime=analytics_runtime,

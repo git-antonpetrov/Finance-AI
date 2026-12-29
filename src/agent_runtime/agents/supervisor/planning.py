@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from graphlib import TopologicalSorter
+import time
 from typing import Annotated, Any, Literal, Self, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+JOB_DEADLINE: ContextVar[float] = ContextVar("job_deadline", default=float("inf"))
+
+
+def remaining_time() -> float:
+    """Оставляет время на фиксацию результата и передачу ответа очереди."""
+    return JOB_DEADLINE.get() - time.monotonic() - 0.5
+
+
 MAX_TASKS = 8
 MAX_WAVES = 8
-MAX_MODEL_CALLS = 5
+MAX_DECISIONS = 12
+# Оставляет четыре обращения для проверки источников и вложенных графов.
+MAX_MODEL_CALLS = MAX_DECISIONS + 4
 Agent = Literal["bank", "invest", "digital", "knowledge", "analytics", "strategies"]
 Key = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 

@@ -315,3 +315,90 @@ def test_supervisor_selects_simulation(tmp_path: Path) -> None:
         args["artifact_hash"] = "f" * 64
         assert supervisor.run(message, **context).status == "clarify"
         assert len(calls) == 1
+
+
+def test_supervisor_authors_original_programs(tmp_path: Path) -> None:
+    """Меняет логику и проводки по указанию при неизменных событиях и учебном балансе."""
+    from scripts.security.build_provider_catalog import declarations
+    from src.agent_runtime import Supervisor
+    from src.agent_runtime.privacy import PrivacyEngine
+    from src.agent_runtime.tools.connectors.runtime import DynamicRuntime
+    from src.common.wire.connector import ExternalToolV2, WireResult
+    from src.connectors.sandbox.interpreter import run_program
+
+    declaration, = declarations("alice", "digital_demo", "wallet", action="run_program")
+    tool = ExternalToolV2(kind="sandbox", digest="a" * 64, **declaration.model_dump())
+    calls = []
+
+    class Model:
+        """Имитирует структурированное решение по переданной схеме."""
+
+        def generate_structured(self, instruction: str, message: str, *, response_schema: dict) -> str:
+            """Создаёт AST, исходя из запрошенной доли выплаты."""
+            prompt = json.loads(message)
+            schema = prompt["tools"][0]["input_schema"]
+            assert set(schema["properties"]) == {"program", "context"} and "clarify" in schema["description"]
+            if "Обычный" in prompt["request"]:
+                return json.dumps({"route": "bank"})
+            if "Неизвестно" in prompt["request"]:
+                return json.dumps({"route": "clarify", "text": "Уточни сумму."})
+            amount = ["//", ["locked"], 2] if "половину" in prompt["request"] else ["locked"]
+            program = {
+                "version": 2, "init": [["reserve", 100]],
+                "each": [["if", ["event", "review"], [["release", "expert", amount]]]],
+                "finish": [["if", [">", ["locked"], 0], [["refund", ["locked"]]]]],
+            }
+            inputs = {"balance": 100, "as_of": 5, "events": [{"name": "review", "id": "one", "timestamp": 4}]}
+            return json.dumps({"route": "external", "tool_id": tool.tool_id,
+                               "arguments": {"program": program, "context": inputs}})
+
+    class Gateway:
+        """Подменяет транспорт вызовом независимого интерпретатора."""
+
+        def available(self, client_id: str) -> dict:
+            """Возвращает выбранное подключение."""
+            return {tool.tool_id: tool}
+
+        def call(self, selected, *, client_id: str, operation_id: str, arguments: dict) -> WireResult:
+            """Фиксирует фактический запрос на границе коннектора."""
+            calls.append(arguments)
+            return WireResult(operation_id=operation_id, status="succeeded", data=run_program(arguments))
+
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(Gateway(), privacy, str(tmp_path / "state.db"))
+        supervisor = Supervisor(Model(), dynamic_runtime=runtime, privacy_engine=privacy)
+        context = {"client_id": "alice", "thread_id": "thread"}
+        assert supervisor.run("Обычный перевод.", **context).route == "bank"
+        assert supervisor.run("Неизвестно сколько платить.", **context).status == "clarify"
+        assert not calls
+        first = supervisor.run("При проверке выплати половину, остальное верни.", **context)
+        second = supervisor.run("При проверке выплати всё.", **context)
+        assert first.status == second.status == "external_result"
+        assert len(calls) == 2 and calls[0]["context"] == calls[1]["context"]
+        assert calls[0]["program"] != calls[1]["program"]
+        assert calls[0]["artifact_hash"] != calls[1]["artifact_hash"]
+        assert first.digital_data["trace"] != second.digital_data["trace"]
+        assert first.digital_data["outcome"]["paid"] == {"expert": 50}
+        assert second.digital_data["outcome"]["paid"] == {"expert": 100}
+
+
+def test_program_verification() -> None:
+    """Отклоняет подмену исходника, результата и неверный тип в недостижимой ветви."""
+    from src.agent_runtime.agents.digital_ruble.planning import compile_artifact, program_report
+    from src.agent_runtime.agents.digital_ruble.program import verify_artifact
+    from src.connectors.sandbox.interpreter import run_program
+
+    args = {"program": {"version": 2, "init": [["reserve", 5]], "each": [], "finish": []},
+            "context": {"balance": 10, "as_of": 1, "events": []}}
+    artifact = compile_artifact("Зарезервируй.", args)
+    assert verify_artifact(artifact) == args["program"]
+    with pytest.raises(ValueError):
+        verify_artifact(artifact | {"artifact_hash": "0" * 64})
+    result = run_program(artifact)
+    for change in ({"trace": '{"entries":[]}'}, {"artifact_hash": "0" * 64}, {"outcome": '{"emulated":true}'}):
+        response = {"status": "external_result", "external_data": {"data": result | change}}
+        assert program_report(artifact, response)["status"] == "branch_unavailable"
+    for statement in (["reserve", True], ["if", 1, []], ["exec", "code"], ["reserve", 2**63]):
+        args["program"]["each"] = [["if", ["event", "missing"], [statement]]]
+        with pytest.raises(ValueError):
+            compile_artifact("Проверка.", args)

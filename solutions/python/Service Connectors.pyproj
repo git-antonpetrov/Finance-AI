@@ -43,6 +43,9 @@
     <Compile Include="..\..\src\connectors\browser\banks.py">
       <Link>Browser\banks.py</Link>
     </Compile>
+    <Compile Include="..\..\src\connectors\browser\interaction.py">
+      <Link>Browser\interaction.py</Link>
+    </Compile>
     <Compile Include="..\..\src\connectors\browser\profiles.py">
       <Link>Browser\profiles.py</Link>
     </Compile>
@@ -55,6 +58,9 @@
     <Compile Include="..\..\src\connectors\mcp\client.py">
       <Link>MCP\client.py</Link>
     </Compile>
+    <Compile Include="..\..\src\connectors\mcp\discovery.py">
+      <Link>MCP\discovery.py</Link>
+    </Compile>
     <Compile Include="..\..\src\connectors\mcp\tinvest_driver.py">
       <Link>MCP\tinvest_driver.py</Link>
     </Compile>
@@ -66,6 +72,9 @@
     </Compile>
     <Compile Include="..\..\src\connectors\sandbox\driver.py">
       <Link>Sandbox\driver.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\sandbox\interpreter.py">
+      <Link>Sandbox\interpreter.py</Link>
     </Compile>
     <Compile Include="..\..\src\connectors\sandbox\simulation.py">
       <Link>Sandbox\simulation.py</Link>

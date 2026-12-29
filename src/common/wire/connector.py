@@ -202,7 +202,7 @@ def provider_action(provider: str, tool_id: str, owner: str, connection: str) ->
 
 
 def provider_schemas(provider: str, action: str) -> tuple[str, dict, dict]:
-    """Фиксирует домен и закрытые схемы встроенных инструментов чтения протокола v2."""
+    """Фиксирует домен и закрытые схемы встроенных инструментов протокола v2."""
     def string(size: int, *choices: str) -> dict:
         node = {"type": "string", "minLength": 1, "maxLength": size}
         if choices:
@@ -218,6 +218,25 @@ def provider_schemas(provider: str, action: str) -> tuple[str, dict, dict]:
     money = string(24)
     if provider in BANK_PROVIDERS and action == "accounts":
         return "bank", record(), record(accounts=rows(record(balance=money, currency=string(3))))
+    digest = {"type": "string", "minLength": 64, "maxLength": 64}
+    if provider in BANK_PROVIDERS:
+        if action in ("observe", "navigate"):
+            control = record(ref=string(128), role=string(64), label=string(512), value=string(512))
+            control["required"].remove("value")
+            inputs = record()
+            if action == "navigate":
+                inputs = record(
+                    snapshot=digest, ref=string(128), action=string(16, "open", "select", "fill", "scroll", "back"),
+                    value=string(512),
+                )
+                inputs["required"].remove("value")
+            return "bank", inputs, record(snapshot=digest, controls=rows(control, 100), summary=string(4096))
+        if action == "commit":
+            inputs = record(snapshot=digest, ref=string(128), intent_digest_value=digest, preview=string(4096))
+            return "bank", inputs, record(receipt=string(128), summary=string(4096))
+    if provider == "digital_demo" and action == "run_program":
+        inputs = record(program=string(16384), artifact_hash=digest, context=string(16384))
+        return "digital", inputs, record(artifact_hash=digest, outcome=string(16384), trace=string(16384))
     if provider == "tinvest_mcp":
         if action == "accounts":
             return "invest", record(), record(accounts=rows(record(account_id=string(64))))
@@ -301,14 +320,90 @@ class ExternalTool(DeclaredTool):
     digest: Digest
 
 
+class McpMethod(_StrictModel):
+    """Закрепляет исходное имя метода и отпечаток обеих схем до переименования полей."""
+
+    name: str = Field(pattern=r"^[a-zA-Z0-9_.:-]{1,128}$")
+    schema_digest: Digest
+
+
+def _mcp_field(name: str, restore: bool) -> str:
+    """Обратимо экранирует служебные имена без изменения типа значения."""
+    if restore:
+        original = name.removeprefix("arg_")
+        if _mcp_field(original, False) != name:
+            raise ValueError("Неканоническое имя поля MCP.")
+        return original
+    return "arg_" + name if name.lower() in _V2_RESERVED or name.startswith("arg_") else name
+
+
+def _mcp_schema(schema: dict, restore: bool = False) -> dict:
+    """Переносит ограничения и обязательность полей на их точные псевдонимы."""
+    if schema["type"] == "array":
+        return dict(schema, items=_mcp_schema(schema["items"], restore))
+    if schema["type"] != "object":
+        return dict(schema)
+    result = dict(schema, properties={
+        _mcp_field(key, restore): _mcp_schema(child, restore) for key, child in schema["properties"].items()
+    })
+    if "required" in schema:
+        result["required"] = [_mcp_field(key, restore) for key in schema["required"]]
+    return result
+
+
+def mcp_payload(data: Any, *, restore: bool) -> Any:
+    """Преобразует проверенные поля MCP между исходной и опубликованной схемами."""
+    if isinstance(data, dict):
+        return {_mcp_field(key, restore): mcp_payload(value, restore=restore) for key, value in data.items()}
+    if isinstance(data, list):
+        return [mcp_payload(item, restore=restore) for item in data]
+    return data
+
+
+def _schema_digest(inputs: dict, outputs: dict) -> str:
+    """Связывает входную и выходную схемы провайдера с одним методом."""
+    return hashlib.sha256(canonical_json({"input": inputs, "output": outputs})).hexdigest()
+
+
+def _mcp_action(method: McpMethod) -> str:
+    """Получает стабильное имя возможности по подписанной привязке."""
+    return "m_" + hashlib.sha256(canonical_json(method.model_dump())).hexdigest()[:24]
+
+
+def mcp_declaration(
+    owner: str, connection: str, name: str, input_schema: dict, output_schema: dict,
+    effect: Literal["read", "write"], description: str, *, supports_status: bool = False, supports_cancel: bool = False,
+) -> DeclaredToolV2:
+    """Описывает классифицированный метод с закрытыми схемами и одним владельцем."""
+    _check(input_schema)
+    _check(output_schema)
+    method = McpMethod(name=name, schema_digest=_schema_digest(input_schema, output_schema))
+    return DeclaredToolV2(
+        tool_id=provider_tool_id("tinvest_mcp", _mcp_action(method), owner, connection), domain="invest",
+        version=1, description=description, effect=effect, input_schema=_mcp_schema(input_schema),
+        output_schema=_mcp_schema(output_schema), provider_id="tinvest_mcp", connection_id=connection, owners=[owner],
+        supports_status=supports_status, supports_cancel=supports_cancel, mcp_method=method,
+    )
+
+
 class DeclaredToolV2(DeclaredTool):
     """Допускает делегирование только для записи с обязательной сверкой."""
 
     delegated_write: bool = False
+    mcp_method: McpMethod | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _check_delegation(self) -> Self:
         """Проверяет тип действия и поддержку сверки."""
+        if self.mcp_method is not None:
+            if self.provider_id != "tinvest_mcp" or self.domain != "invest" or self.supports_status != (
+                self.effect == "write"
+            ):
+                raise ValueError("Неверное назначение метода MCP.")
+            _check(self.output_schema, reserved=_V2_RESERVED)
+            original = (_mcp_schema(self.input_schema, True), _mcp_schema(self.output_schema, True))
+            if self.mcp_method.schema_digest != _schema_digest(*original):
+                raise ValueError("Изменены схемы метода MCP.")
         if self.delegated_write and (self.effect != "write" or not self.supports_status):
             raise ValueError("Делегирование требует записи со сверкой.")
         return self
@@ -337,11 +432,19 @@ class _Catalog(_StrictModel):
                 continue
             if (
                 self.protocol != 2 or PROVIDER_KINDS.get(tool.provider_id) != self.kind
-                or tool.effect != "read" or tool.supports_status or len(tool.owners) != 1
+                or tool.delegated_write or len(tool.owners) != 1
             ):
-                raise ValueError("Поставщик разрешает только чтение владельцем подключения.")
+                raise ValueError("Недопустимая привязка инструмента поставщика.")
             action = provider_action(tool.provider_id, tool.tool_id, tool.owners[0], tool.connection_id)
-            if (tool.domain, tool.input_schema, tool.output_schema) != provider_schemas(tool.provider_id, action):
+            if tool.mcp_method is not None:
+                if action != _mcp_action(tool.mcp_method):
+                    raise ValueError("Изменена привязка метода MCP.")
+                continue
+            write = action == "commit"
+            if (
+                (tool.domain, tool.input_schema, tool.output_schema) != provider_schemas(tool.provider_id, action)
+                or (tool.effect == "write") != write or tool.supports_status != write
+            ):
                 raise ValueError("Заявленный инструмент не соответствует подключению.")
         return self
 
@@ -562,6 +665,75 @@ class WireResult(_StrictModel):
     data: dict[str, Any]
 
 
+def _canonical_field(value: str) -> dict:
+    """Принимает только канонический объект UTF-8 в пределах размера вложенного сообщения."""
+    raw = value.encode("utf-8")
+    if len(raw) > 16_384:
+        raise ValueError("Слишком большой вложенный объект.")
+    data = decode_json(raw)
+    if canonical_json(data) != raw:
+        raise ValueError("Требуется каноническое представление объекта.")
+    return data
+
+
+def preview_digest(snapshot: str, ref: str, preview: str) -> str:
+    """Связывает точные поля намерения с элементом конкретного снимка браузера."""
+    intent = _canonical_field(preview)
+    if (
+        intent.keys() != {"action", "fields"} or not isinstance(intent["action"], str)
+        or not _FIELD.fullmatch(intent["action"]) or type(intent["fields"]) is not dict
+        or not 1 <= len(intent["fields"]) <= 64
+    ):
+        raise ValueError("Требуется структурированное описание намерения.")
+    for key, value in intent["fields"].items():
+        if (
+            not _FIELD.fullmatch(key) or key.lower() in _V2_RESERVED
+            or not (type(value) is str and 1 <= len(value) <= 512 or type(value) is int and -(2**63) <= value < 2**63)
+        ):
+            raise ValueError("Недопустимое поле намерения.")
+    return hashlib.sha256(canonical_json({"snapshot": snapshot, "ref": ref, "intent": intent})).hexdigest()
+
+
+def validate_arguments(tool: DeclaredTool, arguments: dict) -> None:
+    """Проверяет схему и связи полей до создания проекта и при повторной авторизации."""
+    validate_payload(tool.input_schema, arguments)
+    if tool.provider_id not in PROVIDER_KINDS:
+        return
+    action = provider_action(tool.provider_id, tool.tool_id, tool.owners[0], tool.connection_id)
+    if action in ("navigate", "commit") and not re.fullmatch("[0-9a-f]{64}", arguments["snapshot"]):
+        raise ValueError("Некорректный отпечаток страницы.")
+    if action == "commit" and arguments["intent_digest_value"] != preview_digest(
+        arguments["snapshot"], arguments["ref"], arguments["preview"]
+    ):
+        raise ValueError("Описание не соответствует подтверждаемому намерению.")
+    if action == "run_program":
+        program = _canonical_field(arguments["program"])
+        _canonical_field(arguments["context"])
+        if not program or hashlib.sha256(canonical_json(program)).hexdigest() != arguments["artifact_hash"]:
+            raise ValueError("Программа не соответствует отпечатку.")
+
+
+def validate_result(tool: DeclaredTool, request: _Call, result: WireResult) -> None:
+    """Проверяет корреляцию, закрытую схему и отпечатки возвращённых данных."""
+    if result.operation_id != request.operation_id or result.status != "succeeded" and result.data:
+        raise ValueError("Ответ не соответствует вызову.")
+    if result.status != "succeeded":
+        return
+    validate_payload(tool.output_schema, result.data)
+    if tool.provider_id not in PROVIDER_KINDS:
+        return
+    action = provider_action(tool.provider_id, tool.tool_id, request.client_id, request.connection_id)
+    if action in ("observe", "navigate"):
+        refs = [item["ref"] for item in result.data["controls"]]
+        if len(set(refs)) != len(refs) or not re.fullmatch("[0-9a-f]{64}", result.data["snapshot"]):
+            raise ValueError("Некорректный снимок страницы.")
+    if action == "run_program":
+        if result.data["artifact_hash"] != request.arguments["artifact_hash"]:
+            raise ValueError("Результат другой программы.")
+        for field in ("outcome", "trace"):
+            _canonical_field(result.data[field])
+
+
 def verify_request(
     verified: VerifiedCatalog, request: WireRequest | WireRequestV2, method: str,
     *, verifier: DelegationVerifier | None = None,
@@ -583,7 +755,7 @@ def verify_request(
                 raise ValueError("Недопустимый режим исполнения.")
         elif (tool.effect == "write") != request.confirmed:
             raise ValueError("Операция не соответствует подтверждению.")
-        validate_payload(tool.input_schema, request.arguments)
+        validate_arguments(tool, request.arguments)
         if tool.knowledge_action == "rag_read" and request.arguments.keys() - {"offset"} not in (
             {"source_url"}, {"document_id", "version"},
         ):
@@ -611,3 +783,14 @@ def verify_request(
     else:
         raise ValueError("Метод протокола не разрешён.")
     return verified.external_tool(tool)
+
+
+def verify_driver(verified: VerifiedCatalog, command: DriverRequestV2, method: str) -> ExternalToolV2:
+    """Проверяет очищенную команду встроенного драйвера без восстановления полномочий делегата."""
+    if command.provider_id not in PROVIDER_KINDS or command.mode == "delegated":
+        raise ValueError("Команда не разрешена поставщиком.")
+    call = WireRequestV2(**command.model_dump(exclude={"mode"}), authorization={"mode": command.mode})
+    tool = verify_request(verified, call, method)
+    if not isinstance(tool, ExternalToolV2):
+        raise ValueError("Поставщик требует протокол v2.")
+    return tool

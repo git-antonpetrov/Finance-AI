@@ -19,7 +19,7 @@ from src.common.wire.connector import (
     PROVIDER_KINDS,
     DelegationVerifier,
     DriverRequestV2,
-    ReadAuthorization,
+    ExternalToolV2,
     VerifiedCatalog,
     WireRequest,
     WireRequestV2,
@@ -27,8 +27,9 @@ from src.common.wire.connector import (
     decode_json,
     parse_request,
     provider_action,
-    validate_payload,
+    validate_result,
     verify_catalog,
+    verify_driver,
     verify_request,
 )
 from .drivers import browser_origins, call_driver
@@ -69,16 +70,25 @@ async def parse_call(request: Request) -> WireRequest | WireRequestV2:
         raise HTTPException(422, "invalid_request") from None
 
 
+def authorize_driver_tool(
+    command: DriverRequestV2, provider: str, key: str, catalog: Path, method: str,
+) -> ExternalToolV2:
+    """Повторно сверяет метод, режим и параметры с локальным подписанным каталогом драйвера."""
+    if command.provider_id != provider or command.mode == "delegated" or provider not in PROVIDER_KINDS:
+        raise ValueError("Команда не разрешена поставщиком.")
+    _, verified = read_catalog(catalog, PROVIDER_KINDS[provider], key)
+    return verify_driver(verified, command, method)
+
+
 def authorize_driver(
     command: DriverRequestV2, provider: str, key: str, catalog: Path,
 ) -> str:
-    """Повторно сверяет очищенную команду с подписанным каталогом в процессе драйвера."""
-    if command.provider_id != provider or command.mode != "read" or provider not in PROVIDER_KINDS:
-        raise ValueError("Команда не разрешена поставщиком.")
-    _, verified = read_catalog(catalog, PROVIDER_KINDS[provider], key)
-    call = WireRequestV2(**command.model_dump(exclude={"mode"}), authorization=ReadAuthorization())
-    verify_request(verified, call, "execute")
-    return provider_action(provider, command.tool_id, command.client_id, command.connection_id)
+    """Оставляет прежним обработчикам только изначально поддержанные действия чтения."""
+    authorize_driver_tool(command, provider, key, catalog, "execute")
+    action = provider_action(provider, command.tool_id, command.client_id, command.connection_id)
+    if action not in {"accounts", "portfolio", "simulate"}:
+        raise ValueError("Драйвер не поддерживает действие.")
+    return action
 
 
 def create_app(
@@ -139,9 +149,11 @@ def create_app(
             raise HTTPException(403, "operation_not_allowed") from None
         try:
             async with asyncio.timeout(12):
-                result = await call_driver(drivers, kind, method, command, origins)
-            if result.status == "succeeded":
-                validate_payload(tool.output_schema, result.data)
+                if tool.provider_id in PROVIDER_KINDS:
+                    result = await call_driver(drivers, kind, method, command, origins, snapshot=verified)
+                else:
+                    result = await call_driver(drivers, kind, method, command, origins)
+            validate_result(tool, call, result)
             return result
         except (httpx.HTTPError, OSError, ValueError):
             # После отправки нельзя утверждать, что операция не исполнилась.

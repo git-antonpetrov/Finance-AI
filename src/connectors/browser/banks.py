@@ -1,9 +1,13 @@
 """Читает остатки в изолированном Chromium только на заранее заданных страницах банков."""
 
 import asyncio
-from decimal import Decimal
 import re
-from urllib.parse import urlsplit
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
+
+if TYPE_CHECKING:
+    from .interaction import BrowserLease
 
 ORIGINS = {
     "tbank_web": "https://www.tbank.ru",
@@ -18,12 +22,16 @@ _BALANCES = {
     "vtb_web": '[data-testid="account-amount"], [data-testid="account-balance"]',
 }
 _CHALLENGE = (
-    'input[type="password"], input[autocomplete="one-time-code"], input[autocomplete="tel"], '
-    'iframe[src*="captcha" i], [id*="captcha" i], [class*="captcha" i], [aria-label*="ПИН" i]'
+    'input[type="password"], input[autocomplete~="one-time-code" i], input[autocomplete~="current-password"], '
+    'iframe[src*="captcha" i], [id*="captcha" i], [class*="captcha" i], iframe[title*="captcha" i], '
+    'input[name*="captcha" i], input[name="otp" i], input[name="pin" i]'
 )
 _AUTH_TEXT = re.compile(
     r"подтвердите вход|введите (?:пароль|код|пин)|сессия завершена|время сессии истекло|"
-    r"подтвердите,? что вы не робот|проверка безопасности|captcha", re.IGNORECASE,
+    r"подтвердите,? что вы не робот|проверка безопасности|captcha|войдите снова|"
+    r"session expired|sign in again|enter (?:your )?(?:password|pin\b|otp\b|verification code)|"
+    r"two.factor authentication|подтвердите личность|введите одноразовый код|войдите в (?:банк|личный кабинет)",
+    re.IGNORECASE,
 )
 _CURRENCIES = {"₽": "RUB", "руб.": "RUB", "$": "USD", "€": "EUR", "¥": "CNY"}
 
@@ -47,13 +55,26 @@ def parse_balance(text: str) -> dict[str, str]:
 
 def same_origin(url: str, origin: str) -> bool:
     """Сравнивает полное имя HTTPS-источника без допуска других портов и пользовательских данных."""
-    parsed = urlsplit(url)
-    return parsed.scheme == "https" and "https://" + parsed.netloc == origin
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        origin.startswith("https://")
+        and parsed.scheme == "https" and parsed.netloc.lower() in {origin[8:], origin[8:] + ":443"}
+        and not re.search(r"[\x00-\x20\\]", url)
+    )
 
 
-async def _fetch(route) -> None:
+async def _fetch(route, *, reference: str | None = None) -> None:
     """Проверяет ответ до передачи браузеру, чтобы он не продолжил цепочку перенаправлений."""
-    response = await route.fetch(max_redirects=0, max_retries=0, timeout=5000)
+    options = {}
+    if reference is not None:
+        # Служебная метка браузера не входит в реквизиты, передаваемые банку.
+        headers = {**route.request.headers, "idempotency-key": reference}
+        headers.pop("content-length", None)
+        options = {"headers": headers, "post_data": route.request.post_data_buffer.rsplit(b"&", 1)[0]}
+    response = await route.fetch(max_redirects=0, max_retries=0, timeout=5000, **options)
     try:
         if 300 <= response.status < 400:
             raise BankUnavailable("Неожиданное перенаправление.")
@@ -89,7 +110,7 @@ async def visit(provider: str, state: dict | None) -> tuple[dict, dict]:
     async def guard(route) -> None:
         nonlocal refused
         try:
-            if same_origin(route.request.url, origin):
+            if same_origin(route.request.url, origin) and (state is None or _read_request(route.request, origin)):
                 await _fetch(route)
                 return
             if route.request.is_navigation_request():
@@ -123,3 +144,90 @@ async def visit(provider: str, state: dict | None) -> tuple[dict, dict]:
                 await browser.close()
     except Error:
         raise BankUnavailable("Не удалось подтвердить состояние браузера.") from None
+
+
+_UNSAFE_TARGET = re.compile(
+    r"(?:^|[/?#&=;._-])(?:auth|login|log[-_]?out|log[-_]?in|sign[-_]?(?:in|out)|oauth2?|relogin|"
+    r"captcha|2fa|otp|logoutall|signoff|logoff|re-auth|authorization|authenticate|"
+    r"end[-_]?session|delete|execute|commit|confirm|submit)(?=$|[/?#&=;._-])",
+    re.IGNORECASE,
+)
+
+
+def read_destination(url: str, origin: str) -> bool:
+    """Разрешает чтение внутри источника, исключая вход, выход и завершение операций."""
+    if not same_origin(url, origin):
+        return False
+    parsed = urlsplit(url)
+    target = "?".join((parsed.path, parsed.query, parsed.fragment))
+    return not _UNSAFE_TARGET.search(unquote(unquote(target)))
+
+
+def _read_request(request: Any, origin: str) -> bool:
+    """Проверяет метод и адрес до отправки документа, ресурса или запроса данных."""
+    return request.method == "GET" and read_destination(request.url, origin)
+
+
+async def check_page(page: Any, provider: str) -> None:
+    """Отклоняет неизвестные страницы, формы авторизации и запросы подтверждения."""
+    if (
+        not read_destination(page.url, ORIGINS[provider])
+        or await page.locator(_CHALLENGE).filter(visible=True).count()
+        or await page.get_by_text(_AUTH_TEXT).filter(visible=True).count()
+    ):
+        raise BankUnavailable("Требуется участие владельца.")
+
+
+async def open_page(lease: "BrowserLease", state: dict, *, history: bool = False) -> None:
+    """Открывает Chromium один раз и передаёт его ресурсы аренде до её закрытия."""
+    from playwright.async_api import Error, async_playwright
+
+    origin = ORIGINS[lease.provider]
+    target = origin + ("/mybank/" if lease.provider == "tbank_web" else "/")
+    if history:
+        target = origin + "/history"
+
+    async def guard(route) -> None:
+        """Разрешает чтение только во время подписанного запроса с действующим профилем."""
+        try:
+            if lease.busy and not lease.refused and not lease.expired():
+                if _read_request(route.request, origin):
+                    await _fetch(route)
+                    return
+                if not history and lease.submission and route.request.method == "POST":
+                    submission, lease.submission = lease.submission, None
+                    reference = await submission(route.request)
+                    await _fetch(route, reference=reference)
+                    return
+        except (BankUnavailable, Error, ValueError, OSError):
+            pass
+        lease.refused = True
+        await route.abort()
+
+    async def close_socket(ws) -> None:
+        """Блокирует отдельный сетевой канал страницы."""
+        lease.refused = True
+        await ws.close()
+
+    try:
+        playwright = await lease.resources.enter_async_context(async_playwright())
+        browser = await playwright.chromium.launch(headless=True, chromium_sandbox=True, timeout=4000)
+        lease.resources.push_async_callback(browser.close)
+        context = await browser.new_context(
+            storage_state=state, service_workers="block", accept_downloads=False, locale="ru-RU",
+            java_script_enabled=not history,
+        )
+        lease.context = context
+        await context.route("**/*", guard)
+        await context.route_web_socket("**/*", close_socket)
+        lease.page = await context.new_page()
+        def reject_popup(popup: Any) -> None:
+            """Запоминает открытие дополнительной вкладки даже после её закрытия."""
+            lease.refused = True
+
+        context.on("page", reject_popup)
+        response = await lease.page.goto(target, wait_until="domcontentloaded", timeout=5000)
+        if history and (response is None or response.status != 200 or lease.page.url != target):
+            raise BankUnavailable("История банка недоступна.")
+    except Error:
+        raise BankUnavailable("Не удалось открыть страницу банка.") from None

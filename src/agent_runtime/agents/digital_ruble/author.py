@@ -306,3 +306,34 @@ def _verify_authored_datetime(requested: str | None, authored: str | None, timez
     if original is not None and proposed is not None and original.astimezone(UTC) != proposed.astimezone(UTC):
         raise DigitalAuthorError("Автор контрактов изменил время исполнения или срок действия сделки.")
     return original if original is not None else proposed
+
+
+def program_schema() -> dict:
+    """Передаёт модели выбор маршрута и грамматику исходника без вычисляемого отпечатка."""
+    block = {"type": "array", "items": {"type": "array"}}
+    name = {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}
+    number = {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}
+
+    def record(**fields: dict) -> dict:
+        """Запрещает дополнительные поля в объекте модели."""
+        return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+    event = record(id=name, name=name, timestamp=number)
+    return {
+        **record(
+            program=record(version={"const": 2}, init=block, each=block, finish=block),
+            context=record(balance=number, as_of=number, events={"type": "array", "maxItems": 64, "items": event}),
+        ),
+        "description": (
+            "Обычное действие направь профильному инструменту. Если данных не хватает, выбери clarify. "
+            "Для нестандартной условной выплаты выбери external с этим run_program и создай оригинальную "
+            "программу только для эмуляции. Не выдумывай события. Суммы в копейках, время в секундах Unix. "
+            "Блоки инструкций: init один раз, each для каждого события по времени, finish на as_of. "
+            'Инструкции: ["reserve",N], ["refund",N], ["release","имя",N], ["split","имя",N,"имя2",N], '
+            '["if",B,блок,["elif",B,блок],["else",блок]] (elif и else необязательны). '
+            'N: int64, ["balance"], ["locked"], ["released"], ["refunded"], ["timestamp"], ["as_of"] '
+            'или [оператор,N,N] с + - * // %. B: ["event","имя"], [сравнение,N,N] с == != < <= > >=, '
+            '["and",B,B], ["or",B,B], ["not",B]. Имена латиницей, payer зарезервировано. '
+            "Не более 256 узлов, глубина до 12."
+        ),
+    }

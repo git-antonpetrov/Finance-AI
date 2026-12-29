@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from src.common.wire.connector import (
     DelegationProof, DriverRequestV2, ExternalTool, ExternalToolV2, WireResult, canonical_json, intent_digest,
-    validate_payload,
+    validate_arguments, validate_payload,
 )
 
 from . import reconciliation, selection
@@ -84,6 +84,10 @@ class DynamicRuntime:
         self.gateway = gateway
         self.privacy = privacy
         self.path = path
+
+    def _draining(self) -> bool:
+        """Выбирает внутренний путь сверки при отключении записи в шлюзе."""
+        return getattr(self.gateway, "writes_enabled", True) is False
 
     def available(self, client_id: str) -> dict[str, ExternalTool]:
         """Получает свежий каталог владельца для одного решения Supervisor."""
@@ -184,7 +188,7 @@ class DynamicRuntime:
                 resolved[field] = self.privacy.resolve_token(value, principal=principal, strict=True)
             else:
                 self._check_plain(value, principal)
-        validate_payload(tool.input_schema, resolved)
+        validate_arguments(tool, resolved)
         return resolved
 
     def _check_plain(self, value: Any, principal: PrivacyPrincipal) -> None:
@@ -222,6 +226,8 @@ class DynamicRuntime:
         operation_id = str(uuid4())
         client_id = principal.owner_client_id
         try:
+            if tool.effect == "write" and self.available(client_id).get(tool.tool_id) != tool:
+                return _failure()
             if cancel_operation_id:
                 try:
                     original = self._read(cancel_operation_id, principal)
@@ -305,7 +311,10 @@ class DynamicRuntime:
             if state.get("guarded") is not False and authorize is None:
                 return reconciliation.escalate(uncertain) if checking else _failure()
             client_id = principal.owner_client_id
-            tool = self.available(client_id).get(tool_id)
+            if checking and self._draining():
+                tool = self.gateway._pending_tool(client_id, state)
+            else:
+                tool = self.available(client_id).get(tool_id)
             identity = ("digest", "kind", "version", "provider_id", "connection_id", "domain")
             if tool is None or tool.effect != "write" or any(getattr(tool, key) != draft[key] for key in identity):
                 return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
@@ -386,10 +395,13 @@ class DynamicRuntime:
             return reconciliation.escalate(uncertain) if checking else self._reject(state, principal, previous)
 
         try:
-            reply = self.gateway.call(
-                tool, client_id=client_id, arguments=arguments, operation_id=target_id,
-                method=method, confirmed=not checking,
-            )
+            if checking and self._draining():
+                reply = self.gateway._recover_status(tool, client_id, claimed)
+            else:
+                reply = self.gateway.call(
+                    tool, client_id=client_id, arguments=arguments, operation_id=target_id,
+                    method=method, confirmed=not checking,
+                )
             status = reply.status
             data = self._safe_data(reply, principal)
             state = claimed
@@ -469,7 +481,10 @@ class DynamicRuntime:
             available = self.select_delegated_write(principal, tool)
             evidence_expires_at: datetime | None = None
             if saved:
-                if available is None:
+                if self._draining():
+                    if self.gateway._pending_tool(owner, state) != tool:
+                        return uncertain
+                elif available is None:
                     return uncertain
                 checking = True
             else:
@@ -554,10 +569,13 @@ class DynamicRuntime:
             else uncertain
         )
         try:
-            reply = self.gateway.call(
-                tool, client_id=store.owner, arguments=arguments, operation_id=key,
-                method="get_status" if checking else "execute", proof=proof,
-            )
+            if checking and self._draining():
+                reply = self.gateway._recover_status(tool, store.owner, state)
+            else:
+                reply = self.gateway.call(
+                    tool, client_id=store.owner, arguments=arguments, operation_id=key,
+                    method="get_status" if checking else "execute", proof=proof,
+                )
             if reply.operation_id != key:
                 return uncertain
             status, data = reply.status, self._safe_data(reply, principal)

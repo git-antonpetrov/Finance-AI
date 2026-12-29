@@ -11,3 +11,4 @@
 !src/connectors/browser/banks.py
 !src/connectors/browser/profiles.py
 !src/connectors/browser/bank_driver.py
+!src/connectors/browser/interaction.py

@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from src.agent_runtime.agents.supervisor import execution
@@ -40,6 +41,7 @@ from tests.agent_runtime.test_agent_runtime_service import (
     issuer as issuer,
 )
 from tests.agent_runtime.test_authority import Provider, TERMS, _prepare
+from tests.connectors.test_connector_wire import GatewayFixture, _body, _signed as signed_catalog
 from tests.connectors.test_connectors import _delegate, _public, _publish
 
 
@@ -843,3 +845,68 @@ def test_restart_dispatch_through_runtime(delegated, phase: str) -> None:
         expected = {"sending": ["get_status"], "response": ["execute", "get_status"]}.get(phase, ["execute"])
         assert [c.kwargs["method"] for c in remote.call_args_list] == expected
         assert {c.kwargs["operation_id"] for c in remote.call_args_list} == {key}
+
+
+@pytest.mark.parametrize("change", ["none", "revision", "binding", "expiry", "timeout"])
+def test_status_only_after_restart(tmp_path: Path, change: str) -> None:
+    """После потери ответа разрешает только сверку по действующему снимку и исходной отправке."""
+    signer = Ed25519PrivateKey.generate()
+    gateway = GatewayFixture(tmp_path, signer)
+    tool = gateway.available("alice")["other.plan"]
+    principal = PrivacyPrincipal("alice", PrivacyScope.DIALOG, "thread")
+    path = str(tmp_path / "state.db")
+    with PrivacyEngine.for_runtime() as privacy:
+        runtime = DynamicRuntime(gateway, privacy, path)
+        params = dict(principal=principal, arguments={"day": 1}, allowed_tokens=())
+
+        def draft() -> dict:
+            """Создаёт отдельное подтверждение на каждое намерение."""
+            value = runtime.run(tool, **params)["confirmation"]
+            return {name: value[name] for name in ("operation_id", "draft_hash")}
+
+        first, second = draft(), draft()
+        gateway.outcome = "timeout"
+        assert runtime.resume(**first, principal=principal, approved=True)["status"] == "operation_uncertain"
+        assert gateway.calls == ["execute"]
+        cancel = dict(params, cancel_operation_id=first["operation_id"], arguments={})
+        cancellation = runtime.run(tool, **cancel)["confirmation"]
+        readonly = GatewayFixture(tmp_path, signer, writes=False)
+        readonly.catalogs = gateway.catalogs.copy()
+        runtime = DynamicRuntime(readonly, privacy, path)
+        assert not runtime.available("alice")
+        assert runtime.run(tool, **params)["status"] == "operation_rejected"
+        assert runtime.run(tool, **cancel)["status"] == "operation_rejected"
+        for pending in (second, cancellation):
+            assert runtime.resume(
+                pending["operation_id"], draft_hash=pending["draft_hash"], principal=principal, approved=True,
+            )["status"] == "operation_rejected"
+        with pytest.raises(PermissionError):
+            runtime.resume(**first, principal=PrivacyPrincipal("bob", PrivacyScope.DIALOG, "thread"), approved=True)
+        with pytest.raises(ExternalDenied):
+            readonly.call(tool, client_id="alice", arguments={}, operation_id=first["operation_id"], method="get_status")
+        if change == "revision":
+            readonly.catalogs["api"] = signed_catalog(signer, _body(2))
+        elif change == "expiry":
+            readonly.catalogs["api"] = signed_catalog(signer, dict(_body(), expires_at=1))
+        elif change == "binding":
+            with closing(postgres.open_postgres(path)) as db:
+                db.execute("UPDATE connector_sends SET binding=%s", ("0" * 64,))
+        if change == "timeout":
+            snapshot = readonly._load("api")
+            with patch.object(readonly, "_load", side_effect=[snapshot, httpx.ReadTimeout("catalog")]):
+                result = runtime.resume(**first, principal=principal, approved=True)
+            assert result["status"] == "operation_uncertain" and not readonly.calls
+            assert runtime.resume(**first, principal=principal, approved=True)["status"] == "operation_completed"
+            assert readonly.calls == ["get_status"]
+            return
+        result = runtime.resume(**first, principal=principal, approved=True)
+        if change == "none":
+            assert result["status"] == "operation_completed"
+            assert runtime.resume(**first, principal=principal, approved=True) == result
+            assert readonly.calls == ["get_status"]
+            readonly.catalogs["api"] = signed_catalog(signer, _body(2))
+            assert not readonly.available("alice")
+            assert not gateway.available("alice")
+        else:
+            assert result["status"] == "operation_uncertain" and result["requires_manual_review"]
+            assert not readonly.calls

@@ -21,7 +21,7 @@ from scripts.security.build_knowledge_catalog import declarations
 from scripts.security.build_provider_catalog import declarations as provider_declarations
 from src.common.wire.connector import (
     BANK_PROVIDERS, KINDS, PROVIDER_KINDS, Catalog, CatalogV2, DelegationVerifier, DriverRequestV2, WireRequest,
-    WireResult, canonical_json, intent_digest, parse_request,
+    WireResult, canonical_json, intent_digest, parse_request, preview_digest, provider_schemas, provider_tool_id,
 )
 from src.connectors import service
 from src.connectors.api import knowledge
@@ -388,12 +388,12 @@ def test_provider_catalog_boundary(
     }
     sent = []
 
-    async def dispatch(directory, channel, method, command, origins):
+    async def dispatch(directory, channel, method, command, origins, *, snapshot):
         """Проверяет снятие полномочий, привязку драйвера и точный маршрут."""
         assert isinstance(command, DriverRequestV2)
         action = service.authorize_driver(command, provider, _public(signer), path)
         assert action == ("simulate" if kind == "sandbox" else "accounts")
-        route, envelope = driver_envelope(channel, method, command, origins)
+        route, envelope = driver_envelope(channel, method, command, origins, snapshot=snapshot)
         assert route == {"sandbox": "/v2/execute", "browser": "/v2/scenario", "mcp": "/mcp"}[kind]
         assert b"authorization" not in canonical_json(envelope)
         with pytest.raises(ValueError):
@@ -446,3 +446,60 @@ def test_connector_isolation() -> None:
             f"./.secrets/connectors/{kind}:/app/catalog:ro",
         ]
         assert f"connector_{kind}_socket:/app/connectors/{kind}:ro" in services["agent-runtime"]["volumes"]
+
+
+def test_confirmed_browser_methods(signer: Ed25519PrivateKey, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сверяет режим, метод, намерение и квитанцию на обеих границах драйвера."""
+    provider = "sber_web"
+    domain, inputs, outputs = provider_schemas(provider, "commit")
+    tool_id = provider_tool_id(provider, "commit", "owner", "one")
+    tool = dict(
+        tool_id=tool_id, domain=domain, version=1, provider_id=provider, owners=["owner"], connection_id="one",
+        effect="write", description="Подтвердить", input_schema=inputs, output_schema=outputs,
+        supports_status=True, supports_cancel=True,
+    )
+    body = dict(protocol=2, kind="browser", revision=1, expires_at=int(time.time()) + 60, tools=[tool])
+    raw = canonical_json(body)
+    path = tmp_path / "catalog.json"
+    path.write_bytes(canonical_json({"catalog": body, "signature": base64.b64encode(signer.sign(raw)).decode()}))
+    preview = canonical_json({"action": "transfer", "fields": {"amount": "1.20", "currency": "RUB"}}).decode()
+    args = dict(snapshot="a" * 64, ref="confirm", preview=preview)
+    args["intent_digest_value"] = preview_digest(**args)
+    data = dict(
+        protocol=2, authorization={"mode": "user_confirmed"}, client_id="owner", connection_id="one",
+        provider_id=provider, tool_id=tool_id, operation_id="op", arguments=args, digest=hashlib.sha256(raw).hexdigest(),
+    )
+    sent = []
+
+    async def dispatch(directory, channel, method, command, origins, *, snapshot):
+        """Повторно авторизует команду и имитирует потерю ответа на запись."""
+        route, envelope = driver_envelope(channel, method, command, origins, snapshot=snapshot)
+        assert route == "/v2/scenario" and envelope["method"] == method
+        assert service.authorize_driver_tool(command, provider, _public(signer), path, method).tool_id == tool_id
+        with pytest.raises(ValueError):
+            service.authorize_driver(command, provider, _public(signer), path)
+        sent.append(method)
+        if method == "execute":
+            raise TimeoutError
+        if method == "cancel":
+            return WireResult(operation_id="op", status="succeeded", data={"receipt": "missing_summary"})
+        return WireResult(operation_id="op", status="succeeded", data={"receipt": "ok", "summary": "Готово"})
+
+    monkeypatch.setattr(service, "call_driver", dispatch)
+    origins = json.dumps({provider: "https://bank.example"})
+    with TestClient(service.create_app("browser", _public(signer), path, tmp_path, origins)) as client:
+        for patch in (
+            {"arguments": dict(args, ref="other")}, {"authorization": {"mode": "read"}},
+            {"arguments": dict(args, preview=preview.replace("1.20", "1.21"))},
+            {"arguments": dict(args, snapshot="x" * 64)}, {"client_id": "other"},
+        ):
+            assert client.post("/v1/execute", json=data | patch).status_code == 403
+        assert client.post("/v1/cancel", json=data).status_code == 403
+        empty = dict(data, arguments={})
+        status = dict(empty, authorization={"mode": "status"})
+        assert client.post("/v1/cancel", json=status).status_code == 403
+        assert client.post("/v1/get_status", json=empty).status_code == 403
+        assert client.post("/v1/execute", json=data).status_code == 502
+        assert client.post("/v1/get_status", json=status).status_code == 200
+        assert client.post("/v1/cancel", json=empty).status_code == 502
+    assert sent == ["execute", "get_status", "cancel"]

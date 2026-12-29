@@ -73,6 +73,12 @@ class Profile:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
 
+    def version(self) -> tuple[int, int]:
+        """Отличает текущий файл от заменённого при повторном входе."""
+        info = self.path.lstat()
+        _private(info)
+        return info.st_ino, info.st_ctime_ns
+
     def _cipher(self) -> AESGCM:
         """Принимает отдельный 256-битный ключ, смонтированный только в драйвер и операторскую сессию."""
         key = _read(Path(os.getenv("BROWSER_KEY_FILE", "/app/keys/profile.key")), 32)
@@ -113,6 +119,39 @@ class Profile:
                 os.replace(pending, self.path)
             finally:
                 pending.unlink(missing_ok=True)
+
+    def _operation(self, operation_id: str) -> tuple[Path, bytes]:
+        """Отделяет журнал отправок от сессии, чтобы повторный вход не разрешал повтор платежа."""
+        binding = self.binding + b"/commit/" + operation_id.encode()
+        return self.path.with_name(hashlib.sha256(binding).hexdigest() + ".operation"), binding
+
+    def lookup(self, operation_id: str) -> dict | None:
+        """Проверяет привязку попытки к профилю и операции под блокировкой профиля."""
+        path, binding = self._operation(operation_id)
+        try:
+            raw = _read(path, 32768)
+        except FileNotFoundError:
+            return None
+        try:
+            return json.loads(self._cipher().decrypt(raw[:12], raw[12:], binding))
+        except (InvalidTag, ValueError):
+            raise ProfileUnavailable("Запись об отправке повреждена.") from None
+
+    def reserve(self, operation_id: str, record: dict) -> None:
+        """Закрепляет единственную попытку до сетевого вызова даже при аварии процесса."""
+        path, binding = self._operation(operation_id)
+        nonce = os.urandom(12)
+        raw = nonce + self._cipher().encrypt(nonce, canonical_json(record), binding)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as target:
+            target.write(raw)
+            target.flush()
+            os.fsync(fd)
+        directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def revoke(self) -> None:
         """Удаляет локальное состояние. Банковская сессия отзывается отдельно у банка."""

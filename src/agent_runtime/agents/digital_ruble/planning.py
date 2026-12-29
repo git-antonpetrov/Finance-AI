@@ -4,6 +4,8 @@ import hashlib
 import re
 
 from src.common.wire.connector import canonical_json, provider_schemas, validate_payload
+from .author import program_schema as program_schema
+from .program import compile_artifact as compile_artifact, verified_result
 
 _PAYMENT = re.compile(r"\b(?:оплат\w*|заплат\w*|плат[её]ж\w*|перевед\w*|перевод\w*|выплат\w*|заблокир\w*)")
 _WHEN = re.compile(r"\b(?:когда|если|после|при|пока|по факту|до подтверждения)\b")
@@ -62,4 +64,24 @@ def report(inputs: dict, outcome: dict) -> dict:
             "simulated": True, "program": {key: inputs[key] for key in _TERMS},
             "artifact_hash": inputs["artifact_hash"],
         },
+    }
+
+
+def program_report(inputs: dict, outcome: dict) -> dict:
+    """Показывает только подтверждённую эмуляцию программы с тем же отпечатком."""
+    try:
+        if outcome.get("status") != "external_result":
+            raise ValueError("Нет результата.")
+        data = verified_result(inputs, outcome["external_data"]["data"])
+    except (ValueError, KeyError, TypeError):
+        return {"status": "branch_unavailable", "message": "Песочница не подтвердила эмуляцию. Перевода не было."}
+    result = data["outcome"]
+    return {
+        **outcome,
+        "message": (
+            f"Эмуляция цифрового рубля. В резерве {result['locked']} коп., "
+            f"выплачено {sum(result['paid'].values())} коп., возвращено {result['refunded']} коп. "
+            "Реальные деньги не переводились."
+        ),
+        "digital_data": {"simulated": True, **data},
     }
