@@ -208,6 +208,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_knowledge_limits.py">
       <Link>Agent Runtime\test_knowledge_limits.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_m1_end_to_end.py">
+      <Link>Agent Runtime\test_m1_end_to_end.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_memory_goals.py">
       <Link>Agent Runtime\test_memory_goals.py</Link>
     </Compile>

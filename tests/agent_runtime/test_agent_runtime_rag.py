@@ -296,12 +296,17 @@ def _client(
     )
 
 
-def test_cli_uses_signed_catalog_for_search_and_portions(monkeypatch, capsys) -> None:
-    """Один и тот же владелец запрашивает поиск и дочитывает подтверждённую редакцию."""
+def test_cli_uses_signed_catalog_for_search_and_portions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Требует контекст задачи для поиска и позволяет владельцу дочитывать подтверждённую редакцию."""
+    from tests.agent_runtime.test_agent_runtime import _seed_entitlement_and_job
 
+    db_path = tmp_path / "runtime.db"
     gateway = OfflineGateway()
     model = Model()
     # Поиск через каталог не требует сертификатов канала отчётности.
+    monkeypatch.setenv("TEST_RUNTIME_STATE", str(db_path))
     monkeypatch.setenv("AGENT_RUNTIME_RAG_PROVIDER", "disabled")
     monkeypatch.setenv("VERTEX_PROJECT", "demo-project")
     monkeypatch.setenv("MAIN_MODEL_NAME", "vertex_ai/gemini-4-neon")
@@ -309,12 +314,32 @@ def test_cli_uses_signed_catalog_for_search_and_portions(monkeypatch, capsys) ->
     monkeypatch.setattr(cli, "_read_message", lambda: "Найди инструкцию, моя почта user@example.test")
     monkeypatch.setattr(execution, "VertexModel", lambda config: model)
     monkeypatch.setattr(execution.ExternalGateway, "from_env", lambda: gateway)
-    assert cli.main() == 0
-    result = json.loads(capsys.readouterr().out)
+
+    job_context = _seed_entitlement_and_job(db_path, "owner", tier="Free", version=1)
+
+    # Прямой CLI без подтверждённого контекста задачи отклоняется до обращения к модели и каталогу.
+    assert cli.main() == 2
+    captured = capsys.readouterr()
+    assert "контекст задачи" in captured.err
+    assert model.messages == []
+    assert gateway.calls == []
+
+    # Поиск с подтверждённым контекстом задачи выполняет поиск по подписанному каталогу без утечки ПДн.
+    result = execution.execute(
+        client_id="owner",
+        thread_id="rag-catalog-thread",
+        message="Найди инструкцию, моя почта user@example.test",
+        approved=None,
+        operation_id=None,
+        draft_hash=None,
+        job_context=job_context,
+    )
     assert result["status"] == "rag_results" and result["knowledge_data"]["sufficient"]
     assert len(model.messages) == 1
     assert len(gateway.queries) == 1 and "инструкцию" in gateway.queries[0]
     assert "@" not in gateway.queries[0] and "[" not in gateway.queries[0]
+
+    # Дочитывание подтверждённой редакции источника через CLI доступно тому же владельцу.
     monkeypatch.setattr(sys, "argv", ["agent_runtime", "--client-id", "owner", "--rag-source", "7", "v1"])
     assert cli.main() == 0
     assert json.loads(capsys.readouterr().out) == {"text": "Срок составляет неделю."}
