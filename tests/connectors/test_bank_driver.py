@@ -591,3 +591,71 @@ def test_chromium_commit(case: str, private_store: Path, monkeypatch: pytest.Mon
         assert outcome["status"] == {"unknown": "uncertain", "failed": "rejected"}.get(case, "succeeded")
         assert call("alice", operation="op", **args) == outcome
         assert len(posts) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "third_party", "legacy_transfer", "legacy_payment", "self", "unknown", "digest", "tamper", "stale", "guard",
+])
+def test_chromium_commit_action_matrix(case: str, private_store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет канонический перевод третьему лицу и отказ без вывода типа из полей."""
+    pytest.importorskip("playwright.async_api")
+    origin = ORIGINS["alfa_web"]
+    posts = []
+    payment = case == "legacy_payment"
+    fields = {"amount": "21.05", "currency": "RUB", "recipient": "Alice", "source_account": "A42"}
+    action = {
+        "third_party": "transfer_third_party",
+        "legacy_transfer": "transfer",
+        "legacy_payment": "payment",
+        "self": "transfer_self",
+        "unknown": "wire",
+    }.get(case, "transfer_third_party")
+    form_path = "/payments" if payment else "/transfers"
+    button = "Pay" if payment else "Transfer now"
+
+    async def fixture(route, *, reference=None) -> None:
+        """Имитирует форму перевода или платежа и не принимает чужой адрес отправки."""
+        request = route.request
+        if request.method == "POST":
+            assert request.url == origin + form_path and reference
+            posts.append(reference)
+            html = "OK"
+        elif request.url == origin + "/history":
+            row = dict(fields, receipt="R42", status="succeeded")
+            html = f'<section data-reference="{posts[0]}">' + "".join(
+                f'<span data-field="{name}">{value}</span>' for name, value in row.items()
+            ) + "</section>"
+        else:
+            hook = "this.recipient.value='Other'" if case == "guard" else ""
+            html = f"""
+            <form method="post" action="{form_path}" onsubmit="{hook}">
+            <label>Amount<input name="amount" value="21.05"></label>
+            <select name="currency" aria-label="Currency"><option selected>RUB</option></select>
+            <input readonly name="source_account" value="A42">
+            <input name="recipient" value="Alice"><button>{button}</button></form>
+            """
+        await route.fulfill(content_type="text/html; charset=utf-8", body=html)
+
+    monkeypatch.setattr(banks, "_fetch", fixture)
+    for call in _signed_calls(private_store):
+        view = call("alice")["data"]
+        ref = next(c["ref"] for c in view["controls"] if c["label"] == button)
+        preview = canonical_json({"action": action, "fields": fields}).decode()
+        args = dict(snapshot="a" * 64 if case == "stale" else view["snapshot"], ref=ref, preview=preview)
+        if case == "digest":
+            with pytest.raises(ValueError):
+                call("alice", operation="op", **args, intent_digest_value="0" * 64)
+            assert not posts
+            continue
+        args["intent_digest_value"] = preview_digest(**args)
+        if case == "tamper":
+            args["preview"] = canonical_json({"action": action, "fields": dict(fields, amount="99.00")}).decode()
+            with pytest.raises(ValueError):
+                call("alice", operation="op", **args)
+            assert not posts
+            continue
+        result = call("alice", operation="op", **args)
+        if case in {"self", "unknown", "stale", "guard"}:
+            assert result["status"] == "rejected" and not posts
+            continue
+        assert result["data"]["receipt"] == "R42" and len(posts) == 1

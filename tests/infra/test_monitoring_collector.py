@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from scripts.monitoring import collect_metrics as collector
-from src.admin.servers.app.services.monitoring import snapshot
+from src.admin.servers.app.services.monitoring import network_catalog, snapshot
 from src.agent_runtime.api import healthcheck
 
 
@@ -58,10 +58,7 @@ def test_documented_map_channels_match_compose() -> None:
             assert key not in observed_reference
             observed_reference.add(key)
         else:
-            assert edge["network"] is None and target["network_mode"] == "none"
-            source_volumes = {mount.split(":")[0] for mount in source["volumes"]}
-            target_volumes = {mount.split(":")[0] for mount in target["volumes"]}
-            assert any(volume.endswith("_socket") for volume in source_volumes & target_volumes)
+            assert edge["network"] is None and edge["protocol"] == "Unix socket"
     assert {
         ("document-worker", "postgres-db", 5432),
         ("document-worker", "redis", 6379),
@@ -69,6 +66,47 @@ def test_documented_map_channels_match_compose() -> None:
     }.issubset(observed_reference)
     assert ("vector-worker", "redis", 6379) not in observed_reference
     assert observed_reference == collector._EXPECTED_TCP
+
+
+def test_unix_socket_routes_match_compose() -> None:
+    """Проверяет направление каждого канала от читателя тома к владельцу сокета."""
+    compose = yaml.safe_load((collector.ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    links = network_catalog._read(collector.ROOT / "docs/security/docker-links.json")
+    routes = {
+        ("app-server", "admin-device-renewal"): {"admin_device_renewal_socket"},
+        ("user-edge", "user-server"): {"user_mobile_socket"},
+        ("user-server", "agent-runtime"): {"agent_runtime_socket"},
+        ("agent-runtime", "user-server"): {"user_issue_socket", "user_check_socket"},
+        ("connector-api", "rag-connector"): {"rag_driver_socket"},
+        ("connector-api", "tavily-driver"): {"tavily_driver_socket"},
+        ("connector-sandbox", "digital-demo-driver"): {"connector_sandbox_drivers"},
+        ("connector-mcp", "tinvest-mcp-driver"): {"connector_mcp_drivers"},
+    }
+    offline = {"admin-device-renewal", "digital-demo-driver"}
+    for channel in ("api", "browser", "mcp", "sandbox"):
+        gateway = f"connector-{channel}"
+        offline.add(gateway)
+        routes["agent-runtime", gateway] = {f"connector_{channel}_socket"}
+        routes[gateway, "user-server"] = {"user_check_socket"}
+    for bank in ("tbank", "sber", "alfa", "vtb"):
+        routes["connector-browser", f"{bank}-web-driver"] = {f"{bank}_web_driver_socket"}
+
+    assert {(link.origin, link.to) for link in links if link.port is None} == set(routes)
+    for (source, target), volumes in routes.items():
+        for volume in volumes:
+            assert volume in compose["volumes"]
+            readers = set()
+            writers = set()
+            for name, service in services.items():
+                for mount in service.get("volumes", []):
+                    if mount.startswith(f"{volume}:"):
+                        (readers if mount.endswith(":ro") else writers).add(name)
+            assert source in readers
+            assert writers == {target}
+    for name in offline:
+        assert services[name]["network_mode"] == "none"
+        assert not services[name].get("networks")
 
 
 def test_systemd_socket_check() -> None:

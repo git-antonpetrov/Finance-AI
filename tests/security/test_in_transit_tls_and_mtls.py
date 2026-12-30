@@ -72,7 +72,7 @@ def test_docker_compose_network_microsegmentation():
 
     # 8. Admin Server и RAG API изолированы от edge_net и друг от друга
     admin_nets = set(services["app-server"].get("networks", []))
-    assert admin_nets == {"admin_net", "data_net", "vertex_net"}, "Admin Server не должен иметь прямого подключения к edge_net"
+    assert admin_nets == {"admin_net", "data_net"}
     rag_nets = set(services["rag-api"].get("networks", []))
     assert rag_nets == {"rag_api_net", "data_net", "vertex_net"}, "RAG API не должен иметь прямого подключения к edge_net или admin_net"
 

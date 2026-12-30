@@ -18,7 +18,7 @@ if [[ ! -t 0 ]]; then
 fi
 if [[ ! -f "${FIN_AGENT_CONTAINER}" ]]; then
     echo "[-] Контейнер LUKS не найден: ${FIN_AGENT_CONTAINER}" >&2
-    echo "    Подготовка хоста: sudo bash scripts/host_bootstrap.sh" >&2
+    echo "    Подготовка хоста: sudo bash scripts/deploy/bootstrap_host.sh" >&2
     exit 1
 fi
 

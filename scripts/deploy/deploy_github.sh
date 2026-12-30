@@ -99,7 +99,8 @@ restore_tracked_file_modes() {
 }
 
 test -x .venv/bin/python
-test -f .env && test ! -L .env
+test -f .env
+test ! -L .env
 test "$(git_site branch --show-current)" = main
 test -z "$(git_site status --porcelain)"
 volume=$(dirname "$project")
@@ -116,7 +117,10 @@ curl --fail --silent --show-error --retry 2 --max-time 12 \
     "https://api.github.com/repos/$repository/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$revision&per_page=1" |
     python3 -c 'import json, sys
 runs = json.load(sys.stdin)["workflow_runs"]
-ok = bool(runs) and runs[0]["head_sha"] == sys.argv[1] and runs[0]["conclusion"] == "success"
+ok = bool(runs) and all(runs[0].get(key) == value for key, value in {
+    "head_sha": sys.argv[1], "head_branch": "main", "event": "push",
+    "status": "completed", "conclusion": "success",
+}.items())
 if not ok:
     sys.exit("CI не подтверждён для запрошенного коммита")' "$revision"
 
@@ -130,62 +134,198 @@ mapper=$(basename "$mount_source")
     exit 1
 }
 stage=$(mktemp -d "$volume/github-deploy.XXXXXXXX")
-mkdir "$stage/source"
-git_site archive "$revision" | tar -xf - -C "$stage/source"
-cp --preserve=mode,ownership -- .env "$stage/env.before"
-chmod 600 "$stage/env.before"
+# Сохраняет исходный .env в закрытый файл каталога выпуска. Частичную копию
+# не оставляет: пишет во временный файл, сверяет с оригиналом и только затем
+# переименовывает.
+install_env_before() {
+    local partial
+    partial=$(mktemp "$stage/env.before.part.XXXXXXXX")
+    if ! cp --preserve=mode,ownership -- "$project/.env" "$partial"; then
+        rm -f -- "$partial"
+        echo 'Не удалось сохранить исходный .env.' >&2
+        return 1
+    fi
+    if ! cmp -s -- "$project/.env" "$partial"; then
+        rm -f -- "$partial"
+        echo 'Копия исходного .env не совпала с оригиналом.' >&2
+        return 1
+    fi
+    chmod 600 -- "$partial"
+    mv -f -- "$partial" "$stage/env.before"
+}
 
-# Сборка идёт под временными тегами: рабочие контейнеры пока не меняются.
-live=(docker compose)
+# Возвращает успех, если исходный env.before нужно оставить: рабочий .env
+# изменился, исчез или сверка невозможна.
+env_before_must_keep() {
+    if [[ -z "${stage:-}" || ! -f "$stage/env.before" || -L "$stage/env.before" ]]; then
+        return 1
+    fi
+    if [[ ! -f "$project/.env" || -L "$project/.env" ]]; then
+        return 0
+    fi
+    if cmp -s -- "$stage/env.before" "$project/.env"; then
+        return 1
+    fi
+    return 0
+}
+
+# Удаляет эфемерные файлы каталога выпуска и не трогает env.before.
+discard_ephemeral_stage_contents() {
+    local entry base
+    for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
+        if [[ ! -e "$entry" && ! -L "$entry" ]]; then
+            continue
+        fi
+        base=$(basename -- "$entry")
+        if [[ "$base" == "env.before" ]]; then
+            continue
+        fi
+        rm -rf -- "$entry"
+    done
+}
+
+# Освобождает каталог выпуска. Исходный env.before остаётся в уникальном
+# закрытом каталоге, если копия ещё нужна. Весь каталог удаляется только
+# когда рабочий .env совпадает с сохранённым оригиналом.
+release_deploy_stage() {
+    if [[ -z "${stage:-}" || ! -d "$stage" ]]; then
+        return 0
+    fi
+    if env_before_must_keep; then
+        if ! chmod 600 -- "$stage/env.before"; then
+            echo 'Не удалось ограничить режим сохранённой копии .env.' >&2
+            return 1
+        fi
+        if ! chmod 700 -- "$stage"; then
+            echo 'Не удалось ограничить режим каталога выпуска.' >&2
+            return 1
+        fi
+        discard_ephemeral_stage_contents
+        printf 'Сохранена исходная копия .env: %s\n' "$stage/env.before"
+        return 0
+    fi
+    rm -rf -- "$stage"
+}
+
+cleanup_ephemeral_stage() {
+    local status=$?
+    trap - EXIT
+    if ! release_deploy_stage; then
+        echo 'Не удалось безопасно освободить каталог выпуска.' >&2
+        if ((status == 0)); then
+            status=1
+        fi
+    fi
+    exit "$status"
+}
+trap cleanup_ephemeral_stage EXIT
+mkdir "$stage/source"
+git_site archive "$revision" | (umask 022; tar -xf - -C "$stage/source")
+install_env_before
+
+# Проверяет тип хранилища и выбирает профили по правилам проверенной ревизии.
+unset USER_API_ENABLED AGENT_RUNTIME_ISSUER_KEY AGENT_RUNTIME_PROOF_KEY AGENT_RUNTIME_CONNECTOR_KEY
+profiles=$(.venv/bin/python -I -c 'import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deploy_prod import release_profiles, _read_docker_storage_root
+if _read_docker_storage_root("docker") != sys.argv[2]:
+    sys.exit("Изменился каталог Docker")
+print(",".join(release_profiles(Path(".env"))))' "$stage/source/scripts/deploy" "$docker_root")
+export COMPOSE_PROFILES="$profiles"
+live=(docker compose --env-file "$project/.env" -f "$project/docker-compose.yml")
+IFS=, read -ra selected <<<"$profiles"
+for profile in "${selected[@]}"; do
+    live+=(--profile "$profile")
+done
 name=$("${live[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
 candidate=(docker compose --env-file "$project/.env" --project-directory "$stage/source" -p "$name"
     -f "$stage/source/docker-compose.yml")
-"${candidate[@]}" config --format json | python3 -c 'import json, sys
+for profile in "${selected[@]}"; do
+    candidate+=(--profile "$profile")
+done
+"${candidate[@]}" config --format json | .venv/bin/python -I -c 'import json, subprocess, sys
 from pathlib import Path
-stage, revision = sys.argv[1:]
+stage, revision, profiles, *live = sys.argv[1:]
+sys.path.insert(0, str(Path(stage, "source/scripts/deploy")))
+from deploy_prod import ONE_SHOTS, release_services
 compose = json.load(sys.stdin)
+previous = json.loads(subprocess.check_output([*live, "config", "--format", "json"]))
+selected = profiles.split(",") if profiles else []
+services = release_services(compose, selected)
+if services != release_services(previous, selected):
+    sys.exit("Изменён состав сервисов. Требуется ручной выпуск.")
+active = subprocess.check_output(["docker", "ps", "--filter", "label=com.docker.compose.project=" + compose["name"],
+    "--format", "{{.Label \"com.docker.compose.service\"}}"], text=True).splitlines()
+if set(active) - set(services) or (set(services) - ONE_SHOTS) - set(active):
+    sys.exit("Состав работающих сервисов отличается от .env. Требуется ручной выпуск.")
 rows, override = [], {}
-for name, service in compose["services"].items():
+for name in services:
+    service = compose["services"][name]
+    old = previous["services"][name]
+    if ("build" in old) != ("build" in service) or old.get("image") != service.get("image"):
+        sys.exit("Изменён источник образа. Требуется ручной выпуск.")
     if "build" not in service:
+        container = subprocess.check_output([*live, "ps", "--all", "--quiet", name], text=True).strip()
+        if not container or len(container.split()) != 1:
+            sys.exit(f"Нет контейнера {name} для отката. Требуется ручной выпуск.")
+        previous_id = subprocess.check_output(["docker", "inspect", "--format", "{{.Image}}", container])
+        tag_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", service["image"]])
+        if previous_id != tag_id:
+            sys.exit(f"Тег {name} не соответствует работающему образу. Требуется ручной выпуск.")
         continue
-    project_name = compose["name"]
-    base = f"{project_name}-{name}"
+    base = compose["name"] + "-" + name
     candidate = f"{base}:vps-{revision[:12]}"
     override[name] = {"image": candidate, "build": {"labels": {"org.opencontainers.image.revision": revision}}}
     rows.append((name, service.get("image", base), candidate, f"{base}:previous-vps-deploy"))
 if not rows:
     sys.exit("Не найдены собираемые сервисы Compose")
+Path(stage, "services").write_text("".join(name + "\n" for name in services))
 Path(stage, "images.tsv").write_text("".join("\t".join(row) + "\n" for row in rows))
-Path(stage, "release.json").write_text(json.dumps({"services": override}))' "$stage" "$revision"
+Path(stage, "release.json").write_text(json.dumps({"services": override}))' "$stage" "$revision" "$profiles" "${live[@]}"
+
+# Не меняет ни одного тега, пока не найдены все предыдущие контейнеры.
+declare -A previous_images=()
+while read -r service; do
+    container=$("${live[@]}" ps --all --quiet "$service")
+    if [[ -z "$container" || "$container" == *$'\n'* ]]; then
+        echo "Нет единственного контейнера $service для отката. Выполните ручной выпуск." >&2
+        exit 1
+    fi
+    previous_images[$service]=$(docker inspect --format '{{.Image}}' "$container")
+    test -n "${previous_images[$service]}"
+done < "$stage/services"
 
 services=()
 while IFS=$'\t' read -r service target image backup; do
     services+=("$service")
-    container=$("${live[@]}" ps --all --quiet "$service")
-    test -n "$container"
-    docker image tag "$(docker inspect --format '{{.Image}}' "$container")" "$backup"
+    docker image tag "${previous_images[$service]}" "$backup"
 done < "$stage/images.tsv"
 "${candidate[@]}" -f "$stage/release.json" build "${services[@]}"
 
+# Восстанавливает проект и теги до повторного запуска с исходными профилями.
 rollback() {
     local status=$?
-    trap - ERR
+    trap - EXIT
     echo 'Не удалось завершить выпуск. Возвращаю предыдущую ревизию и образы.' >&2
     while IFS=$'\t' read -r service target image backup; do
-        docker image tag "$backup" "$target" || true
+        docker image tag "$backup" "$target" || exit 1
     done < "$stage/images.tsv"
     if [[ "$(git_site rev-parse HEAD)" == "$revision" && "$old" != "$revision" ]]; then
-        git_site reset --keep "$old" || true
+        git_site reset --keep "$old" || exit 1
     fi
-    if ! cmp -s "$stage/env.before" .env; then cp --preserve=mode,ownership -- "$stage/env.before" .env; fi
-    restore_tracked_file_modes || true
-    "${live[@]}" up -d --no-build --pull never || true
+    test "$(git_site rev-parse HEAD)" = "$old" || exit 1
+    cp --preserve=mode,ownership -- "$stage/env.before" .env || exit 1
+    restore_tracked_file_modes
+    "${live[@]}" up -d --no-build --pull never
+    release_deploy_stage
     exit "$status"
 }
 
 test "$(git_site rev-parse HEAD)" = "$old"
 test -z "$(git_site status --porcelain)"
-trap rollback ERR
+cmp -s "$stage/env.before" .env
+trap rollback EXIT
 git_site merge --ff-only "$revision"
 restore_tracked_file_modes
 while IFS=$'\t' read -r service target image backup; do
@@ -196,15 +336,19 @@ done < "$stage/images.tsv"
 for service in "${services[@]}"; do
     container=$("${live[@]}" ps --all --quiet "$service")
     image=$(docker inspect --format '{{.Image}}' "$container")
+    test -n "$image"
+    test "$image" = "$(docker image inspect --format '{{.Id}}' "$name-$service:vps-${revision:0:12}")"
     test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$revision"
     printf 'Проверен образ %s: %s\n' "$service" "$revision"
 done
-systemctl start "financial-monitoring@${name}.service"
 test "$(git_site rev-parse HEAD)" = "$revision"
 test -z "$(git_site status --porcelain)"
+trap - EXIT
+if ! systemctl start "financial-monitoring@${name}.service"; then
+    echo 'Предупреждение: не удалось запустить службу мониторинга. Выпуск не откатывается.' >&2
+fi
 if cmp -s "$stage/env.before" .env; then
-    rm -- "$stage/env.before"
     echo 'Рабочий .env не изменился.'
 fi
-trap - ERR
+release_deploy_stage
 printf 'VPS_DEPLOYED_SHA=%s\n' "$revision"

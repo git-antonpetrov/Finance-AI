@@ -213,4 +213,4 @@ systemctl daemon-reload
 systemctl disable docker >/dev/null 2>&1 || true
 
 echo "[+] Том LUKS2 смонтирован в ${MOUNT_POINT}."
-echo "    Docker не стартует при загрузке. После перезагрузки: sudo bash scripts/unlock_volumes.sh"
+echo "    Docker не стартует при загрузке. После перезагрузки: sudo bash scripts/deploy/unlock_volumes.sh"

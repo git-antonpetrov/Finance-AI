@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ from pydantic import ValidationError
 
 from src.agent_runtime import RagHit, RagSearchError, Supervisor
 from src.agent_runtime import __main__ as cli
+from src.agent_runtime.api import server
 from src.agent_runtime.agents.supervisor import execution
 from src.agent_runtime.agents.knowledge.rag import MAX_RAG_HITS
 from src.agent_runtime.privacy import PrivacyEngine
@@ -345,6 +347,30 @@ def test_cli_uses_signed_catalog_for_search_and_portions(
     assert json.loads(capsys.readouterr().out) == {"text": "Срок составляет неделю."}
     assert gateway.calls == ["rag_search", "rag_read", "rag_read"]
     assert len(model.messages) == 1
+
+
+@pytest.mark.usefixtures("configured_tls")
+@pytest.mark.parametrize("provider, should_report", [("disabled", False), ("none", False), ("", True), ("http", True)])
+def test_runtime_report_respects_provider_resolution_with_tls(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    should_report: bool,
+) -> None:
+    """Отключает отчётность для явного запрета и использует mTLS для автоматического и заданного провайдера."""
+    monkeypatch.setenv("AGENT_RUNTIME_RAG_PROVIDER", provider)
+    jobs = Mock()
+    jobs.metrics.return_value = {"jobs": 1}
+    client = RagReportingClient.from_env()
+    assert client is not None
+
+    with patch.object(server.RagReportingClient, "from_env", return_value=client) as factory:
+        with patch.object(client, "report") as report:
+            server._report(jobs)
+
+    assert factory.called is should_report
+    assert report.called is should_report
+    if should_report:
+        report.assert_called_once_with({"jobs": 1})
 
 
 @pytest.mark.parametrize(

@@ -415,7 +415,6 @@ services:
       start_period: 15s
     networks:
       - admin_net
-      - vertex_net
       - data_net
     restart: unless-stopped
     deploy:
@@ -468,7 +467,7 @@ services:
       - REDIS_PASSWORD=${REDIS_RAG_PASSWORD:?REDIS_RAG_PASSWORD is required}
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000
-      - CHROMA_AUTH_TOKEN=${CHROMA_AUTH_TOKEN:-}
+      - CHROMA_AUTH_TOKEN=${CHROMA_AUTH_TOKEN:?CHROMA_AUTH_TOKEN is required}
       - RAG_API_KEY_PATH=/certs/rag_api.key
       - PROXY_RAG_SECRET=${PROXY_RAG_SECRET:?PROXY_RAG_SECRET is required}
       - RAG_CLIENT_CERT_SHA256=${RAG_CLIENT_CERT_SHA256:-}
@@ -507,7 +506,7 @@ services:
     container_name: chromadb-server
     environment:
       - CHROMA_SERVER_AUTHN_PROVIDER=chromadb.auth.token_authn.TokenAuthenticationServerProvider
-      - CHROMA_SERVER_AUTHN_CREDENTIALS=${CHROMA_AUTH_TOKEN}
+      - CHROMA_SERVER_AUTHN_CREDENTIALS=${CHROMA_AUTH_TOKEN:?CHROMA_AUTH_TOKEN is required}
       - CHROMA_AUTH_TOKEN_TRANSPORT_HEADER=Authorization
     volumes:
       - chroma_data:/data
@@ -650,7 +649,7 @@ services:
       - MINIO_URL=minio:9000
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000
-      - CHROMA_AUTH_TOKEN=${CHROMA_AUTH_TOKEN}
+      - CHROMA_AUTH_TOKEN=${CHROMA_AUTH_TOKEN:?CHROMA_AUTH_TOKEN is required}
       - DB_HOST=postgres-db
       - POSTGRES_USER=vector_app
       - DOCUMENT_TIMEOUT_SECONDS=${DOCUMENT_TIMEOUT_SECONDS:-1800}

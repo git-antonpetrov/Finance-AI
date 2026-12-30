@@ -13,11 +13,13 @@
 | `tinvest_mcp_net` | tinvest-mcp-driver | HTTPS к фиксированному MCP-адресу Т-Инвестиций |
 | `tbank_web_net`, `sber_web_net`, `alfa_web_net`, `vtb_web_net` | По одному банковскому драйверу в каждой сети | Исходящие запросы Chromium, проверка источника в драйвере |
 | `tavily_net` | tavily-driver | HTTPS к Tavily в дополнительном профиле `web` |
-| `vertex_net` | vertex-egress, app-server, rag-api, vector-worker | [Передача TLS по SNI](../architecture/gramine.md) для ядра и прямой выход к Vertex AI для поиска и индексации |
+| `vertex_net` | vertex-egress, rag-api, vector-worker | [Передача TLS по SNI](../architecture/gramine.md) для ядра и прямой выход к Vertex AI для поиска и индексации |
 | `runtime_pg_net` (internal, 10.90.50.0/24) | agent-runtime, postgres-db | TLS к runtime_db от роли runtime_app |
 | `user_pg_net` (internal, 10.90.80.0/24) | user-server, postgres-db | TLS к user_db от роли user_app. `user-server` работает в профиле `user` |
 | `data_net` (internal) | app-server, rag-api, document-worker, document-storage-init, vector-worker, postgres-db, redis, minio, chromadb, опционально pgadmin | [Хранилища](../architecture/storage.md) без опубликованных портов |
 | `pki_net` (internal) | root-ca | Однократный выпуск в выделенные тома |
+
+У `app-server` только две внутренние сети. Он принимает запросы через `admin_net` и обращается к хранилищам через `data_net`. Прямого выхода в `vertex_net` у него нет.
 
 ## Как читать нативную карту Docker
 
@@ -61,6 +63,10 @@ PostgreSQL проверяет роль и целевую БД при TLS-сое�
 Контейнер ядра имеет только внутренние сети. Внутри контейнера мост передаёт трафик по loopback на портах 17000–17006. Внутренний шлюз принимает TLS на 10.90.40.20:443 без публикации на хост.
 
 ## Unix-сокеты
+
+Стрелка идёт от клиента, который монтирует том только для чтения, к сервису, который создаёт сокет. В каталоге у этих каналов `network` и `port` равны `null`. Сборщик TCP их не измеряет. Для пары `agent-runtime` → `user-server` одна стрелка объединяет выдачу и проверку. Обратная стрелка показывает вызов подписанного API.
+
+Ядро вызывает шлюзы `connector-api`, `connector-browser`, `connector-mcp` и `connector-sandbox` через отдельные сокеты. Все четыре шлюза обращаются к `user-server` за проверкой. Шлюз MCP вызывает `tinvest-mcp-driver` через `connector_mcp_drivers`, а шлюз песочницы вызывает `digital-demo-driver` через `connector_sandbox_drivers`.
 
 [Мониторинг](../deploy/monitoring.md) не добавляет сетевых каналов и не монтирует сокет Docker в контейнеры. Хост публикует снимок через отдельный каталог, доступный только для чтения из app-server.
 

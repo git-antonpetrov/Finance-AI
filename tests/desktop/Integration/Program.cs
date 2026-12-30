@@ -5,7 +5,6 @@ using Avalonia.Headless;
 using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
 
 namespace FinancialAdmin.Desktop.Tests;
 
@@ -133,9 +132,7 @@ internal static class Program
             var page = shell.FindControl<ContentControl>("Page")!;
             if (page.Content is ProcessingSettingsView settings)
             {
-                var remote = settings.GetVisualDescendants().OfType<RadioButton>()
-                    .Single(button => button.Content as string == ((ProcessingSettingsViewModel)settings.DataContext!).Text.Remote);
-                remote.IsChecked = true;
+                if (((ProcessingSettingsViewModel)settings.DataContext!).Local) Click(settings, "ModeSwitch");
                 Click(settings, "Save");
                 await WaitAsync(shell);
                 if (page.Content is not SignInView) throw new InvalidOperationException("First launch");

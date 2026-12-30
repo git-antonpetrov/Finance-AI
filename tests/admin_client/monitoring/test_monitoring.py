@@ -279,6 +279,59 @@ def test_validate_report_accepts_valid_and_rejects_broken() -> None:
         validate_report(bad_check)
 
 
+def test_socket_routes_use_one_running_node_per_container() -> None:
+    """Проверяет выбор реальных узлов для сокетов независимо от порядка сетей и реплик."""
+    report = _sample_report()
+    snapshot = report["snapshot"]
+    snapshot["links"] = []
+    snapshot["networks"].extend([{"name": "user_pg_net"}, {"name": "user_net"}])
+    snapshot["services"] = [
+        {"service": service, "container": container, "networks": networks, "state": state}
+        for service, container, networks, state in (
+            ("app-server", "app", ["edge_net", "admin_net"], "running"),
+            ("agent-runtime", "runtime", ["admin_net", "agent_runtime_net"], "running"),
+            ("user-edge", "edge", ["user_net"], "running"),
+            ("user-server", "user-1", ["user_pg_net", "user_net"], "running"),
+            ("user-server", "user-2", ["user_net", "user_pg_net"], "running"),
+            ("user-server", "offline", ["user_pg_net"], "exited"),
+            ("connector-api", "connector", [], "running"),
+        )
+    ]
+    report["network_catalog"] = [
+        {"from": source, "to": target, "network": None, "port": None, "protocol": "Unix socket"}
+        for source, target in (
+            ("app-server", "agent-runtime"),
+            ("user-edge", "user-server"),
+            ("user-edge", "user-server"),
+            ("user-server", "agent-runtime"),
+            ("agent-runtime", "user-server"),
+            ("connector-api", "user-server"),
+            ("missing", "user-server"),
+        )
+    ]
+    runtime = "agent_runtime_net:runtime"
+    expected = {("admin_net:app", runtime)}
+    for user in ("user_net:user-1", "user_net:user-2"):
+        expected.update({("user_net:edge", user), (user, runtime), (runtime, user), ("isolated:connector", user)})
+
+    topology = build_topology(report)
+    nodes = {node["id"]: node for zone in topology["zones"] for node in zone["nodes"]}
+    assert nodes["user_pg_net:offline"]["state"] == "exited"
+    assert topology["has_observed_links"] is False
+    routes = topology["routes"]
+    assert len(routes) == len(expected)
+    assert {(route["from_id"], route["to_id"]) for route in routes} == expected
+    for route in routes:
+        assert route["from_network"] == nodes[route["from_id"]]["network"]
+        assert route["to_network"] == nodes[route["to_id"]]["network"]
+        assert route["port"] is None and route["observed"] == 0
+        assert route["documented"] and route["tone"] == "documented_only"
+        assert route["protocol"] == "Unix socket"
+    snapshot["networks"].reverse()
+    snapshot["services"].reverse()
+    assert build_topology(report)["routes"] == routes
+
+
 def test_topology_priority_root_ca_isolated_external_and_tones() -> None:
     """Строит карту сетей в приоритетном порядке с root-ca, изолированными и внешними узлами."""
     report = _sample_report()
@@ -309,7 +362,7 @@ def test_topology_priority_root_ca_isolated_external_and_tones() -> None:
     assert tones[("caddy-app", "app-server", 8000)] == "observed_expected"
     assert tones[("caddy-app", "app-server", 9999)] == "observed_unexpected"
     assert tones[("clients", "caddy-app", 443)] == "documented_only"
-    assert ("app-server", "agent-runtime", None) not in tones  # target network is None != agent_runtime_net
+    assert tones[("app-server", "agent-runtime", None)] == "documented_only"
 
     # Проверяем отбрасывание несовместимого каталога.
     assert read_network_catalog([{"from": "a", "to": "b", "network": "edge_net", "port": None}]) is None

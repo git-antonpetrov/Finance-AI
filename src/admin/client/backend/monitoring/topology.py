@@ -103,15 +103,19 @@ def _make_node(
     }
 
 
-def _is_socket_endpoint(node: dict[str, Any]) -> bool:
-    """Выбирает единственное представление контейнера для связи через Unix-сокет."""
-    service = node["service"]
-    network = node["network"]
-    if service == "agent-runtime":
-        return network == "agent_runtime_net"
-    if service == "app-server":
-        return network == "admin_net"
-    return network is None
+def _route_endpoints(nodes: list[dict[str, Any]], network: str | None) -> list[dict[str, Any]]:
+    """Выбирает интерфейсы заданной сети или один узел каждого контейнера для Unix-сокета."""
+    if network is not None:
+        return [node for node in nodes if node["network"] == network]
+
+    preferred = {"agent-runtime": "agent_runtime_net", "app-server": "admin_net"}
+    selected: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        container = node["container"]
+        # При отсутствии предпочтительной сети сохраняет первый узел в порядке зон карты.
+        if container not in selected or node["network"] == preferred.get(node["service"]):
+            selected[container] = node
+    return list(selected.values())
 
 
 def _route_dict(
@@ -325,16 +329,8 @@ def build_topology(report: dict[str, Any]) -> dict[str, Any]:
                 route_map[key] = (origin, destination, 0, True, reference)
             continue
 
-        from_candidates = [
-            node
-            for node in by_service.get(str(reference["from"]), ())
-            if (_is_socket_endpoint(node) if ref_port is None else node["network"] == ref_net)
-        ]
-        to_candidates = [
-            node
-            for node in by_service.get(str(reference["to"]), ())
-            if node["network"] == ref_net
-        ]
+        from_candidates = _route_endpoints(by_service.get(str(reference["from"]), []), ref_net)
+        to_candidates = _route_endpoints(by_service.get(str(reference["to"]), []), ref_net)
         for origin in from_candidates:
             for destination in to_candidates:
                 key = (origin["id"], destination["id"], ref_port)

@@ -69,7 +69,8 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 
 | Переменная | Назначение |
 | --- | --- |
-| `USER_API_ENABLED` | `true` открывает маршрут Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения отклоняют `setup_env.py` и инициализация PostgreSQL. Сервисы запускаются отдельно профилем `user` |
+| `USER_API_ENABLED` | `true` открывает маршрут Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения отклоняют `setup_env.py` и инициализация PostgreSQL. При `true` выпуск автоматически включает профиль `user` и проверяет [ключи оператора](../architecture/user-server.md#ключи-оператора) |
+| `COMPOSE_PROFILES` | Список профилей в `.env` через запятую, по умолчанию пуст. Допустимы `tools`, `connectors` и вместе с `connectors` явно выбранные `web`, `tinvest`, `tbank`, `sber`, `alfa`, `vtb`. Явный `user` допустим только при `USER_API_ENABLED=true`. Подстановка `*` запрещена |
 | `PROXY_USER_SECRET` | Внутренний секрет между `caddy-app` и `user-edge`. Не менее 32 символов ASCII, из них не менее 16 разных. `setup_env.py` заполняет пустое значение и отклоняет совпадение с `PROXY_APP_SECRET` или `PROXY_RAG_SECRET` |
 | `USER_DB_PASSWORD` | Пароль роли `user_app`, отличный от паролей других ролей PostgreSQL. `setup_env.py` заполняет пустое значение и отклоняет повтор пароля или шаблон `change_this_*` |
 | `USER_CA_FILE` | Корневой сертификат для проверки PostgreSQL и устройств, `/app/certs/ca.crt` |
@@ -152,7 +153,7 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 | `REDIS_RAG_PASSWORD` | Отдельный пароль пользователя Redis `rag_api_app`. Скрипт `setup_env.py` создаёт его при первом запуске и обновлении существующей установки |
 | `REDIS_SSL` | Ходить в Redis по TLS |
 | `EMBEDDING_MODEL_NAME` | Модель эмбеддингов Vertex AI. В примере `vertex_ai/gemini-embedding-2` |
-| `CHROMA_AUTH_TOKEN` | Токен ChromaDB |
+| `CHROMA_AUTH_TOKEN` | Обязательный токен ChromaDB. Compose отклоняет пустое и отсутствующее значение для `rag-api`, `chromadb` и `vector-worker` |
 
 ---
 

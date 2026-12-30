@@ -8,6 +8,8 @@
 """
 
 import time
+from pathlib import Path
+
 import pytest
 import pyotp
 
@@ -874,6 +876,33 @@ def test_2fa_get_setup_persists_generated_secret_and_reads_db(monkeypatch: pytes
     db_data = resp_db.json()
     assert db_data["secret"] == db_secret
     assert db_data["is_configured"] is True
+
+
+def test_setup_2fa_writes_env_secret_with_private_mode(tmp_path: Path) -> None:
+    """Создаёт и обновляет .env с закрытым режимом и сохраняет прочие строки и владельца."""
+    import os
+    import stat
+    from scripts.security.setup_2fa import update_env_file
+
+    env_path = tmp_path / ".env"
+    update_env_file("NEWTOTPSECRETVALUE", str(env_path))
+    assert env_path.read_text(encoding="utf-8") == "ADMIN_TOTP_SECRET=NEWTOTPSECRETVALUE\nREQUIRE_2FA=true\n"
+    if os.name == "posix":
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+        owner = env_path.stat().st_uid
+
+    env_path.write_text("KEEP=1\nADMIN_TOTP_SECRET=OLDSECRETVALUE\nREQUIRE_2FA=false\n", encoding="utf-8")
+    if os.name == "posix":
+        env_path.chmod(0o644)
+    update_env_file("NEWTOTPSECRETVALUE", str(env_path))
+    text = env_path.read_text(encoding="utf-8")
+    assert "KEEP=1\n" in text
+    assert "ADMIN_TOTP_SECRET=NEWTOTPSECRETVALUE\n" in text
+    assert "REQUIRE_2FA=true\n" in text
+    assert "OLDSECRETVALUE" not in text
+    if os.name == "posix":
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+        assert env_path.stat().st_uid == owner
 
 
 
