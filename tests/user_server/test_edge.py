@@ -1,11 +1,17 @@
 """Проверяет границу user-edge."""
 
+import asyncio
+from collections.abc import AsyncIterator
 from uuid import uuid4
 
+from fastapi import Request
 from fastapi.testclient import TestClient
+import httpx
+import pytest
 
 from src.user_edge.app import EdgeSettings, create_edge_app
 from src.user_edge.device import verify_edge_request
+from src.user_edge.transport import forward_request
 
 
 def test_proxy_secret_fail_closed() -> None:
@@ -35,3 +41,25 @@ def test_exact_mobile_methods_and_paths() -> None:
         for path in ("/user/v1/profile", f"/user/v1/tasks/{uuid4()}"):
             assert client.post(path).status_code == 405
             assert client.get(path).status_code == 403
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (204, b"", None), (502, b"", None), (200, b"{}", "application/json"),
+])
+def test_content_type_only_with_body(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes, expected: str | None,
+) -> None:
+    """Не объявляет JSON в ответе без тела."""
+    async def chunks() -> AsyncIterator[bytes]:
+        """Передаёт тело потоком, как сокет user-server."""
+        yield body
+
+    upstream = httpx.MockTransport(lambda request: httpx.Response(
+        status, headers={"content-type": "application/json"} if body else {}, content=chunks(),
+    ))
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **options: upstream)
+    request = Request({"type": "http", "method": "GET", "path": "/user/v1/profile", "headers": []})
+    response = asyncio.run(forward_request("unused", request, b"", b"der"))
+    assert (response.status_code, response.body) == (status, body)
+    assert response.headers.get("content-type") == expected
+    assert response.headers["cache-control"] == "no-store"

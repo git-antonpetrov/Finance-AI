@@ -504,13 +504,14 @@ def setup_vps(
 
     if env_dict.get("POSTGRES_USER") in {
         "admin_app", "vector_app", "document_app", "rag_api_app", "runtime_app",
-        "bank_app", "invest_app", "digital_app",
+        "bank_app", "invest_app", "digital_app", "user_app",
     }:
         raise ValueError("Требуется отдельная роль владельца кластера PostgreSQL")
     database_passwords = [
         env_dict[key] for key in (
             "POSTGRES_PASSWORD", "ADMIN_DB_PASSWORD", "VECTOR_DB_PASSWORD",
             "RUNTIME_DB_PASSWORD", "DOCUMENT_DB_PASSWORD", "RAG_API_DB_PASSWORD",
+            "USER_DB_PASSWORD",
         )
     ]
     if any(value.startswith("change_this_") for value in database_passwords):
@@ -528,8 +529,14 @@ def setup_vps(
     if len(set(redis_passwords)) != len(redis_passwords):
         raise ValueError("Каждой учётной записи Redis необходим отдельный пароль")
 
-    if env_dict["PROXY_APP_SECRET"] == env_dict["PROXY_RAG_SECRET"]:
-        raise ValueError("PROXY_APP_SECRET и PROXY_RAG_SECRET должны различаться")
+    proxy_secrets = [
+        env_dict[key] for key in ("PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET") if env_dict[key]
+    ]
+    if len(set(proxy_secrets)) != len(proxy_secrets):
+        raise ValueError("PROXY_APP_SECRET, PROXY_RAG_SECRET и PROXY_USER_SECRET должны различаться")
+    # Пустое значение Compose заменяет на false.
+    if (env_dict.get("USER_API_ENABLED") or "false") not in {"true", "false"}:
+        raise ValueError("USER_API_ENABLED должен быть true или false")
 
     # 5. MinIO KMS ключ (32 байта в кодировке Base64)
     cur_kms = env_dict.get("MINIO_KMS_SECRET_KEY", "")

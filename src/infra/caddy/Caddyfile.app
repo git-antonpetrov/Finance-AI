@@ -27,6 +27,15 @@
     # Replacer вызывает String() и кладёт DN в заголовок для проверки роли сертификата.
     route {
         request_header X-Edge-Client-Subject {tls_client_subject}
+        # Заголовки стоят до handle, чтобы их получали и ответы мобильного API.
+        header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+            X-Content-Type-Options "nosniff"
+            X-Frame-Options "DENY"
+            Referrer-Policy "strict-origin-when-cross-origin"
+            Permissions-Policy "camera=(), microphone=(), geolocation=()"
+            -Server
+        }
         # Внутри handle Caddy сам сортирует директивы и ставит abort раньше respond.
         # Вложенный route сохраняет порядок: выключенный API отвечает 404 любому сертификату.
         handle @user_api {
@@ -35,6 +44,9 @@
                 abort @non_user_client
                 request_header -X-Client-Cert-*
                 request_header -X-Proxy-Secret
+                request_body {
+                    max_size 64KB
+                }
                 reverse_proxy user-edge:8080 {
                     header_up -X-Edge-Client-Subject
                     header_up X-Proxy-Secret "{$PROXY_USER_SECRET}"
@@ -45,6 +57,11 @@
                     header_up X-Client-Cert-Fingerprint {tls_client_fingerprint}
                     header_up X-Client-Cert-Pem {tls_client_escaped_cert}
                     header_up X-Client-Cert-Der {tls_client_certificate_der_base64}
+                    transport http {
+                        response_header_timeout 20s
+                        read_timeout 20s
+                        write_timeout 20s
+                    }
                 }
             }
         }
@@ -55,14 +72,6 @@
             max_size 64KB
         }
         @retired_client header_regexp X-Edge-Client-Subject bank_service|bank_operator|bank-simulation|agent-runtime-sim
-        header {
-            Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-            X-Content-Type-Options "nosniff"
-            X-Frame-Options "DENY"
-            Referrer-Policy "strict-origin-when-cross-origin"
-            Permissions-Policy "camera=(), microphone=(), geolocation=()"
-            -Server
-        }
         abort @retired_client
         abort @user_client
         # header_up удаляет поле после записи, поэтому маска там стирает

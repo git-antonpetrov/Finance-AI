@@ -66,6 +66,8 @@ async def verify(
         })
     ):
         raise ValueError("invalid evidence")
+    if not await db.fetchval("SELECT true FROM devices WHERE subject=$1 AND revoked_at IS NULL LIMIT 1", subject):
+        raise ValueError("no active device")
     accounts = [(leg.source, envelope.signature, b"capability")]
     if leg.action == "transfer_self":
         if not leg.destination or leg.destination == leg.source or not envelope.destination_signature:

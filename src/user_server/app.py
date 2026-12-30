@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 import json
+import os
 from pathlib import Path
 from uuid import UUID
 
@@ -190,6 +191,8 @@ def _owner_handler(scope: str) -> Callable[[Request], Awaitable[Response]]:
                     request.scope["path"].removeprefix("/user"), request.state.raw_body,
                 )
                 return _runtime_response(result)
+            except RuntimeProtocolError:
+                return Response(status_code=502)
             except ValueError:
                 return Response(status_code=422)
             except (httpx.HTTPError, OSError):
@@ -218,6 +221,7 @@ def main() -> None:
     """Запускает мобильный канал с правами 0600 и закрытыми каналами издателя."""
     import uvicorn
 
+    os.umask(0o077)
     mobile = Path("/app/user-mobile/mobile.sock")
     with issuer.private_socket(mobile) as listener:
         app.state.mobile_socket = mobile

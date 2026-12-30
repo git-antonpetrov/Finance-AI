@@ -475,8 +475,10 @@ def _build_delegated_executor(
 
     Без независимого издателя доказательств, источника подтверждений и внешнего шлюза
     исполнитель отклоняет поручение без обращения к провайдерам (эскалация на ручной разбор).
+    Уже отправленное поручение штатный исполнитель сверяет и без ключа доказательств.
     """
-    configured = proof_issuer is None and evidence_factory is None and verifier_from_env() is not None
+    custom = proof_issuer is not None or evidence_factory is not None
+    configured = not custom and verifier_from_env() is not None
 
     def execute_dispatch(dispatch: DelegatedDispatch) -> None:
         """Сначала ищет прежний исход, затем авторизует только новое поручение."""
@@ -487,11 +489,12 @@ def _build_delegated_executor(
         with PrivacyEngine.for_runtime() as privacy:
             runtime = DynamicRuntime(gateway, privacy, path)
             digest = None
-            if configured:
+            if not custom:
                 digest = sha256(canonical_json(dispatch.model_dump())).hexdigest()
                 result = runtime.recover_dispatch(principal, dispatch.operation_id, digest)
                 if result is not None:
                     return finish(result)
+            if configured:
                 issuer = UserIssuer(dispatch)
                 evidence, issue = issuer, issuer.issue
             else:

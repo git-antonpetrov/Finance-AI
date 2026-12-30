@@ -33,7 +33,8 @@ async def forward_request(socket_path: str, request: Request, body: bytes, der: 
                 if data and response.headers.get("content-type", "").split(";")[0] != "application/json":
                     return Response(status_code=502)
                 return Response(
-                    bytes(data), status_code=response.status_code, media_type="application/json",
+                    bytes(data), status_code=response.status_code,
+                    media_type="application/json" if data else None,
                     headers={"Cache-Control": "no-store"},
                 )
     except (TimeoutError, httpx.TimeoutException):

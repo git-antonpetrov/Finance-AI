@@ -29,7 +29,7 @@ python scripts/deploy/setup_env.py
 
 Для вызовов моделей укажи проект в `VERTEX_PROJECT` и положи ключ учётной записи GCP в `data/gcp-service-account.json`. Для [Gramine Direct](../architecture/gramine.md) нужен Docker на Linux x86-64 с seccomp. Ядро обращается к Google через TLS-шлюз vertex-egress. Индексатор и административный сервер используют отдельный исходящий HTTPS-доступ. Если ключ отсутствует, контейнеры могут запуститься, но вызовы моделей завершатся ошибкой. Каталог `data/` в git не входит.
 
-Скрипт настройки создаёт отдельные `PROXY_APP_SECRET` и `PROXY_RAG_SECRET` и отклоняет одинаковые значения. Для мобильного API он заполняет `PROXY_USER_SECRET` и `USER_DB_PASSWORD`, но сам контур остаётся выключенным. Подсеть `10.90.80.0/24` для сети `user_pg_net` должна быть свободна и при выключенном контуре. Если остались сети `admin_backend_net` и `rag_driver_net`, до обновления останови старый проект командой `docker compose --profile connectors down --remove-orphans` без удаления томов.
+Скрипт настройки создаёт отдельные `PROXY_APP_SECRET`, `PROXY_RAG_SECRET` и `PROXY_USER_SECRET` и отклоняет одинаковые значения. Для мобильного API он также заполняет `USER_DB_PASSWORD`, но сам контур остаётся выключенным. Подсеть `10.90.80.0/24` для сети `user_pg_net` должна быть свободна и при выключенном контуре. Если остались сети `admin_backend_net` и `rag_driver_net`, до обновления останови старый проект командой `docker compose --profile connectors down --remove-orphans` без удаления томов.
 
 ---
 

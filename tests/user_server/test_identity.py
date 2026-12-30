@@ -1,6 +1,7 @@
 """Проверяет соответствие серверной идентификации профилю центра сертификации."""
 
 from datetime import UTC, datetime, timedelta
+import os
 from pathlib import Path
 import secrets
 
@@ -48,3 +49,34 @@ def test_settings_require_real_material(tmp_path: Path, monkeypatch: pytest.Monk
         Settings(tmp_path, "change_this_password", secrets.token_bytes(32))
     with pytest.raises(ValueError):
         Settings(tmp_path, secrets.token_hex(16), bytes(32))
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="requires POSIX file permissions")
+@pytest.mark.parametrize("name", ["USER_STATE_KEY_FILE", "USER_API_KEY_FILE", "USER_PROOF_KEY_FILE"])
+def test_key_files_require_private_regular_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    """Принимает только закрытый обычный файл текущего пользователя для каждого ключа."""
+    monkeypatch.setenv("USER_DB_PASSWORD", secrets.token_hex(16))
+    paths = {}
+    for key in ("USER_STATE_KEY_FILE", "USER_API_KEY_FILE", "USER_PROOF_KEY_FILE"):
+        paths[key] = tmp_path / key
+        paths[key].write_bytes(secrets.token_bytes(32))
+        paths[key].chmod(0o400)
+        monkeypatch.setenv(key, str(paths[key]))
+    assert len(Settings.from_env().state_key) == 32
+    for mode in (0o440, 0o404, 0o620):
+        paths[name].chmod(mode)
+        with pytest.raises(PermissionError):
+            Settings.from_env()
+    paths[name].chmod(0o600)
+    Settings.from_env()
+    link = tmp_path / "link"
+    link.symlink_to(paths[name])
+    monkeypatch.setenv(name, str(link))
+    with pytest.raises(PermissionError):
+        Settings.from_env()
+    monkeypatch.setenv(name, str(paths[name]))
+    monkeypatch.setattr(os, "geteuid", lambda: paths[name].stat().st_uid + 1)
+    with pytest.raises(PermissionError):
+        Settings.from_env()

@@ -23,6 +23,7 @@ jobs:
   test-backend:
     name: Backend Unit & Security Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 150
 
     steps:
       - name: Checkout repository
@@ -82,6 +83,7 @@ jobs:
           python tests/smoke/smoke_dynamic.py
 
       - name: Build and validate isolated user services
+        timeout-minutes: 15
         env:
           USER_DB_PASSWORD: ci-user-db-password
           PROXY_USER_SECRET: ci-user-proxy-secret
@@ -89,7 +91,7 @@ jobs:
           PROXY_RAG_SECRET: ci-rag-proxy-secret
           AGENT_RUNTIME_ISSUER_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
           AGENT_RUNTIME_PROOF_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
-          AGENT_RUNTIME_CONNECTOR_KEY: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+          AGENT_RUNTIME_CONNECTOR_KEY: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
           RUNTIME_DB_PASSWORD: ci-runtime-db
           ADMIN_DB_PASSWORD: ci-admin-db
           VECTOR_DB_PASSWORD: ci-vector-db

@@ -59,12 +59,16 @@ def test_user_api_order_and_admin_body_limits() -> None:
     section = content[content.index("handle @user_api {"):content.index("@retired_client header_regexp")]
     steps = [
         "route {", "respond @user_api_disabled", "abort @non_user_client", "request_header -X-Client-Cert-*",
-        "request_header -X-Proxy-Secret", "reverse_proxy user-edge:8080",
+        "request_header -X-Proxy-Secret", "request_body {", "max_size 64KB", "reverse_proxy user-edge:8080",
+        "response_header_timeout 20s", "read_timeout 20s", "write_timeout 20s",
     ]
     positions = [section.index(step) for step in steps]
     assert positions == sorted(positions)
+    # Внутри внешнего route порядок записи совпадает с порядком исполнения.
+    assert content.index("    route {") < content.index("Strict-Transport-Security") < content.index("handle @user_api {")
+    assert content.count("        header {") == 1 and "-Server" in content[:content.index("handle @user_api {")]
     limits = [content.index("request_body @document_upload"), content.index("request_body @device_renewal")]
-    assert "max_size 3145728" in content and "max_size 64KB" in content
+    assert "max_size 3145728" in content and content.count("max_size 64KB") == 2
     assert max(limits) < content.index("reverse_proxy app-server:8000")
 
 

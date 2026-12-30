@@ -55,8 +55,14 @@ class UserStore:
                 raise IdentityError("device ownership conflict")
 
     async def revoke_device(self, fingerprint: bytes) -> None:
-        """Атомарно отзывает устройство и закрывает все его сессии."""
+        """Атомарно отзывает устройство и закрывает все его сессии.
+
+        Блокировка владельца упорядочивает отзыв с выпуском и проверкой доказательств.
+        """
         async with self.pool.acquire() as db, db.transaction():
+            subject = await db.fetchval("SELECT subject FROM devices WHERE fingerprint=$1 FOR UPDATE", fingerprint)
+            if subject is not None:
+                await lock_owner(db, subject)
             await db.execute(
                 "UPDATE devices SET revoked_at=now() WHERE fingerprint=$1 AND revoked_at IS NULL", fingerprint
             )
@@ -81,6 +87,12 @@ class UserStore:
             )
         if attempts > 10:
             raise Throttled
+
+
+async def lock_owner(db: asyncpg.Connection, subject: UUID) -> None:
+    """Сериализует проверки, смену тарифа, изменение полномочий и отзыв устройств владельца."""
+    if not await db.fetchval("SELECT subject FROM profiles WHERE subject=$1 FOR UPDATE", subject):
+        raise ValueError("unknown subject")
 
 
 async def lock_device(db: asyncpg.Connection, fingerprint: bytes) -> UUID | None:

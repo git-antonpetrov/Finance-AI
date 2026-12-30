@@ -5,9 +5,24 @@ from dataclasses import dataclass, field
 from functools import cached_property
 import os
 from pathlib import Path
+import stat
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+def _read_key(path: Path) -> bytes:
+    """Читает 32 байта ключа в исходном виде или в Base64.
+
+    В POSIX принимает только обычный файл текущего пользователя без прав группы и остальных.
+    Символическая ссылка отклоняется.
+    """
+    if hasattr(os, "geteuid"):
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError(f"unsafe key file: {path}")
+    raw = path.read_bytes()
+    return raw if len(raw) == 32 else b64decode(raw.strip(), validate=True)
 
 
 @dataclass(frozen=True)
@@ -52,10 +67,7 @@ class Settings:
         if self.runtime_key_file is None:
             return None
         try:
-            raw = self.runtime_key_file.read_bytes()
-            if len(raw) != 32:
-                raw = b64decode(raw.strip(), validate=True)
-            return Ed25519PrivateKey.from_private_bytes(raw)
+            return Ed25519PrivateKey.from_private_bytes(_read_key(self.runtime_key_file))
         except (OSError, ValueError):
             return None
 
@@ -63,8 +75,7 @@ class Settings:
         """Сверяет обе пары Ed25519 и отделяет их от ключа каталога."""
         if self.proof_key_file is None or self.runtime_key is None:
             raise ValueError("missing signing key")
-        raw = self.proof_key_file.read_bytes()
-        proof = Ed25519PrivateKey.from_private_bytes(raw if len(raw) == 32 else b64decode(raw.strip(), validate=True))
+        proof = Ed25519PrivateKey.from_private_bytes(_read_key(self.proof_key_file))
         api, issuer, catalog = (
             b64decode(os.environ[name], validate=True)
             for name in ("AGENT_RUNTIME_ISSUER_KEY", "AGENT_RUNTIME_PROOF_KEY", "AGENT_RUNTIME_CONNECTOR_KEY")
@@ -78,13 +89,15 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        """Читает ключ AES-256 в бинарном формате или стандартном Base64."""
-        key = Path(os.environ["USER_STATE_KEY_FILE"]).read_bytes()
+        """Загружает ключ AES-256 и проверяет файлы обоих ключей подписи до запуска."""
+        api, proof = (Path(os.environ[name]) for name in ("USER_API_KEY_FILE", "USER_PROOF_KEY_FILE"))
+        for path in (api, proof):
+            _read_key(path)
         return cls(
             Path(os.getenv("USER_CA_FILE", "/app/certs/ca.crt")),
             os.environ["USER_DB_PASSWORD"],
-            key if len(key) == 32 else b64decode(key.strip(), validate=True),
+            _read_key(Path(os.environ["USER_STATE_KEY_FILE"])),
             runtime_socket=os.getenv("AGENT_RUNTIME_SOCKET", "/app/run/runtime.sock"),
-            runtime_key_file=Path(os.environ["USER_API_KEY_FILE"]),
-            proof_key_file=Path(os.environ["USER_PROOF_KEY_FILE"]),
+            runtime_key_file=api,
+            proof_key_file=proof,
         )

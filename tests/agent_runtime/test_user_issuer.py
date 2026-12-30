@@ -60,16 +60,18 @@ def _catalog(path: Path, signer: Ed25519PrivateKey, owner: str) -> str:
     return sha256(raw).hexdigest()
 
 
+@pytest.mark.parametrize("proof_cleared", [False, True])
 def test_dispatch_through_private_server(
-    mobile_chain: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    mobile_chain: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof_cleared: bool,  # noqa: F811
 ) -> None:
-    """После потери ответа и отзыва допускает только сверку по исходной привязке."""
+    """После потери ответа, отзыва и отключения доказательств допускает только сверку по исходной привязке."""
     client, private, (headers, _) = mobile_chain
     owner = client.get("/user/v1/profile", headers=headers).json()["subject"]
     call = private.portal.call
     proof, catalog, source, target = (Ed25519PrivateKey.generate() for _ in range(4))
     proof_file = tmp_path / "proof"
     proof_file.write_bytes(proof.private_bytes_raw())
+    proof_file.chmod(0o400)
     config = replace(private.app.state.settings, proof_key_file=proof_file)
     monkeypatch.setenv("AGENT_RUNTIME_ISSUER_KEY", _public(config.runtime_key))
     monkeypatch.setenv("AGENT_RUNTIME_CONNECTOR_KEY", _public(catalog))
@@ -189,7 +191,11 @@ def test_dispatch_through_private_server(
             with pytest.raises(AuthorityError):
                 execute(dispatch.model_copy(update={"source_fence": 5}))
             monkeypatch.setenv("AGENT_RUNTIME_CONNECTOR_WRITES", "false")
+            if proof_cleared:
+                monkeypatch.delenv("AGENT_RUNTIME_PROOF_KEY")
             restart = _build_delegated_executor(postgres.state_locator())
+            with pytest.raises(AuthorityError):
+                restart(dispatch.model_copy(update={"operation_id": "op-3"}))
             restart(dispatch)
             restart(dispatch)
             assert not commands

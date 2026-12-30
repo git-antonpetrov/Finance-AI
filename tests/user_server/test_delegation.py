@@ -1,6 +1,8 @@
 """Проверяет закрытые каналы издателя с PostgreSQL, мобильным шлюзом и реальным ядром."""
 
+import asyncio
 from base64 import b64encode
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,8 +23,8 @@ from test_postgres import database, mobile_chain, service  # noqa: F401
 from src.agent_runtime.agents.supervisor.policy import Capability, Operation
 from src.agent_runtime.storage.authority import Grant
 from src.common.wire.connector import DelegationProof, DelegationVerifier, DriverRequestV2, canonical_json, decode_json
-from src.common.wire.user_issuer import frame
-from src.user_server import authority, operator, storage
+from src.common.wire.user_issuer import Check, Issue, frame
+from src.user_server import authority, delegation, operator, storage
 from src.user_server.app import create_app
 from src.user_server.runtime_client import RuntimeClient, RuntimeRequest
 
@@ -80,6 +82,156 @@ def _attestation(subject: str, grant: dict) -> dict:
     }
 
 
+def _connect_owner(call: Callable, store: storage.UserStore, subject: str) -> list[Ed25519PrivateKey]:
+    """Включает автоматический перевод и привязывает ключи обоих счетов владельца."""
+    assert call(operator.execute, store, "tier", {
+        "subject": subject, "tier": "Max", "modes": {"transfer_self": "automatic"},
+    })
+    keys = [Ed25519PrivateKey.generate() for _ in range(2)]
+    for name, signing in zip(("source", "target"), keys, strict=True):
+        assert call(operator.execute, store, "bind", {
+            "subject": subject, "provider": "demo", "connection_id": name, "public_key": _public(signing),
+        })
+    return keys
+
+
+def _signed(keys: list[Ed25519PrivateKey], body: dict) -> dict:
+    """Подписывает один документ от имени двух разных подключений."""
+    raw = canonical_json(body)
+    return {
+        "evidence": body,
+        "signature": b64encode(keys[0].sign(b"finance-ai:capability:v1:" + raw)).decode(),
+        "destination_signature": b64encode(keys[1].sign(b"finance-ai:destination:v1:" + raw)).decode(),
+    }
+
+
+def _owner_post(client: TestClient, headers: dict, action: str, body: dict, rid: str | None = None) -> int:
+    """Передаёт команду полномочий через мобильный шлюз и возвращает статус."""
+    return client.post(
+        "/user/v1/authority/" + action, headers={**headers, "X-Request-ID": rid or str(uuid4())}, json=body,
+    ).status_code
+
+
+def _approved_issue(
+    call: Callable, store: storage.UserStore, subject: str, grant: dict, keys: list[Ed25519PrivateKey],
+) -> Issue:
+    """Регистрирует подтверждение оператора и возвращает команду выпуска доказательства."""
+    data = _attestation(subject, grant)
+    assert call(operator.execute, store, "approve-evidence", _signed(keys, data))
+    return Issue(
+        command="issue", request=data["request"], grant_id=grant["grant_id"], grant_version=grant["grant_version"],
+        **{key: data[key] for key in ("goal_id", "plan_version", "source_task", "source_fence")},
+    )
+
+
+def test_rejected_revoke_does_not_block_new_grant(mobile_chain: tuple) -> None:  # noqa: F811
+    """После отказа ядра в отзыве разрешает выдать полномочие и не применяет к нему прежнюю команду."""
+    client, private, (first, _) = mobile_chain
+    call = private.portal.call
+    subject = client.get("/user/v1/profile", headers=first).json()["subject"]
+    store = storage.UserStore(private.app.state.user_store.pool, private.app.state.settings)
+    keys = _connect_owner(call, store, subject)
+    grant, rid = _grant(), str(uuid4())
+    assert _owner_post(client, first, "revoke", {"grant_id": "test"}, rid) == 422
+    assert _owner_post(client, first, "grants", grant) == 200
+    assert _owner_post(client, first, "revoke", {"grant_id": "test"}, rid) == 422
+    assert _owner_post(client, first, "revoke", {"grant_id": "other"}, rid) == 422
+    command = _approved_issue(call, store, subject, grant, keys)
+    proof = call(delegation.issue, store, Ed25519PrivateKey.generate(), command)["proof"]
+    active = Check(command="active", claims=proof["claims"])
+    assert call(delegation.check, store, active) == {"active": True}
+    assert _owner_post(client, first, "revoke", {"grant_id": "test"}) == 200
+    with pytest.raises(ValueError, match="revoked"):
+        call(delegation.check, store, active)
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_revoke_of_unconfirmed_grant_converges(
+    mobile_chain: tuple, monkeypatch: pytest.MonkeyPatch, delivered: bool,  # noqa: F811
+) -> None:
+    """Сохраняет отзыв выдачи, не дошедшей до ядра или потерявшей ответ, и сводит обе базы."""
+    client, private, (first, _) = mobile_chain
+    call, store = private.portal.call, private.app.state.user_store
+    settings = private.app.state.settings
+    subject = UUID(client.get("/user/v1/profile", headers=first).json()["subject"])
+    original = RuntimeClient.send
+
+    async def interrupted(self: RuntimeClient, request: RuntimeRequest) -> httpx.Response:
+        """Обрывает выдачу до ядра или сразу после её фиксации."""
+        if request.scope == "authority:grant":
+            if delivered:
+                await original(self, request)
+            raise OSError
+        return await original(self, request)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RuntimeClient, "send", interrupted)
+        assert _owner_post(client, first, "grants", _grant()) == 503
+        assert _owner_post(client, first, "revoke", {"grant_id": "test"}) == (200 if delivered else 503)
+    assert _owner_post(client, first, "grants", _grant()) == 422
+    call(store.pool.execute, "UPDATE outbox SET next_attempt_at=now() WHERE kind='authority' AND completed_at IS NULL")
+    runtime = RuntimeClient(settings.runtime_socket, settings.runtime_key)
+    assert call(authority.reconcile, store, runtime)
+    assert not call(
+        store.pool.fetchval, "SELECT count(*) FROM outbox WHERE kind='authority' AND completed_at IS NULL",
+    )
+    listed = client.post(
+        "/user/v1/authority/list", headers={**first, "X-Request-ID": str(uuid4())}, json={},
+    ).json()["records"]
+    assert [(row["grant_id"], row["revoked"]) for row in listed] == [("test", True)]
+    with pytest.raises(ValueError, match="revoked"):
+        call(authority.active, store.pool, store, subject, "test", 1)
+
+
+@pytest.mark.parametrize("content", [b"invalid", b"[]", b'{"records":1}'])
+def test_invalid_authority_list_is_gateway_error(
+    mobile_chain: tuple, monkeypatch: pytest.MonkeyPatch, content: bytes,  # noqa: F811
+) -> None:
+    """Возвращает 502 при нарушении протокола ядра и не приписывает ошибку владельцу."""
+    client, _, (first, _) = mobile_chain
+
+    async def corrupted(self: RuntimeClient, request: RuntimeRequest) -> httpx.Response:
+        """Имитирует повреждённый успешный ответ ядра."""
+        return httpx.Response(200, content=content)
+
+    monkeypatch.setattr(RuntimeClient, "send", corrupted)
+    assert _owner_post(client, first, "revoke", {"grant_id": "test"}) == 502
+
+
+def test_revoked_devices_block_issue_and_check(mobile_chain: tuple) -> None:  # noqa: F811
+    """Закрывает выпуск и проверку доказательств вместе с отзывом последнего устройства владельца."""
+    client, private, (first, _) = mobile_chain
+    call = private.portal.call
+    subject = client.get("/user/v1/profile", headers=first).json()["subject"]
+    store = storage.UserStore(private.app.state.user_store.pool, private.app.state.settings)
+    fingerprint = call(store.pool.fetchval, "SELECT fingerprint FROM devices WHERE subject=$1", UUID(subject))
+    grant = _grant()
+    keys = _connect_owner(call, store, subject)
+    assert _owner_post(client, first, "grants", grant) == 200
+    command = _approved_issue(call, store, subject, grant, keys)
+    signer = Ed25519PrivateKey.generate()
+    active = Check(command="active", claims=call(delegation.issue, store, signer, command)["proof"]["claims"])
+    spare = b"s" * 32
+    call(store.enroll_device, spare, UUID(subject))
+
+    async def revoke_under_lock() -> None:
+        """Проверяет, что отзыв ждёт завершения выпуска или проверки под блокировкой владельца."""
+        async with store.pool.acquire() as db, db.transaction():
+            await authority.lock_owner(db, UUID(subject))
+            task = asyncio.create_task(store.revoke_device(fingerprint))
+            done, _ = await asyncio.wait({task}, timeout=0.3)
+            assert not done
+        await task
+
+    call(revoke_under_lock)
+    assert call(delegation.check, store, active) == {"active": True}
+    call(store.revoke_device, spare)
+    with pytest.raises(ValueError, match="no active device"):
+        call(delegation.issue, store, signer, command)
+    with pytest.raises(ValueError, match="no active device"):
+        call(delegation.check, store, active)
+
+
 def test_lost_grant_receipt(mobile_chain: tuple, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """Сверяет выданный грант после потери ответа без повторной команды записи."""
     client, private, (first, _) = mobile_chain
@@ -126,6 +278,7 @@ def test_private_channels_and_recovery(
     key = Ed25519PrivateKey.generate()
     proof_file = tmp_path / "proof"
     proof_file.write_bytes(key.private_bytes_raw())
+    proof_file.chmod(0o400)
     issue, check = tmp_path / "issue" / "i", tmp_path / "check" / "c"
     for path in (issue, check):
         path.parent.mkdir(mode=0o700)
@@ -137,20 +290,11 @@ def test_private_channels_and_recovery(
         config.verified_proof_key()
     monkeypatch.setenv("AGENT_RUNTIME_CONNECTOR_KEY", _public(Ed25519PrivateKey.generate()))
     store = storage.UserStore(private.app.state.user_store.pool, config)
-    assert call(operator.execute, store, "tier", {
-        "subject": subject, "tier": "Max", "modes": {"transfer_self": "automatic"},
-    })
-    keys = [Ed25519PrivateKey.generate() for _ in range(2)]
-    for name, signing in zip(("source", "target"), keys, strict=True):
-        assert call(operator.execute, store, "bind", {
-            "subject": subject, "provider": "demo", "connection_id": name, "public_key": _public(signing),
-        })
+    keys = _connect_owner(call, store, subject)
 
     def post(action: str, body: dict, headers: dict = first) -> int:
         """Передаёт одну команду через мобильный шлюз."""
-        return client.post(
-            "/user/v1/authority/" + action, headers={**headers, "X-Request-ID": str(uuid4())}, json=body,
-        ).status_code
+        return _owner_post(client, headers, action, body)
 
     grant = _grant()
     assert post("grants", grant) == 200
@@ -159,13 +303,8 @@ def test_private_channels_and_recovery(
     data = _attestation(subject, grant)
 
     def signed(body: dict) -> dict:
-        """Подписывает один документ от имени двух разных подключений."""
-        raw = canonical_json(body)
-        return {
-            "evidence": body,
-            "signature": b64encode(keys[0].sign(b"finance-ai:capability:v1:" + raw)).decode(),
-            "destination_signature": b64encode(keys[1].sign(b"finance-ai:destination:v1:" + raw)).decode(),
-        }
+        """Подписывает документ ключами подключений этого владельца."""
+        return _signed(keys, body)
 
     with pytest.raises(InvalidSignature):
         forged = {**signed(data), "destination_signature": signed(data)["signature"]}

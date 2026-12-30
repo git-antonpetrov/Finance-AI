@@ -222,6 +222,7 @@ def mobile_chain(service: tuple, tmp_path: Path) -> Iterator[tuple]:
     key = Ed25519PrivateKey.generate()
     key_file = tmp_path / "issuer"
     key_file.write_bytes(key.private_bytes_raw())
+    key_file.chmod(0o400)
     public = b64encode(key.public_key().public_bytes_raw()).decode()
     runtime = _create_app()
     state = postgres.state_locator()

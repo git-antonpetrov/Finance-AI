@@ -441,6 +441,33 @@ def test_user_services_share_only_dedicated_networks() -> None:
     # Без кавычек YAML делит параметры по запятым, и Docker отклоняет контейнер.
     mount, = services["user-server"]["tmpfs"]
     assert mount.startswith("/tmp:") and "noexec" in mount and "mode=700" in mount
+    assert {"user_server_keys:/app/keys:ro", "user_state:/app/state:ro"} <= set(services["user-server"]["volumes"])
+    probe = services["user-server"]["healthcheck"]["test"][-1]
+    for path in ("user-mobile/mobile", "user-issue/issue", "user-check/check", "run/runtime"):
+        assert f"test -S /app/{path}.sock" in probe
+    probe = services["user-edge"]["healthcheck"]["test"][-1]
+    assert "('127.0.0.1', 8080)" in probe and "/app/user-mobile/mobile.sock" in probe
+    compile(probe, "healthcheck", "exec")
+
+
+def test_declared_volumes_are_mounted_once_per_service() -> None:
+    """Проверяет отсутствие неиспользуемых томов и повторного монтирования тома в одном сервисе."""
+    compose = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text(encoding="utf-8"))
+    used = {
+        name: [mount.split(":")[0] for mount in service.get("volumes", ()) if not mount.startswith((".", "$"))]
+        for name, service in compose["services"].items()
+    }
+    assert set(compose["volumes"]) == {volume for volumes in used.values() for volume in volumes}
+    assert len(used["caddy-app"]) == len(set(used["caddy-app"]))
+
+
+@pytest.mark.parametrize("service", ["user_edge", "user_server"])
+def test_user_build_context_is_an_allowlist(service: str) -> None:
+    """Передаёт сборке только код сервиса, общие модули и список зависимостей."""
+    path = Path(__file__).resolve().parents[2] / "src" / service / "Dockerfile.dockerignore"
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        "**", "!src/common/**/*.py", f"!src/{service}/**/*.py", f"!src/{service}/requirements.txt", "**/__pycache__/",
+    ]
 
 
 def test_docker_compose_host_process_isolation_no_internal_ports():

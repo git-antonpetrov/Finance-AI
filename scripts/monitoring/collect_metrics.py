@@ -31,6 +31,7 @@ _NAME = re.compile("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
 # Эталон применяется только после обнаружения соединения. Порт не доказывает протокол защиты.
 _EXPECTED_TCP = {
     ("caddy-app", "app-server", 8000),
+    ("caddy-app", "user-edge", 8080),
     ("caddy-rag", "rag-api", 8000),
     ("agent-runtime", "caddy-rag", 443),
     ("rag-connector", "caddy-rag", 443),
@@ -39,6 +40,7 @@ _EXPECTED_TCP = {
     ("pgadmin", "postgres-db", 5432),
     ("agent-runtime", "vertex-egress", 443),
     ("app-server", "postgres-db", 5432),
+    ("user-server", "postgres-db", 5432),
     *((client, peer, port) for client in ("rag-api", "vector-worker") for peer, port in (
         ("postgres-db", 5432), ("chromadb", 8000),
     )),
@@ -373,7 +375,7 @@ def _direct_loader(row: dict) -> bool:
 
 _CHANNEL = re.compile(
     r"(?:postgres-db:5432|admin-server\.internal:443|rag-api\.internal:443|oauth2\.googleapis\.com:443|"
-    r"(?:[a-z0-9-]{1,32}-)?aiplatform\.googleapis\.com:443|127\.0\.0\.1:1700[0-3])"
+    r"(?:[a-z0-9-]{1,32}-)?aiplatform\.googleapis\.com:443|127\.0\.0\.1:1700[0-6])"
 )
 
 

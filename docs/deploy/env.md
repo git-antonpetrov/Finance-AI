@@ -69,9 +69,9 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 
 | Переменная | Назначение |
 | --- | --- |
-| `USER_API_ENABLED` | `true` открывает маршрут Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения останавливают инициализацию PostgreSQL. Сервисы запускаются отдельно профилем `user` |
-| `PROXY_USER_SECRET` | Внутренний секрет между `caddy-app` и `user-edge`. Не менее 32 символов ASCII, из них не менее 16 разных. `setup_env.py` заполняет пустое значение |
-| `USER_DB_PASSWORD` | Пароль роли `user_app`, отличный от паролей других ролей PostgreSQL. `setup_env.py` заполняет пустое значение |
+| `USER_API_ENABLED` | `true` открывает маршрут Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения отклоняют `setup_env.py` и инициализация PostgreSQL. Сервисы запускаются отдельно профилем `user` |
+| `PROXY_USER_SECRET` | Внутренний секрет между `caddy-app` и `user-edge`. Не менее 32 символов ASCII, из них не менее 16 разных. `setup_env.py` заполняет пустое значение и отклоняет совпадение с `PROXY_APP_SECRET` или `PROXY_RAG_SECRET` |
+| `USER_DB_PASSWORD` | Пароль роли `user_app`, отличный от паролей других ролей PostgreSQL. `setup_env.py` заполняет пустое значение и отклоняет повтор пароля или шаблон `change_this_*` |
 | `USER_CA_FILE` | Корневой сертификат для проверки PostgreSQL и устройств, `/app/certs/ca.crt` |
 | `USER_API_KEY_FILE`, `USER_PROOF_KEY_FILE` | Закрытые ключи подписи запросов и доказательств, `/app/keys/api.key` и `/app/keys/proof.key` |
 | `USER_STATE_KEY_FILE` | Ключ шифрования `user_db`, `/app/state/user.key` |

@@ -113,9 +113,9 @@ for call in json.load(sys.stdin):
     with httpx.Client(verify=context, trust_env=False, timeout=30) as client:
         try:
             reply = client.request(call["method"], call["url"], headers=call["headers"], content=call["body"].encode())
-            out.append([reply.status_code, reply.text])
+            out.append([reply.status_code, reply.text, dict(reply.headers)])
         except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as error:
-            out.append([0, type(error).__name__])
+            out.append([0, type(error).__name__, {}])
 print(json.dumps(out))
 """
 
@@ -214,6 +214,7 @@ class UserStack:
         self.project = "faa-user-" + uuid4().hex[:12]
         self.runtime_image = f"{self.project}-runtime:local"
         self.admin = Device(())
+        self.headers: dict[str, str] = {}
         self.api, self.proof, self.catalog = (Ed25519PrivateKey.generate() for _ in range(3))
         self.proxy_secret = secrets.token_urlsafe(32)
         self.app_secret = secrets.token_urlsafe(32)
@@ -438,7 +439,7 @@ class UserStack:
             "cert": device.path if device else None, "method": method, "url": f"https://{_HOST}{path}",
             "headers": fields, "body": json.dumps(body) if body is not None else "",
         }
-        (status, text), = json.loads(self.python("client", _HTTP, [call]))
+        (status, text, self.headers), = json.loads(self.python("client", _HTTP, [call]))
         try:
             return status, json.loads(text)
         except ValueError:
@@ -515,6 +516,13 @@ def _assert_admin_headers(stack: UserStack) -> None:
     assert "203.0.113.7" not in json.dumps(fields) and "forged" not in json.dumps(fields).lower()
 
 
+def _assert_security_headers(stack: UserStack) -> None:
+    """Проверяет защитные заголовки последнего ответа и отсутствие сведений о сервере."""
+    assert "max-age=31536000" in stack.headers["strict-transport-security"], stack.headers
+    assert stack.headers["x-content-type-options"] == "nosniff" and stack.headers["x-frame-options"] == "DENY"
+    assert "server" not in stack.headers, stack.headers
+
+
 def verify_disabled(stack: UserStack, device: Device) -> None:
     """Проверяет отказ префикса без секрета, пользовательских сервисов и базы."""
     assert "PROXY_USER_SECRET" not in stack.env and "USER_DB_PASSWORD" not in stack.env
@@ -526,6 +534,7 @@ def verify_disabled(stack: UserStack, device: Device) -> None:
         for method, path in (("GET", "/user/v1/profile"), ("POST", "/user/v1/register"), ("GET", "/user/v1/health")):
             actual = stack.call(client, method, path)
             assert actual == (404, "Not Found"), (client.path, path, actual)
+            _assert_security_headers(stack)
     _assert_admin_headers(stack)
     assert stack.sql("postgres", "SELECT count(*) FROM pg_database WHERE datname='user_db'") == "0"
     print("PASS disabled mode returns 404 without a proxy secret, services or user_db", flush=True)
@@ -534,6 +543,8 @@ def verify_disabled(stack: UserStack, device: Device) -> None:
 def verify_perimeter(stack: UserStack, device: Device) -> None:
     """Проверяет роли сертификатов, закрытые маршруты и фактические сетевые слушатели."""
     _expect(stack.call(device, "GET", "/user/v1/profile"), 401)
+    _assert_security_headers(stack)
+    _expect(stack.call(device, "POST", "/user/v1/login", {"login": "a" * 64000}), 413)
     for client in (stack.admin, _SERVICE_DEVICE):
         _expect(stack.call(client, "GET", "/user/v1/profile"), 0)
         forged = {"X-Edge-Client-Subject": "CN=user-forged,OU=user_device,O=Finance AI Platform,C=RU"}
@@ -560,7 +571,7 @@ def verify_perimeter(stack: UserStack, device: Device) -> None:
         {"cert": None, "method": "GET", "url": f"http://{_HOST}{path}", "headers": {}, "body": ""}
         for path in ("/health", "/user/v1/profile")
     ]))
-    assert all(status in (0, 308) for status, _ in plain), plain
+    assert all(status in (0, 308) for status, *_ in plain), plain
     assert stack.python("user-server", _LISTENERS) == "[]"
     assert stack.python("user-edge", _LISTENERS) == "[8080]"
     for container in stack.compose("--profile", "user", "ps", "-q").split():
