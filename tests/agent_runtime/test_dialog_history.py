@@ -191,3 +191,75 @@ def test_reconcile_after_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         resolved = items[2]["decision"]
         assert resolved["message_id"] == decision["message_id"]
         assert resolved["state"] == "resolved" and resolved["outcome"]["status"] == "succeeded"
+
+
+def _cancel_worker(**params: object) -> dict:
+    """Возвращает ответ без поля message и черновик отмены для проверки регрессий."""
+    if params.get("approved") is not None:
+        return {"message": "выполнено", "status": "answer"}
+    if params.get("message") == "model-only":
+        return {"model_text": "Ответ без поля message", "message": "", "status": "answer", "analytics_data": None}
+    return {
+        "message": "",
+        "model_text": "Подтвердите отмену",
+        "status": "awaiting_confirmation",
+        "requires_confirmation": True,
+        "confirmation": {"operation_id": "cancel-op", "draft_hash": params["message"]},
+    }
+
+
+def test_cancellation_draft_and_startup_fencing_preserve_queued_decisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Разрешает подтверждение отмены, сохраняет ответ без message и не портит queued-решения при fencing."""
+    path = str(tmp_path / "cancel_fence")
+    monkeypatch.setenv("APP_CRYPTO_KEY", "test-runtime-key")
+    cancel_draft = {
+        "operation_id": "cancel-op", "tool_id": "bank.transfer", "version": 1, "digest": "d" * 64,
+        "connection_id": "c1", "provider_id": "p1", "kind": "api", "domain": "bank",
+        "arguments": {}, "expires_at": "2099-01-01T00:00:00+00:00", "cancel_operation_id": "orig-op",
+    }
+    revision = sha256(canonical_json(cancel_draft)).hexdigest()
+    choice = {"approved": True, "operation_id": "cancel-op", "draft_hash": revision}
+    page = {"limit": 10, "cursor": None}
+    cipher = postgres.resolve_state_cipher(path)
+
+    with closing(Jobs(path, _cancel_worker)) as jobs:
+        jobs.start()
+        thread = jobs.create("client", "create-cancel")["thread_id"]
+        owner = sha256(canonical_json({"owner": "client", "thread": thread})).hexdigest()
+        encrypted = cipher.encrypt_bytes(
+            canonical_json({"status": "draft", "draft": cancel_draft}),
+            table="runtime_connector_operations", row_key="cancel-op", client_id=owner,
+        )
+        with closing(pg_support.connect(path)) as db, db:
+            db.execute(
+                "INSERT INTO runtime_connector_operations VALUES ('cancel-op', %s, %s)",
+                (owner, encrypted),
+            )
+        t_model = jobs.submit("client", "model-only", thread, message="model-only")
+        _wait(jobs, t_model["task_id"], "succeeded")
+        t_draft = jobs.submit("client", "cancel-draft", thread, message=revision)
+        _wait(jobs, t_draft["task_id"], "succeeded")
+        items = jobs.history_page("client", "history", thread=thread, **page)["items"]
+        assert any(item["text"] == "Ответ без поля message" for item in items)
+        decision, = jobs.history_page("client", "unresolved", **page)["items"]
+        assert decision["state"] == "open" and decision["operation_id"] == "cancel-op"
+
+        # Подтверждение отмены с пустыми arguments не должно падать с 409 incomplete_terms.
+        receipt = jobs.submit("client", "approve-cancel", thread, **choice)
+        with closing(pg_support.connect(path)) as db, db:
+            # Имитируем состояние, когда решение ещё queued, а другая задача была running при рестарте.
+            db.execute("UPDATE job_tasks SET status='queued' WHERE task_id=%s", (receipt["task_id"],))
+            fenced_payload = cipher.encrypt_bytes(
+                b"{}", table="scheduled_tasks", row_key="fenced-task", client_id="client",
+            )
+            db.execute(
+                """INSERT INTO scheduled_tasks
+                   (task_id, client_id, dedup_key, due_at, status, lease_owner, lease_until, fence, payload)
+                   VALUES ('fenced-task', 'client', 'dedup-fenced', now(), 'running', 'worker-1', now(), 1, %s)""",
+                (fenced_payload,),
+            )
+        jobs._fence_running_tasks([("fenced-task", "dedup-fenced")])
+        after_fence, = jobs.history_page("client", "unresolved", **page)["items"]
+        assert after_fence["state"] == "submitted"

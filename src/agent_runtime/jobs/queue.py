@@ -222,7 +222,9 @@ class Jobs:
             ).fetchone()
             if row is not None:
                 if self._db.dialog_history_available:
-                    DialogHistoryStore(self._db, self._state_cipher, row["client_id"]).reconcile(task_id)
+                    DialogHistoryStore(self._db, self._state_cipher, row["client_id"]).reconcile(
+                        self._digest("owner", row["client_id"]), task_id
+                    )
                 Activity(self._db, self._state_cipher, row["client_id"]).terminal(
                     task_id, "interrupted", "reconciliation_required"
                 )
@@ -354,10 +356,15 @@ class Jobs:
         """Читает страницу на отдельном соединении с единым срезом журнала."""
         if not self._threads:
             raise JobError(404, "disabled")
-        with closing(postgres.open_postgres(self._path, require_dialog_history=True)) as db, db:
-            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        owner = self._digest("owner", client_id)
+        with closing(postgres.open_postgres(self._path, require_dialog_history=True)) as db:
             store = DialogHistoryStore(db, self._state_cipher, client_id)
-            return store.page(route, self._digest("owner", client_id), **params)
+            if route in ("unresolved", "history"):
+                with db:
+                    store.reconcile(owner)
+            with db:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                return store.page(route, owner, reconcile=False, **params)
 
     def create(self, client_id: str, request_id: str) -> dict[str, str]:
         """Создаёт диалог или возвращает существующий по ключу повтора клиента."""
@@ -620,7 +627,10 @@ class Jobs:
                 if self._db.dialog_history_available:
                     history = DialogHistoryStore(self._db, self._state_cipher, job_context.owner)
                     history.reconcile(row["owner"], row["task_id"])
-                    if isinstance(parsed_payload, dict) and parsed_payload.get("message"):
+                    if isinstance(parsed_payload, dict) and any(
+                        parsed_payload.get(key)
+                        for key in ("message", "model_text", "analytics_data", "requires_confirmation")
+                    ):
                         history.append(row["thread_id"], row["task_id"], row["request_id"], "result", parsed_payload)
                 has_reservation = (
                     self._db.entitlements_available

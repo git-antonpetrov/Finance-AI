@@ -143,9 +143,16 @@ class DialogHistoryStore:
         ):
             raise HistoryError(409, "decision_conflict")
         terms = decision["terms"]
+        is_cancellation = bool(state["draft"].get("cancel_operation_id"))
         if params["approved"] and (
-            not all(terms[key] for key in ("action", "recipient", "amount", "currency", "fee"))
-            or Decimal(terms["amount"]) <= 0
+            (is_cancellation and not terms.get("action"))
+            or (
+                not is_cancellation
+                and (
+                    not all(terms[key] for key in ("action", "recipient", "amount", "currency", "fee"))
+                    or Decimal(terms["amount"]) <= 0
+                )
+            )
         ):
             raise HistoryError(409, "incomplete_terms")
         decision.update(state="submitted", request_id=request_id, task_id=task_id)
@@ -307,7 +314,7 @@ class DialogHistoryStore:
             raise HistoryError(422, "invalid_request") from None
 
     def page(self, route: str, owner: bytes, limit: int, cursor: str | None,
-             thread: str | None = None, **filters: Any) -> dict:
+             thread: str | None = None, *, reconcile: bool = True, **filters: Any) -> dict:
         """Ограничивает размер страницы и проверяет срез в согласованной транзакции."""
         if type(limit) is not int or not 1 <= limit <= 50:
             raise HistoryError(422, "invalid_request")
@@ -316,7 +323,7 @@ class DialogHistoryStore:
         token = self._decode(cursor) if cursor is not None else None
         if token and token["scope"] != scope:
             raise HistoryError(404, "not_found")
-        if route in ("unresolved", "history"):
+        if reconcile and route in ("unresolved", "history"):
             self.reconcile(owner)
         query, args = self._query(route, owner, thread, filters)
         snapshot = self.db.execute(
