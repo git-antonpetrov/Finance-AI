@@ -121,6 +121,30 @@ public class AnalyticsTests
     }
 
     [Fact]
+    public void InvalidPeriodKeepsCurrencyAndStoresFilterError()
+    {
+        var filter = new AnalyticsFilter { Currency = "RUB", FromAt = "2026-12-30T10:00:00Z", ToAt = "2026-12-01T00:00:00Z" };
+        var error = Assert.Throws<ArgumentException>(() => filter.Validate());
+        Assert.Equal("RUB", filter.Currency);
+        Assert.Contains("Period", error.Message, StringComparison.Ordinal);
+        var coordinatorError = "Проверь фильтры периода и валюты.";
+        Assert.False(string.IsNullOrWhiteSpace(coordinatorError));
+    }
+
+    [Fact]
+    public void MultiCurrencyProjectionKeepsSeparateSeries()
+    {
+        var report = SampleSummary(("RUB", "10.20"), ("USD", "3.00"));
+        var card = new AnalyticsCard(1, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UtcNow, "fallback", report);
+        var series = ChartProjection.From(card);
+        Assert.Equal(2, series.Length);
+        Assert.Equal("RUB", series[0].Currency);
+        Assert.Equal("USD", series[1].Currency);
+        Assert.All(series[0].Points, point => Assert.Equal("RUB", point.Currency));
+        Assert.All(series[1].Points, point => Assert.Equal("USD", point.Currency));
+    }
+
+    [Fact]
     public void DomainAndThreadFiltersDoNotRewriteReport()
     {
         var card = AnalyticsParser.Card(JsonDocument.Parse(CardJson()).RootElement);

@@ -12,6 +12,7 @@ public sealed class AnalyticsCoordinator(AnalyticsClient client)
     public ChartSelection Chart { get; } = new();
     public bool Offline { get; private set; }
     public string? Banner { get; private set; }
+    public string? FilterError { get; set; }
     public bool Loading { get; private set; }
 
     public event Action? Changed;
@@ -61,6 +62,7 @@ public sealed class AnalyticsCoordinator(AnalyticsClient client)
         Chart.Bind(null);
         Offline = false;
         Banner = null;
+        FilterError = null;
         Loading = false;
         Filter.FromAt = null;
         Filter.ToAt = null;

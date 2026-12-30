@@ -57,6 +57,7 @@ internal sealed class AdaptiveShell : ContentPage
         lockedView = new(workspace);
         chatView = new(chat, workspace);
         analyticsView = new(analytics);
+        workspace.Lock.RegisterClear(ClearWorkspace);
         workspace.Changed += ShowGate;
         SafeAreaEdges = SafeAreaEdges.All;
         Theme(this, BackgroundColorProperty, "Surface");
@@ -150,8 +151,19 @@ internal sealed class AdaptiveShell : ContentPage
         frame.IsVisible = false;
         activity.Cancel();
         workspace.ClearSecrets();
+        ClearWorkspace();
         cleanup = workspace.Lock.LockAsync(workspace.Session);
         workspace.Gate = WorkspaceGate.Locked;
+        workspaceReady = false;
+    }
+
+    private void ClearWorkspace()
+    {
+        chat.Reset();
+        analytics.Reset();
+        chatView.ClearSensitive();
+        analyticsView.ClearSensitive();
+        workspaceReady = false;
     }
 
     internal async void Resume()
@@ -189,6 +201,7 @@ internal sealed class AdaptiveShell : ContentPage
         {
             curtain.IsVisible = true;
             frame.IsVisible = false;
+            workspaceReady = false;
         }
         else
         {
@@ -220,8 +233,10 @@ internal sealed class AdaptiveShell : ContentPage
             if (workspaceReady)
             {
                 workspaceReady = false;
-                chat.Reset();
+                _ = chat.SignOutAsync();
                 analytics.Reset();
+                chatView.ClearSensitive();
+                analyticsView.ClearSensitive();
             }
         }
         if (navigation != null)

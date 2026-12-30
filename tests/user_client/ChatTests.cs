@@ -261,6 +261,165 @@ public class ChatTests
     }
 
     [Fact]
+    public void MonetaryCompleteRequiresUppercaseCurrency()
+    {
+        var terms = new DecisionTerms("Перевод", "Демо", "12.30", "RUB", "0.00", "Разово", "Списание");
+        Assert.True(terms.MonetaryComplete);
+        Assert.False((terms with { Currency = "rub" }).MonetaryComplete);
+        Assert.False((terms with { Currency = "RU" }).MonetaryComplete);
+        Assert.False((terms with { Currency = "RUBB" }).MonetaryComplete);
+        Assert.False((terms with { Currency = "RU1" }).MonetaryComplete);
+    }
+
+    [Fact]
+    public async Task DecisionJournalClearsOnSignOutAndOwnerSwitch()
+    {
+        var store = new MemoryStore();
+        var journal = new DecisionJournal(store);
+        await journal.RecordAsync("a", Guid.NewGuid(), "demo-1", new string('a', 64), true);
+        Assert.NotNull(await journal.PendingAsync("a"));
+        var foreign = await journal.RecordAsync("b", Guid.NewGuid(), "demo-2", new string('b', 64), false);
+        Assert.Null(await journal.PendingAsync("a"));
+        Assert.Equal(foreign.RequestId, (await journal.PendingAsync("b"))!.RequestId);
+
+        var harness = await Harness.Start(request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/v1/dialogs/list")
+                return Task.FromResult(Json(HttpStatusCode.OK, DialogPage(null, "Сводка")));
+            if (path == "/user/v1/decisions/unresolved")
+                return Task.FromResult(Json(HttpStatusCode.OK, """{"items":[],"next_cursor":null}"""));
+            throw new InvalidOperationException(path);
+        });
+        await harness.Decisions.RecordAsync("a", Guid.NewGuid(), "demo-1", new string('a', 64), true);
+        await harness.Chat.SignOutAsync();
+        Assert.Null(await harness.Decisions.PendingAsync("a"));
+        await harness.Decisions.RecordAsync("a", Guid.NewGuid(), "demo-1", new string('a', 64), true);
+        await harness.Chat.OpenAsync("b", default);
+        Assert.Null(await harness.Decisions.PendingAsync("a"));
+        Assert.Null(await harness.Decisions.PendingAsync("b"));
+        harness.Dispose();
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, "not_found")]
+    [InlineData(HttpStatusCode.UnprocessableEntity, "invalid_decision")]
+    public async Task DefinitiveDecisionRejectionClearsJournal(HttpStatusCode status, string detail)
+    {
+        var harness = await Harness.Start(async request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/v1/dialogs/list")
+                return Json(HttpStatusCode.OK, DialogPage(null, "Сводка"));
+            if (path.EndsWith("/history", StringComparison.Ordinal))
+                return Json(HttpStatusCode.OK, HistoryPage(null));
+            if (path == "/user/v1/decisions/unresolved")
+                return Json(HttpStatusCode.OK, Unresolved("open"));
+            if (path.EndsWith("/decisions", StringComparison.Ordinal))
+                return Json(status, "{\"detail\":\"" + detail + "\"}");
+            throw new InvalidOperationException(path);
+        });
+        await harness.Chat.OpenAsync("a", default);
+        await Assert.ThrowsAsync<ChatFault>(() => harness.Chat.DecideAsync(harness.Chat.Unresolved[0], true, default));
+        Assert.Null(await harness.Decisions.PendingAsync("a"));
+        Assert.False(harness.Chat.DecisionsBlocked);
+        harness.Dispose();
+    }
+
+    [Fact]
+    public async Task ReconcileKeepsJournalUntilHistoryConfirmsOutcome()
+    {
+        Guid? requestId = null;
+        int unresolvedCalls = 0;
+        var harness = await Harness.Start(async request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/v1/dialogs/list")
+                return Json(HttpStatusCode.OK, DialogPage(null, "Сводка"));
+            if (path == "/user/v1/decisions/unresolved")
+            {
+                unresolvedCalls++;
+                return Json(HttpStatusCode.OK, unresolvedCalls == 1 ? Unresolved("open") : """{"items":[],"next_cursor":null}""");
+            }
+            if (path.EndsWith("/decisions", StringComparison.Ordinal))
+            {
+                requestId = Guid.Parse(request.Headers.GetValues("X-Request-ID").Single());
+                throw new HttpRequestException();
+            }
+            if (path.EndsWith("/history", StringComparison.Ordinal))
+            {
+                if (requestId == null)
+                    return Json(HttpStatusCode.OK, HistoryPage(null));
+                return Json(HttpStatusCode.OK, HistoryWithDecision(requestId.Value, "resolved"));
+            }
+            throw new InvalidOperationException(path);
+        });
+        await harness.Chat.OpenAsync("a", default);
+        await harness.Chat.DecideAsync(harness.Chat.Unresolved[0], true, default);
+        Assert.NotNull(await harness.Decisions.PendingAsync("a"));
+        await harness.Chat.RecheckAsync(default);
+        Assert.Null(await harness.Decisions.PendingAsync("a"));
+        harness.Dispose();
+    }
+
+    [Fact]
+    public async Task ReconcileDoesNotDropJournalWhenHistoryHasNoMatch()
+    {
+        int unresolvedCalls = 0;
+        var harness = await Harness.Start(async request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/v1/dialogs/list")
+                return Json(HttpStatusCode.OK, DialogPage(null, "Сводка"));
+            if (path == "/user/v1/decisions/unresolved")
+            {
+                unresolvedCalls++;
+                return Json(HttpStatusCode.OK, unresolvedCalls == 1 ? Unresolved("open") : """{"items":[],"next_cursor":null}""");
+            }
+            if (path.EndsWith("/decisions", StringComparison.Ordinal))
+                throw new HttpRequestException();
+            if (path.EndsWith("/history", StringComparison.Ordinal))
+                return Json(HttpStatusCode.OK, HistoryPage(null));
+            throw new InvalidOperationException(path);
+        });
+        await harness.Chat.OpenAsync("a", default);
+        await harness.Chat.DecideAsync(harness.Chat.Unresolved[0], true, default);
+        await harness.Chat.RecheckAsync(default);
+        Assert.NotNull(await harness.Decisions.PendingAsync("a"));
+        Assert.True(harness.Chat.DecisionsBlocked);
+        harness.Dispose();
+    }
+
+    [Fact]
+    public async Task LockResetThenOpenReloadsUnresolvedAndClearsComposer()
+    {
+        int unresolved = 0;
+        var harness = await Harness.Start(request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/v1/dialogs/list")
+                return Task.FromResult(Json(HttpStatusCode.OK, DialogPage(null, "Сводка")));
+            if (path == "/user/v1/decisions/unresolved")
+            {
+                unresolved++;
+                return Task.FromResult(Json(HttpStatusCode.OK, Unresolved("open")));
+            }
+            throw new InvalidOperationException(path);
+        });
+        await harness.Chat.OpenAsync("a", default);
+        harness.Chat.Composer = "секретный черновик";
+        Assert.Equal(1, unresolved);
+        harness.Chat.Reset();
+        Assert.Null(harness.Chat.Composer);
+        Assert.Empty(harness.Chat.Unresolved);
+        Assert.Null(harness.Chat.Subject);
+        await harness.Chat.OpenAsync("a", default);
+        Assert.Equal(2, unresolved);
+        Assert.Single(harness.Chat.Unresolved);
+        harness.Dispose();
+    }
+
+    [Fact]
     public async Task UnavailableReconciliationBlocksDecisions()
     {
         var harness = await Harness.Start(request =>
@@ -298,6 +457,11 @@ public class ChatTests
         "{\"thread_id\":\"00000000-0000-4000-8000-000000000003\",\"message_id\":\"00000000-0000-4000-8000-000000000005\",\"operation_id\":\"demo-1\",\"draft_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"created_at\":\"2026-12-30T10:00:00Z\",\"expires_at\":\"2026-12-30T10:15:00Z\",\"terms\":{\"action\":\"Перевод\",\"recipient\":\"Демо\",\"amount\":\"12.30\",\"currency\":\"RUB\",\"fee\":\"0.00\",\"conditions\":\"Разово\",\"risk\":\"Списание\"},\"state\":\"" +
         state + "\",\"request_id\":null,\"task_id\":null,\"outcome\":null}";
 
+    private static string HistoryWithDecision(Guid requestId, string state) =>
+        "{\"items\":[{\"message_id\":\"00000000-0000-4000-8000-000000000005\",\"thread_id\":\"00000000-0000-4000-8000-000000000003\",\"task_id\":\"00000000-0000-4000-8000-000000000004\",\"role\":\"assistant\",\"created_at\":\"2026-12-30T10:00:00Z\",\"text\":\"Сводка\",\"status\":\"succeeded\",\"decision\":" +
+        UnresolvedItem(state).Replace("\"request_id\":null", "\"request_id\":\"" + requestId + "\"") +
+        ",\"cards\":[]}],\"next_cursor\":null}";
+
     private static string WirePath()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -315,6 +479,7 @@ public class ChatTests
     {
         public required ChatCoordinator Chat { get; init; }
         public required RequestJournal Journal { get; init; }
+        public required DecisionJournal Decisions { get; init; }
         public required SessionCoordinator Session { get; init; }
         public required UserApi Api { get; init; }
 
@@ -322,12 +487,13 @@ public class ChatTests
         {
             var store = new MemoryStore();
             var journal = new RequestJournal(store);
+            var decisions = new DecisionJournal(store);
             var session = new SessionCoordinator(store, journal);
             var api = new UserApi(new Stub(send), new("https://user.invalid"), false);
             await session.StartAsync("a", api, new TokenPair("access", "refresh"));
             var client = new ChatClient(new OwnerTransport(session), session, journal);
-            var chat = new ChatCoordinator(client, new DecisionJournal(store), journal);
-            return new() { Chat = chat, Journal = journal, Session = session, Api = api };
+            var chat = new ChatCoordinator(client, decisions, journal);
+            return new() { Chat = chat, Journal = journal, Decisions = decisions, Session = session, Api = api };
         }
 
         public void Dispose() => Api.Dispose();

@@ -20,23 +20,28 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
     public string? Banner { get; private set; }
     public string? Composer { get; set; }
     public bool Polling { get; private set; }
+    public bool PendingMessage { get; private set; }
 
     public event Action? Changed;
 
     /// <summary>Открывает контекст владельца и загружает диалоги вместе со всеми нерешёнными операциями.</summary>
     public async Task OpenAsync(string subject, CancellationToken cancellation)
     {
+        if (Subject != null && Subject != subject)
+            await SignOutAsync();
+        await decisions.BindAsync(subject);
         Subject = subject;
         await ReloadDialogsAsync(cancellation);
         await ReloadUnresolvedAsync(cancellation);
-        if (await messages.PendingAsync(subject) != null)
+        PendingMessage = await messages.PendingAsync(subject) != null;
+        if (PendingMessage)
             Banner = "Есть неотправленное сообщение. Повтор использует исходный запрос.";
         if (await decisions.PendingAsync(subject) != null)
             Banner = "Решение уже отправлено. Доступна только проверка статуса.";
         Notify();
     }
 
-    /// <summary>Очищает локальный контекст при смене владельца.</summary>
+    /// <summary>Очищает локальный контекст при блокировке, сохраняя журнал решения того же владельца.</summary>
     public void Reset()
     {
         Subject = null;
@@ -53,7 +58,15 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
         Banner = null;
         Composer = null;
         Polling = false;
+        PendingMessage = false;
         Notify();
+    }
+
+    /// <summary>Снимает журнал решения при выходе или смене владельца.</summary>
+    public async Task SignOutAsync()
+    {
+        Reset();
+        await decisions.ClearAsync();
     }
 
     /// <summary>Загружает первую страницу диалогов. При устаревшем курсоре начинает обход заново.</summary>
@@ -98,7 +111,18 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
             await CreateAndOpenAsync(cancellation);
         Guid thread = ThreadId ?? throw new InvalidOperationException();
         Composer = text;
-        var receipt = await GuardAsync(() => client.SendMessageAsync(Subject, thread, text, cancellation), cancellation);
+        TaskReceipt receipt;
+        try
+        {
+            receipt = await GuardAsync(() => client.SendMessageAsync(Subject, thread, text, cancellation), cancellation);
+        }
+        catch
+        {
+            PendingMessage = await messages.PendingAsync(Subject) != null;
+            Notify();
+            throw;
+        }
+        PendingMessage = false;
         Composer = null;
         ActiveReceipt = receipt;
         await PollAsync(receipt.TaskId, cancellation);
@@ -115,6 +139,7 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
         if (await messages.PendingAsync(Subject) is not { } pending)
             return;
         var receipt = await GuardAsync(() => client.ReplayMessageAsync(Subject, pending, cancellation), cancellation);
+        PendingMessage = false;
         ActiveReceipt = receipt;
         await PollAsync(receipt.TaskId, cancellation);
         if (ThreadId is { } thread)
@@ -143,12 +168,6 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
             do
             {
                 var page = await LoadDecisionsPageAsync(cursor, cancellation);
-                if (cursor != null && Unresolved.Count == 0 && page.Items.Length > 0)
-                {
-                    Unresolved.AddRange(page.Items);
-                    cursor = page.NextCursor;
-                    continue;
-                }
                 Unresolved.AddRange(page.Items);
                 cursor = page.NextCursor;
             } while (cursor != null);
@@ -200,10 +219,11 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
             Notify();
             return;
         }
-        catch (ChatFault fault) when (fault.Detail is "incomplete_terms" or "decision_conflict")
+        catch (ChatFault fault) when (IsDefinitiveRejection(fault))
         {
             await decisions.ClearAsync(entry.RequestId);
             Banner = fault.Message;
+            DecisionsBlocked = false;
             await ReloadUnresolvedAsync(cancellation);
             throw;
         }
@@ -335,6 +355,13 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
             item.DraftHash == pending.DraftHash);
         if (match == null)
         {
+            var historical = await FindHistoryDecisionAsync(pending, cancellation);
+            if (historical == null || historical.State is "open" or "submitted" or "unknown")
+            {
+                DecisionsBlocked = true;
+                Banner = UnknownOutcomeText;
+                return;
+            }
             await decisions.ClearAsync(pending.RequestId);
             if (Banner?.Contains("неизвестен", StringComparison.Ordinal) == true)
                 Banner = null;
@@ -354,6 +381,38 @@ public sealed class ChatCoordinator(ChatClient client, DecisionJournal decisions
             Banner = UnknownOutcomeText;
         }
     }
+
+    private async Task<DecisionRecord?> FindHistoryDecisionAsync(DecisionJournal.Entry pending,
+        CancellationToken cancellation)
+    {
+        string? cursor = null;
+        do
+        {
+            CursorPage<ChatMessage> page;
+            try
+            {
+                page = await client.HistoryAsync(pending.ThreadId, ChatClient.DefaultLimit, cursor, cancellation);
+            }
+            catch (ChatFault fault) when (fault.CursorStale)
+            {
+                cursor = null;
+                page = await client.HistoryAsync(pending.ThreadId, ChatClient.DefaultLimit, null, cancellation);
+            }
+            foreach (var message in page.Items)
+            {
+                if (message.Decision is { } decision &&
+                    decision.DraftHash == pending.DraftHash &&
+                    decision.RequestId == pending.RequestId)
+                    return decision;
+            }
+            cursor = page.NextCursor;
+        } while (cursor != null);
+        return null;
+    }
+
+    private static bool IsDefinitiveRejection(ChatFault fault) =>
+        fault.Status is 404 or 422 ||
+        fault.Status == 409 && fault.Detail is "incomplete_terms" or "decision_conflict";
 
     private async Task<T> GuardAsync<T>(Func<Task<T>> action, CancellationToken cancellation)
     {

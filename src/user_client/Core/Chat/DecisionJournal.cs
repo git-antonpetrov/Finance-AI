@@ -21,7 +21,20 @@ public sealed partial class DecisionJournal(IProtectedStore store)
     public async Task<Entry?> PendingAsync(string subject) =>
         await ReadAsync() is { } entry && subject == entry.Subject ? entry : null;
 
-    /// <summary>Фиксирует решение до отправки. Вторая попытка до сверки запрещена.</summary>
+    /// <summary>Снимает чужой остаток и возвращает запись только текущего владельца.</summary>
+    public async Task BindAsync(string subject)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subject);
+        await gate.WaitAsync();
+        try
+        {
+            if (await ReadAsync() is { } entry && entry.Subject != subject)
+                await store.WriteAsync(Slot, null);
+        }
+        finally { gate.Release(); }
+    }
+
+    /// <summary>Фиксирует решение до отправки. Чужая запись снимается, своя блокирует повтор.</summary>
     public async Task<Entry> RecordAsync(string subject, Guid threadId, string operationId, string draftHash,
         bool approved)
     {
@@ -30,15 +43,19 @@ public sealed partial class DecisionJournal(IProtectedStore store)
         await gate.WaitAsync();
         try
         {
-            if (await ReadAsync() != null)
-                throw new InvalidOperationException("Reconcile the previous decision first.");
+            if (await ReadAsync() is { } existing)
+            {
+                if (existing.Subject == subject)
+                    throw new InvalidOperationException("Reconcile the previous decision first.");
+                await store.WriteAsync(Slot, null);
+            }
             await store.WriteAsync(Slot, JsonSerializer.SerializeToUtf8Bytes(entry, DecisionJournalJson.Default.Entry));
             return entry;
         }
         finally { gate.Release(); }
     }
 
-    /// <summary>Снимает запись после авторитетной сверки.</summary>
+    /// <summary>Снимает запись после авторитетной сверки или выхода.</summary>
     public async Task ClearAsync(Guid? requestId = null)
     {
         await gate.WaitAsync();

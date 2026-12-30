@@ -67,6 +67,7 @@ internal sealed class InteractiveChart : VerticalStackLayout
         drawable.Selected = selection.Index;
         canvas.Invalidate();
         readout.Text = selection.Readout;
+        SemanticProperties.SetDescription(readout, selection.Readout);
     }
 
     private void Move(int delta)
@@ -75,6 +76,7 @@ internal sealed class InteractiveChart : VerticalStackLayout
         drawable.Selected = selection.Index;
         canvas.Invalidate();
         readout.Text = selection.Readout;
+        SemanticProperties.SetDescription(readout, selection.Readout);
     }
 }
 

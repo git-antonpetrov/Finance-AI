@@ -35,7 +35,16 @@ internal sealed class ChatView : Grid
         SemanticProperties.SetDescription(composer, "Текст сообщения");
         chat.Changed += Render;
         SizeChanged += (_, _) => Arrange();
+        workspace.Lock.RegisterClear(ClearSensitive);
         Render();
+    }
+
+    /// <summary>Стирает черновик сообщения и возвращает список диалогов.</summary>
+    public void ClearSensitive()
+    {
+        composer.Text = "";
+        showingThread = false;
+        banner.Text = "";
     }
 
     public async Task ActivateAsync()
@@ -43,7 +52,7 @@ internal sealed class ChatView : Grid
         if (workspace.Profile?.Subject is not { } subject)
             return;
         try { await chat.OpenAsync(subject, CancellationToken.None); }
-        catch (Exception) { }
+        catch (Exception error) { ShowError(error); }
         Render();
     }
 
@@ -52,23 +61,30 @@ internal sealed class ChatView : Grid
         dialogs.Clear();
         thread.Clear();
         dialogs.Add(AccountChrome.Title("Чат"));
-        if (chat.Offline || !string.IsNullOrEmpty(chat.Banner))
+        if (chat.Offline || !string.IsNullOrEmpty(chat.Banner) || !string.IsNullOrEmpty(banner.Text))
         {
-            banner.Text = chat.Banner ?? "Нет соединения. Состояние сохранено.";
+            if (string.IsNullOrEmpty(banner.Text))
+                banner.Text = chat.Banner ?? "Нет соединения. Состояние сохранено.";
             dialogs.Add(banner);
             var retry = AccountChrome.Action("Повторить проверку");
-            retry.Clicked += async (_, _) => await chat.RecheckAsync(CancellationToken.None);
+            retry.Clicked += (_, _) => Run(() => chat.RecheckAsync(CancellationToken.None));
             dialogs.Add(retry);
+        }
+        if (chat.PendingMessage)
+        {
+            var replay = AccountChrome.Action("Повторить отправку сообщения", true);
+            SemanticProperties.SetDescription(replay, "Повторить исходный запрос с тем же идентификатором");
+            replay.Clicked += (_, _) => Run(() => chat.ReplayPendingMessageAsync(CancellationToken.None));
+            dialogs.Add(replay);
         }
         if (chat.Unresolved.Count > 0)
             dialogs.Add(AccountChrome.Text("Требуют проверки: " + chat.Unresolved.Count, 16, "Ink"));
         var create = AccountChrome.Action("Новый диалог", true);
-        create.Clicked += async (_, _) =>
+        create.Clicked += (_, _) => Run(async () =>
         {
             await chat.CreateAndOpenAsync(CancellationToken.None);
             showingThread = true;
-            Render();
-        };
+        });
         dialogs.Add(create);
         if (chat.Dialogs.Count == 0)
             dialogs.Add(AccountChrome.Text("Диалогов пока нет. Напиши первое сообщение помощнику.", 16, "Muted"));
@@ -76,18 +92,17 @@ internal sealed class ChatView : Grid
         {
             var button = AccountChrome.Action(string.IsNullOrWhiteSpace(item.Preview) ? "Диалог" : item.Preview,
                 chat.ThreadId == item.ThreadId);
-            button.Clicked += async (_, _) =>
+            button.Clicked += (_, _) => Run(async () =>
             {
                 await chat.OpenThreadAsync(item.ThreadId, CancellationToken.None);
                 showingThread = true;
-                Render();
-            };
+            });
             dialogs.Add(button);
         }
         if (chat.DialogCursor != null)
         {
             var more = AccountChrome.Action("Показать ещё диалоги");
-            more.Clicked += async (_, _) => await chat.LoadMoreDialogsAsync(CancellationToken.None);
+            more.Clicked += (_, _) => Run(() => chat.LoadMoreDialogsAsync(CancellationToken.None));
             dialogs.Add(more);
         }
 
@@ -95,7 +110,7 @@ internal sealed class ChatView : Grid
         if (chat.HistoryCursor != null)
         {
             var older = AccountChrome.Action("Более ранние сообщения");
-            older.Clicked += async (_, _) => await chat.LoadMoreHistoryAsync(CancellationToken.None);
+            older.Clicked += (_, _) => Run(() => chat.LoadMoreHistoryAsync(CancellationToken.None));
             thread.Add(older);
         }
         if (chat.ThreadId == null)
@@ -105,25 +120,24 @@ internal sealed class ChatView : Grid
         if (chat.ActiveTask is { Status: "queued" })
         {
             var cancel = AccountChrome.Action("Отменить задачу");
-            cancel.Clicked += async (_, _) => await chat.CancelActiveAsync(CancellationToken.None);
+            cancel.Clicked += (_, _) => Run(() => chat.CancelActiveAsync(CancellationToken.None));
             thread.Add(cancel);
         }
         if (chat.Polling)
             thread.Add(AccountChrome.Text("Ожидаем ответ помощника…", 16, "Muted"));
         thread.Add(composer);
         var send = AccountChrome.Action("Отправить сообщение", true);
-        send.Clicked += async (_, _) =>
+        send.Clicked += (_, _) => Run(async () =>
         {
             string text = composer.Text ?? "";
             if (!ChatRules.IsMessage(text))
             {
                 banner.Text = "Сообщение пустое или длиннее 8192 символов. Текст не обрезан.";
-                thread.Insert(0, banner);
                 return;
             }
             await chat.SendAsync(text, CancellationToken.None);
             composer.Text = "";
-        };
+        });
         thread.Add(send);
         Arrange();
     }
@@ -161,7 +175,7 @@ internal sealed class ChatView : Grid
                 ? "Не удалось проверить статус операций."
                 : ChatCoordinator.UnknownOutcomeText, 16, "Ink"));
             var recheck = AccountChrome.Action("Повторить проверку", true);
-            recheck.Clicked += async (_, _) => await chat.RecheckAsync(CancellationToken.None);
+            recheck.Clicked += (_, _) => Run(() => chat.RecheckAsync(CancellationToken.None));
             stack.Add(recheck);
             return stack;
         }
@@ -173,8 +187,8 @@ internal sealed class ChatView : Grid
             {
                 var approve = AccountChrome.Action("Подтвердить операцию", true);
                 var reject = AccountChrome.Action("Отклонить операцию");
-                approve.Clicked += async (_, _) => await Decide(decision, true);
-                reject.Clicked += async (_, _) => await Decide(decision, false);
+                approve.Clicked += (_, _) => Run(() => Decide(decision, true));
+                reject.Clicked += (_, _) => Run(() => Decide(decision, false));
                 stack.Add(approve);
                 stack.Add(reject);
             }
@@ -188,8 +202,25 @@ internal sealed class ChatView : Grid
     {
         try { await chat.DecideAsync(decision, approved, CancellationToken.None); }
         catch (ChatFault fault) { banner.Text = fault.Message; }
-        Render();
     }
+
+    private async void Run(Func<Task> action)
+    {
+        try
+        {
+            await action();
+            Render();
+        }
+        catch (Exception error)
+        {
+            ShowError(error);
+            Render();
+        }
+    }
+
+    private void ShowError(Exception error) =>
+        banner.Text = error is ChatFault fault ? fault.Message :
+            "Не удалось выполнить действие. Повтори позже.";
 
     private static Label Term(string label, string? value) =>
         AccountChrome.Text(label + ": " + (string.IsNullOrWhiteSpace(value) ? "не указано" : value), 16, "Ink");

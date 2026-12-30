@@ -1,4 +1,5 @@
 using FinanceAI.Core.Analytics;
+using FinanceAI.Core.Chat;
 using FinanceAI.Features.Account;
 
 namespace FinanceAI.Features.Analytics;
@@ -26,10 +27,20 @@ internal sealed class AnalyticsView : Grid
         Render();
     }
 
+    /// <summary>Стирает поля фильтров после блокировки или выхода.</summary>
+    public void ClearSensitive()
+    {
+        currency.Text = "";
+        domain.Text = "";
+        fromAt.Text = "";
+        toAt.Text = "";
+        analytics.FilterError = null;
+    }
+
     public async Task ActivateAsync()
     {
         try { await analytics.ReloadAsync(CancellationToken.None); }
-        catch (Exception) { }
+        catch (Exception error) { analytics.FilterError = Safe(error); }
         Render();
     }
 
@@ -42,25 +53,17 @@ internal sealed class AnalyticsView : Grid
         {
             feed.Add(AccountChrome.Text(analytics.Banner ?? "Нет соединения. Состояние сохранено.", 16, "Ink"));
             var retry = AccountChrome.Action("Повторить проверку");
-            retry.Clicked += async (_, _) => await analytics.ReloadAsync(CancellationToken.None);
+            retry.Clicked += (_, _) => Run(() => analytics.ReloadAsync(CancellationToken.None));
             feed.Add(retry);
         }
+        if (!string.IsNullOrEmpty(analytics.FilterError))
+            feed.Add(AccountChrome.Text(analytics.FilterError, 16, "Ink"));
         feed.Add(currency);
         feed.Add(domain);
         feed.Add(fromAt);
         feed.Add(toAt);
         var apply = AccountChrome.Action("Применить фильтры", true);
-        apply.Clicked += async (_, _) =>
-        {
-            analytics.Filter.Currency = string.IsNullOrWhiteSpace(currency.Text) ? null : currency.Text.Trim();
-            analytics.Filter.Domain = string.IsNullOrWhiteSpace(domain.Text) ? null : domain.Text.Trim();
-            analytics.Filter.FromAt = string.IsNullOrWhiteSpace(fromAt.Text) ? null : fromAt.Text.Trim();
-            analytics.Filter.ToAt = string.IsNullOrWhiteSpace(toAt.Text) ? null : toAt.Text.Trim();
-            analytics.Filter.ThreadId = null;
-            try { await analytics.ReloadAsync(CancellationToken.None); }
-            catch (Exception ex) { analytics.Filter.Currency = null; feed.Add(AccountChrome.Text(ex.Message, 16, "Ink")); }
-            Render();
-        };
+        apply.Clicked += (_, _) => Run(ApplyFiltersAsync);
         feed.Add(apply);
         if (analytics.Loading)
             feed.Add(AccountChrome.Text("Загружаем отчёты…", 16, "Muted"));
@@ -92,7 +95,7 @@ internal sealed class AnalyticsView : Grid
         if (analytics.Cursor != null)
         {
             var more = AccountChrome.Action("Показать ещё отчёты");
-            more.Clicked += async (_, _) => await analytics.LoadMoreAsync(CancellationToken.None);
+            more.Clicked += (_, _) => Run(() => analytics.LoadMoreAsync(CancellationToken.None));
             feed.Add(more);
         }
 
@@ -104,7 +107,7 @@ internal sealed class AnalyticsView : Grid
             if (analytics.Selected.ThreadId != Guid.Empty)
             {
                 var drill = AccountChrome.Action("Карточки этого диалога");
-                drill.Clicked += async (_, _) =>
+                drill.Clicked += (_, _) =>
                 {
                     analytics.Filter.ThreadId = analytics.Selected.ThreadId;
                     Render();
@@ -115,6 +118,49 @@ internal sealed class AnalyticsView : Grid
         }
         Arrange();
     }
+
+    private async Task ApplyFiltersAsync()
+    {
+        string? nextCurrency = string.IsNullOrWhiteSpace(currency.Text) ? null : currency.Text.Trim();
+        string? nextDomain = string.IsNullOrWhiteSpace(domain.Text) ? null : domain.Text.Trim();
+        string? nextFrom = string.IsNullOrWhiteSpace(fromAt.Text) ? null : fromAt.Text.Trim();
+        string? nextTo = string.IsNullOrWhiteSpace(toAt.Text) ? null : toAt.Text.Trim();
+        try
+        {
+            analytics.Filter.Currency = nextCurrency;
+            analytics.Filter.Domain = nextDomain;
+            analytics.Filter.FromAt = nextFrom;
+            analytics.Filter.ToAt = nextTo;
+            analytics.Filter.ThreadId = null;
+            analytics.Filter.Validate();
+            analytics.FilterError = null;
+            await analytics.ReloadAsync(CancellationToken.None);
+        }
+        catch (Exception error)
+        {
+            analytics.Filter.Currency = nextCurrency;
+            analytics.FilterError = Safe(error);
+        }
+    }
+
+    private async void Run(Func<Task> action)
+    {
+        try
+        {
+            await action();
+            Render();
+        }
+        catch (Exception error)
+        {
+            analytics.FilterError = Safe(error);
+            Render();
+        }
+    }
+
+    private static string Safe(Exception error) =>
+        error is ChatFault fault ? fault.Message :
+        error is ArgumentException ? "Проверь фильтры периода и валюты." :
+        "Не удалось выполнить действие. Повтори позже.";
 
     private void Arrange()
     {

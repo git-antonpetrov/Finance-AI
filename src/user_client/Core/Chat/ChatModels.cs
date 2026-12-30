@@ -20,7 +20,7 @@ public sealed record DecisionTerms(
         !string.IsNullOrWhiteSpace(Action) &&
         !string.IsNullOrWhiteSpace(Recipient) &&
         ValueFormatter.IsAmount(Amount) &&
-        Currency is { Length: 3 } &&
+        Currency is { Length: 3 } && Currency.All(letter => letter is >= 'A' and <= 'Z') &&
         ValueFormatter.IsAmount(Fee);
 }
 

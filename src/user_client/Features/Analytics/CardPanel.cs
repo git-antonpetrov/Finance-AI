@@ -52,14 +52,38 @@ internal static class CardPanel
         var series = ChartProjection.From(card);
         if (series.Length > 0)
         {
+            var chartHost = new VerticalStackLayout { Spacing = 8 };
             var chart = new InteractiveChart(chartHeight);
             var state = selection ?? new ChartSelection();
-            chart.Bind(series[0], state);
-            stack.Add(chart);
             var table = new VerticalStackLayout { Spacing = 4 };
-            foreach (var point in series[0].Points)
-                table.Add(AccountChrome.Text(point.Label + ": " + ValueFormatter.Amount(point.Amount, point.Currency), 14, "Ink"));
-            stack.Add(table);
+            int selectedSeries = 0;
+            void ShowSeries(int index)
+            {
+                selectedSeries = index;
+                chart.Bind(series[index], state);
+                if (state.Series?.Points.Length > 0)
+                    state.Select(0);
+                table.Clear();
+                foreach (var point in series[index].Points)
+                    table.Add(AccountChrome.Text(point.Label + ": " + ValueFormatter.Amount(point.Amount, point.Currency), 14, "Ink"));
+            }
+            if (series.Length > 1)
+            {
+                var currencies = new HorizontalStackLayout { Spacing = 8 };
+                for (int i = 0; i < series.Length; i++)
+                {
+                    int index = i;
+                    var button = AccountChrome.Action(series[i].Currency, i == 0);
+                    SemanticProperties.SetDescription(button, "Показать суммы в " + series[i].Currency);
+                    button.Clicked += (_, _) => ShowSeries(index);
+                    currencies.Add(button);
+                }
+                stack.Add(currencies);
+            }
+            ShowSeries(selectedSeries);
+            chartHost.Add(chart);
+            chartHost.Add(table);
+            stack.Add(chartHost);
         }
 
         if (open != null)
