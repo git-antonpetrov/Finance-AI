@@ -3,7 +3,7 @@
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="FailureBrush">#D95C5C</SolidColorBrush>
+                    <SolidColorBrush x:Key="FailureBrush">#E07070</SolidColorBrush>
                     <SolidColorBrush x:Key="Surface">#191A1A</SolidColorBrush>
                     <SolidColorBrush x:Key="PanelSurface">#212222</SolidColorBrush>
                     <SolidColorBrush x:Key="ButtonSurface">#2A2B2B</SolidColorBrush>
@@ -15,7 +15,7 @@
                     <SolidColorBrush x:Key="HoverBrush">#383B3B</SolidColorBrush>
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="FailureBrush">#D95C5C</SolidColorBrush>
+                    <SolidColorBrush x:Key="FailureBrush">#B42318</SolidColorBrush>
                     <SolidColorBrush x:Key="Surface">#F5F6F7</SolidColorBrush>
                     <SolidColorBrush x:Key="PanelSurface">#FFFFFF</SolidColorBrush>
                     <SolidColorBrush x:Key="ButtonSurface">#E7EBEC</SolidColorBrush>
@@ -44,12 +44,13 @@
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="CornerRadius" Value="5"/>
         <Setter Property="Padding" Value="14,10"/>
-        <Setter Property="Opacity" Value="0"/>
-        <Setter Property="IsHitTestVisible" Value="False"/>
     </Style>
     <Style Selector="Border.banner.error">
-        <Setter Property="Background" Value="#982F36"/>
-        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource FailureBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+    </Style>
+    <Style Selector="Border.banner.error TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource FailureBrush}"/>
     </Style>
     <Style Selector="Button">
         <Setter Property="Padding" Value="14,7"/>
@@ -89,6 +90,10 @@
         <Setter Property="Foreground" Value="{DynamicResource AccentText}"/>
         <Setter Property="Opacity" Value="0.9"/>
     </Style>
+    <Style Selector="Button:focus /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+        <Setter Property="BorderThickness" Value="2"/>
+    </Style>
     <Style Selector="TextBox, ComboBox">
         <Setter Property="Background" Value="{DynamicResource Surface}"/>
         <Setter Property="CornerRadius" Value="5"/>
@@ -117,7 +122,8 @@
     </Style>
     <Style Selector="TextBox.plain:focus /template/ Border#PART_BorderElement">
         <Setter Property="Background" Value="Transparent"/>
-        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
     </Style>
     <Style Selector="Expander">
         <Setter Property="Background" Value="{DynamicResource ButtonSurface}"/>

@@ -11,10 +11,10 @@
         <StackPanel Spacing="12">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
             <StackPanel Spacing="12">
-              <TextBlock FontSize="20" FontWeight="SemiBold" Text="{Binding Text.UploadFilesTitle}"/>
+              <TextBlock Classes="h2" Text="{Binding Text.UploadFilesTitle}"/>
               <TextBlock Classes="muted" Text="{Binding Text.Multiple}" TextWrapping="Wrap"/>
             </StackPanel>
-            <Button Grid.Column="1" VerticalAlignment="Center" Classes="accent" Content="{Binding Text.Choose}" Click="Choose" IsEnabled="{Binding !Busy}"/>
+            <Button Grid.Column="1" VerticalAlignment="Center" Content="{Binding Text.Choose}" Click="Choose" IsEnabled="{Binding !Busy}"/>
           </Grid>
           <Button Content="{Binding ToggleLabel}" Click="Toggle" IsEnabled="{Binding !Busy}"/>
           <StackPanel IsVisible="{Binding Expanded}" IsEnabled="{Binding !Busy}" Spacing="8">
@@ -28,7 +28,7 @@
             </Grid>
           </StackPanel>
           <TextBlock IsVisible="{Binding HasFiles}" Text="{Binding Names}" TextWrapping="Wrap" MaxHeight="80"/>
-          <Button IsVisible="{Binding HasFiles}" Content="{Binding Text.Upload}" Click="Send" IsEnabled="{Binding !Busy}"/>
+          <Button IsVisible="{Binding HasFiles}" Classes="accent" Content="{Binding Text.Upload}" Click="Send" IsEnabled="{Binding !Busy}"/>
           <Button Content="{Binding Text.Sending}" Click="Stop" IsVisible="{Binding Submitting}"/>
         </StackPanel>
       </Border>

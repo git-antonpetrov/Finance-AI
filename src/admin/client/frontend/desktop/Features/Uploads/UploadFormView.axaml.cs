@@ -20,7 +20,6 @@ internal sealed partial class UploadFormView : UserControl
         var paths = files.Select(file => file.TryGetLocalPath()).OfType<string>().ToArray();
         if (paths.Length != files.Count) { model.Message = model.Text.Invalid; return; }
         model.Select(paths);
-        await model.SendAsync();
     }
 
     private void Toggle(object? sender, RoutedEventArgs e)

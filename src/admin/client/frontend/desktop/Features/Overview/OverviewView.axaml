@@ -7,7 +7,7 @@
     </UserControl.Styles>
     <ScrollViewer>
         <StackPanel Spacing="12" Margin="0,0,16,16">
-            <TextBlock Text="{Binding Heading}" FontSize="32"/>
+            <TextBlock Classes="heading" Text="{Binding Heading}"/>
             <TextBlock Text="{Binding Hint}" Classes="muted" FontSize="16" TextWrapping="Wrap" Margin="0,0,0,14"/>
             <DockPanel>
                 <Button DockPanel.Dock="Right" Content="{Binding Text.Reload}" Click="Refresh" IsEnabled="{Binding !Busy}" VerticalAlignment="Center"/>
@@ -16,8 +16,9 @@
             </DockPanel>
             <TextBlock Text="{Binding Monitor.Message}" TextWrapping="Wrap" IsVisible="{Binding Monitor.Message, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
             <ui:RuntimeOverviewView DataContext="{Binding Monitor.Report}" IsVisible="{Binding, Converter={x:Static ObjectConverters.IsNotNull}}"/>
-            <TextBlock FontSize="20" Text="{Binding Text.Requests}"/>
-            <Border Classes="card">
+            <TextBlock Classes="h2" Text="{Binding Text.Requests}"/>
+            <TextBlock Classes="muted" Text="{Binding PendingEmpty}" TextWrapping="Wrap" IsVisible="{Binding ShowPendingEmpty}"/>
+            <Border Classes="card" IsVisible="{Binding !ShowPendingEmpty}">
                 <ItemsControl ItemsSource="{Binding Pending}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="ui:ActivityRow">
@@ -29,8 +30,9 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
             </Border>
-            <TextBlock FontSize="20" Text="{Binding ActivityLabel}"/>
-            <Border Classes="card">
+            <TextBlock Classes="h2" Text="{Binding ActivityLabel}"/>
+            <TextBlock Classes="muted" Text="{Binding RecentEmpty}" TextWrapping="Wrap" IsVisible="{Binding ShowRecentEmpty}"/>
+            <Border Classes="card" IsVisible="{Binding !ShowRecentEmpty}">
                 <ItemsControl ItemsSource="{Binding Recent}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="ui:ActivityRow">

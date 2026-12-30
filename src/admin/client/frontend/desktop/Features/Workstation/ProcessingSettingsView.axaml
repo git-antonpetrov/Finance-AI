@@ -42,6 +42,10 @@
   </UserControl.Resources>
   <UserControl.Styles>
     <Style Selector="Slider:disabled"><Setter Property="Opacity" Value="0.55"/></Style>
+    <Style Selector="Slider:focus">
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+      <Setter Property="BorderThickness" Value="2"/>
+    </Style>
     <Style Selector="Border.value">
       <Setter Property="Background" Value="{DynamicResource ButtonSurface}"/>
       <Setter Property="CornerRadius" Value="4"/>

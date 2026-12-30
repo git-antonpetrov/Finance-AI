@@ -6,7 +6,7 @@
         <StackPanel MaxWidth="900" VerticalAlignment="Center" Spacing="12">
           <Border x:Name="EnrollmentCard" Classes="card">
             <StackPanel Classes="form" MaxWidth="900" IsEnabled="{Binding !Busy}">
-                <TextBlock FontSize="24" FontWeight="SemiBold" Text="{Binding Text.Enrollment}"/>
+                <TextBlock Classes="heading" Text="{Binding Text.Enrollment}"/>
                 <TextBlock Classes="muted" Text="{Binding Text.CertificateHint}"/>
                 <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
                 <StackPanel IsVisible="{Binding HasPending}" Spacing="8">

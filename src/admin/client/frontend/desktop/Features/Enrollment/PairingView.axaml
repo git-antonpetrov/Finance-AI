@@ -4,12 +4,13 @@
              x:Class="FinancialAdmin.Desktop.PairingView" x:DataType="ui:SignInViewModel">
   <Border Classes="card">
     <StackPanel Spacing="14" IsEnabled="{Binding !Busy}">
-      <TextBlock Text="{Binding Text.Pair}" FontSize="24" FontWeight="SemiBold"/>
+      <TextBlock Classes="heading" Text="{Binding Text.Pair}"/>
       <StackPanel Spacing="8" IsVisible="{Binding !Pairing.Visible}">
         <TextBlock Classes="muted" Text="{Binding Text.Password}"/>
         <Grid ColumnDefinitions="*,40" ColumnSpacing="8">
           <TextBox x:Name="PairPassword" LostFocus="MaskPassword" PasswordChar="●" IsUndoEnabled="False" AutomationProperties.Name="{Binding Text.Password}"/>
-          <Button x:Name="Reveal" Focusable="False" HotKey="Alt+V" Click="TogglePassword" Grid.Column="1" Padding="8" Width="40" Height="40">
+          <Button x:Name="Reveal" Focusable="False" HotKey="Alt+V" Click="TogglePassword" Grid.Column="1" Padding="8" Width="40" Height="40"
+                  AutomationProperties.Name="{Binding Text.Reveal}" ToolTip.Tip="{Binding Text.Reveal}">
             <Path x:Name="Eye" Width="15" Height="11" Stretch="Uniform" StrokeThickness="1.2" Stroke="{DynamicResource Ink}"/>
           </Button>
         </Grid>

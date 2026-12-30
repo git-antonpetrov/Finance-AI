@@ -6,7 +6,25 @@ namespace FinancialAdmin.Desktop;
 /// <summary>Связывает представление Enrollment с визуальным деревом.</summary>
 internal sealed partial class EnrollmentView : UserControl
 {
-    public EnrollmentView() => InitializeComponent();
+    public EnrollmentView()
+    {
+        InitializeComponent();
+        SizeChanged += (_, args) => ArrangePending(args.NewSize.Width);
+    }
+
+    /// <summary>Переносит действия ожидающего запроса на две строки, если узкая ширина не держит один ряд.</summary>
+    private void ArrangePending(double width)
+    {
+        if (PendingActions == null) return;
+        bool wrap = width < 640;
+        PendingActions.ColumnDefinitions = wrap
+            ? new ColumnDefinitions("Auto")
+            : new ColumnDefinitions("Auto,*,Auto");
+        PendingActions.RowDefinitions = wrap ? new RowDefinitions("Auto,Auto") : new RowDefinitions("Auto");
+        if (PendingActions.Children.Count < 2) return;
+        Grid.SetColumn(PendingActions.Children[1], wrap ? 0 : 2);
+        Grid.SetRow(PendingActions.Children[1], wrap ? 1 : 0);
+    }
 
     internal Action? Cancelled { get; init; }
 

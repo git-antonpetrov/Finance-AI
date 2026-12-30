@@ -13,16 +13,24 @@ internal sealed class AuditViewModel(bool english, LocalApi api) : PageViewModel
     public bool Verified { get; private set; }
     public string Verification { get; private set; } = "";
     public AuditRow[] Entries { get; private set; } = [];
+    private bool loaded;
+    public bool ShowEmpty => loaded && !Busy && Entries.Length == 0 && !IsError;
+    public string EmptyMessage => Text.EmptyAudit;
 
-    public override Task RefreshAsync() => RunAsync(async () =>
+    public override async Task RefreshAsync()
     {
-        Entries = [];
-        Verification = EventCount = "";
-        Changed(nameof(EventCount));
-        Changed(nameof(Entries));
-        Changed(nameof(Verification));
-        await Task.WhenAll(VerifyAsync(), EntriesAsync());
-    });
+        await RunAsync(async () =>
+        {
+            Entries = [];
+            Verification = EventCount = "";
+            Changed(nameof(EventCount));
+            Changed(nameof(Entries));
+            Changed(nameof(Verification));
+            Changed(nameof(ShowEmpty));
+            await Task.WhenAll(VerifyAsync(), EntriesAsync());
+        });
+        Changed(nameof(ShowEmpty));
+    }
 
     private static bool IsIsolatedError(Exception error, CancellationToken token) =>
         error is not ApiException { Status: 401 }
@@ -83,8 +91,9 @@ internal sealed class AuditViewModel(bool english, LocalApi api) : PageViewModel
                 return new AuditRow($"{Field("actor")}   ·   {Field("action")}",
                     $"{date}   {Field("resource")}   {Field("actor_ip")}", $"{previous}   →   {current}", Field("status"));
             }).ToArray();
-            if (Entries.Length == 0 && !IsError) Inform(Text.Empty);
+            loaded = true;
             Changed(nameof(Entries));
+            Changed(nameof(ShowEmpty));
         }
         catch (Exception error) when (IsIsolatedError(error, Token))
         {

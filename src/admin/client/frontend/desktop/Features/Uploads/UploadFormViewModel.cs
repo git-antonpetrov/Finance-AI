@@ -295,6 +295,18 @@ internal sealed class UploadFormViewModel(bool english, LocalApi api) : PageView
     public string QueueTitle => $"{Text.SessionFiles}   ·   {Jobs.Count}";
     public bool HasFiles => files.Length > 0;
 
+    /// <summary>Восстанавливает раскрытие основания и текст после смены языка.</summary>
+    internal void RestoreReason(bool expanded, string reason, string language)
+    {
+        Expanded = expanded;
+        Reason = expanded ? reason : "";
+        Language = language;
+        Changed(nameof(Expanded));
+        Changed(nameof(ToggleLabel));
+        Changed(nameof(Reason));
+        Changed(nameof(Language));
+    }
+
     internal void ToggleReason()
     {
         Expanded = !Expanded;

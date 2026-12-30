@@ -32,11 +32,11 @@
                             <WrapPanel>
                                 <TextBlock Classes="h2" Text="{Binding Title}" IsVisible="{Binding Title, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Margin="0,0,18,0"/>
                                 <TextBlock Text="{Binding First.Title}" Margin="0,0,14,0" Foreground="{DynamicResource AccentBrush}"/>
-                                <TextBlock Text="{Binding Second.Title}" Foreground="{DynamicResource FailureBrush}"/>
+                                <TextBlock Text="{Binding Second.Title}" Foreground="{DynamicResource Muted}"/>
                             </WrapPanel>
-                            <ui:ResourcePlot IsVisible="{Binding HasSamples}" Height="86" AutomationProperties.Name="{Binding Description}"/>
+                            <ui:ResourcePlot IsVisible="{Binding HasSamples}" Height="86" Focusable="True" AutomationProperties.Name="{Binding Description}"/>
                             <DockPanel>
-                                <TextBlock DockPanel.Dock="Right" Classes="muted" FontSize="12" Margin="12,0,0,0" IsVisible="{Binding HasSamples}" Text="{Binding First.Scale, StringFormat='0 – {0}'}"/>
+                                <TextBlock DockPanel.Dock="Right" Classes="muted" FontSize="12" Margin="12,0,0,0" IsVisible="{Binding HasSamples}" Text="{Binding ScaleCaption}"/>
                                 <TextBlock Classes="muted" FontSize="12" Text="{Binding Caption}" TextWrapping="Wrap"/>
                             </DockPanel>
                             <TextBlock Classes="muted" FontSize="13" Text="{Binding Counters}" IsVisible="{Binding Counters, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" TextWrapping="Wrap"/>

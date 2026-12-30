@@ -20,7 +20,6 @@ internal sealed partial class Shell : Window
     private readonly ShellViewModel navigation = new();
     private readonly TimeSpan splashDuration;
     private PageViewModel? observedModel;
-    private CancellationTokenSource? toastCts;
     private string? systemToastKind;
     private SignInView? suspendedLogin;
     private Sidecar? host;
@@ -46,8 +45,7 @@ internal sealed partial class Shell : Window
         or ModelInstallViewModel { Active: true };
     internal bool Busy => busy || splashActive || Submitting || navigation.Active?.Busy == true;
     internal int? BackendProcessId => host?.ProcessId;
-    internal TimeSpan ToastDuration { get; set; } = TimeSpan.FromMilliseconds(2500);
-    internal TimeSpan ToastFadeDuration { get; set; } = TimeSpan.FromMilliseconds(170);
+    internal const double StatusStripHeight = 96;
 
     public Shell() : this(null, TimeSpan.FromSeconds(2)) { }
 
@@ -142,7 +140,7 @@ internal sealed partial class Shell : Window
         compact = collapsed || narrow;
         Rail.IsVisible = SignedIn;
         Rail.Width = compact ? 68 : 226;
-        Brand.IsVisible = AccountRow.IsVisible = !compact;
+        Brand.IsVisible = AccountRow.IsVisible = HealthCue.IsVisible = !compact;
         Health.Padding = compact ? new Thickness(3, 5) : new Thickness(12);
         Welcome.IsVisible = !SignedIn;
         Settings.IsVisible = SignedIn;
@@ -153,6 +151,7 @@ internal sealed partial class Shell : Window
         Chevron.RenderTransform = TransformOperations.Parse(compact ? "rotate(180deg)" : "rotate(0deg)");
         Menu.IsEnabled = !narrow;
         if (changed) BuildMenu();
+        UpdateRecovery();
     }
 
     private void OpenSettings(object? sender, RoutedEventArgs args)
@@ -182,7 +181,14 @@ internal sealed partial class Shell : Window
 
         void Group(string name)
         {
-            var label = new TextBlock { Text = compact ? "" : name, FontSize = 12, Margin = new Thickness(10, 14, 0, 5) };
+            var label = new TextBlock
+            {
+                Text = compact ? "" : name,
+                FontSize = 12,
+                Margin = compact ? new Thickness(0) : new Thickness(10, 14, 0, 5),
+                Height = compact ? 0 : double.NaN,
+                IsVisible = !compact
+            };
             label.Classes.Add("muted");
             Side.Children.Add(label);
         }
@@ -243,6 +249,11 @@ internal sealed partial class Shell : Window
         Logout.Content = Text.Logout;
         Home.Content = "⌂  " + Text.Home;
         Back.Content = "‹   " + Text.Back;
+        RecoveryTitle.Text = Text.RecoveryTitle;
+        RecoveryHint.Text = Text.RecoveryHint;
+        DismissStatus.Content = Text.Dismiss;
+        AutomationProperties.SetName(DismissStatus, Text.Dismiss);
+        AutomationProperties.SetName(StatusStrip, Text.StatusStrip);
         UpdateNavigation();
         AutomationProperties.SetName(Side, Text.Section);
         AutomationProperties.SetName(Menu, Text.Sidebar);
@@ -250,15 +261,15 @@ internal sealed partial class Shell : Window
         if (systemToastKind == "failed")
         {
             if (Connected) HideToast();
-            else ToastText.Text = Text.Failed;
+            else StatusText.Text = Text.Failed;
         }
         else if (systemToastKind == "denied")
         {
-            ToastText.Text = Text.Denied;
+            StatusText.Text = Text.Denied;
         }
         else if (systemToastKind == "cert_installed")
         {
-            ToastText.Text = english ? "Certificate installed. Please sign in again." : "Сертификат установлен. Войди снова.";
+            StatusText.Text = english ? "Certificate installed. Please sign in again." : "Сертификат установлен. Войди снова.";
         }
         ResizeNavigation();
         BuildMenu();
@@ -316,6 +327,9 @@ internal sealed partial class Shell : Window
         HealthConnection.Bind(TextBlock.ForegroundProperty, new DynamicResourceExtension(connectionBrush));
         HealthDetails.Text = details;
         HealthSummary.Text = Text.Legend;
+        string workLabel = active ? (english ? "Working" : "Выполняется задача") : Text.State("idle");
+        string mtlsLabel = state.MtlsVerified switch { true => Text.Active, false => Text.Unavailable, _ => Text.Unknown };
+        HealthCue.Text = $"{connectionLabel} · {mtlsLabel} · {workLabel}";
         string detail = string.Join(Environment.NewLine, Text.Legend, connectionLabel, details);
         ToolTip.SetTip(Health, detail);
         AutomationProperties.SetName(Health, detail);
@@ -336,7 +350,8 @@ internal sealed partial class Shell : Window
     /// <summary>Переключает страницу и сохраняет форму входа только на время проверки сертификата.</summary>
     private void Open(Route route, Guid? revision = null, bool remember = true, bool resetSession = false, int report = 0,
         JsonElement? station = null, ModelInstallRequest? requiredInstall = null, ModelInstallOutcome? preservedOutcome = null,
-        CatalogMode? preservedCatalogMode = null)
+        CatalogMode? preservedCatalogMode = null, CatalogWorkingContext? preservedCatalog = null,
+        UploadWorkingContext? preservedUpload = null)
     {
         if (Submitting && !resetSession) return;
         if (resetSession)
@@ -367,10 +382,10 @@ internal sealed partial class Shell : Window
                 CompleteStationSetup, StartModelInstall, CompleteStationSetup, deferBlocked: modelInstallRequired,
                 cancelled: ReturnFromStation)),
             Route.ModelInstall => CreateModelInstall(api, preservedOutcome),
-            Route.Uploads => CreateUploads(api, Revision),
+            Route.Uploads => CreateUploads(api, Revision, preservedUpload),
             Route.Requests => (new RequestsView(), new RequestsViewModel(english, api)
                 { OpenRevision = Revision, OpenQueue = () => Navigate(Route.Uploads), Sources = sources, SubmissionChanged = UpdateNavigation }),
-            Route.Catalog => CreateCatalog(api, Revision, preservedCatalogMode),
+            Route.Catalog => CreateCatalog(api, Revision, preservedCatalogMode, preservedCatalog),
             Route.Audit => (new AuditView(), new AuditViewModel(english, api)),
             Route.Monitoring => (new MonitoringView(), new MonitoringViewModel(english, api) { OpenEnrollment = () => Navigate(Route.Enrollment) }),
             Route.Network => CreateMap(api),
@@ -396,18 +411,20 @@ internal sealed partial class Shell : Window
         Page.Content = view;
         Animate(view);
         UpdateLabels();
+        UpdateRecovery();
         model.UpdateState(state);
         _ = model switch
         {
             ProcessingSettingsViewModel settings when station is { } data => settings.LoadInitialAsync(data),
             CatalogViewModel catalog when revision is { } id => catalog.ShowRevisionAsync(id),
+            CatalogViewModel catalog when preservedCatalog is { } context => RestoreCatalogAsync(catalog, context),
             CatalogViewModel catalog when preservedCatalogMode is { } mode => catalog.LoadAsync(mode),
             _ => model.RefreshAsync()
         };
     }
 
-    /// <summary>Создаёт экран загрузки в RAG.</summary>
-    private (Control, PageViewModel) CreateUploads(LocalApi service, Action<Guid> openRevision)
+    /// <summary>Создаёт экран загрузки в RAG и восстанавливает раскрытое основание после смены языка.</summary>
+    private (Control, PageViewModel) CreateUploads(LocalApi service, Action<Guid> openRevision, UploadWorkingContext? preservedUpload)
     {
         var model = new UploadFormViewModel(english, service)
         {
@@ -416,19 +433,29 @@ internal sealed partial class Shell : Window
             Sources = sources,
             SubmissionChanged = UpdateNavigation
         };
+        if (preservedUpload is { } context) model.RestoreReason(context.Expanded, context.Reason, context.Language);
         return (new UploadFormView(), model);
     }
 
     /// <summary>Создаёт экран базы знаний с восстановлением активной вкладки после смены языка.</summary>
-    private (Control, PageViewModel) CreateCatalog(LocalApi service, Action<Guid> openRevision, CatalogMode? preservedCatalogMode)
+    private (Control, PageViewModel) CreateCatalog(LocalApi service, Action<Guid> openRevision, CatalogMode? preservedCatalogMode,
+        CatalogWorkingContext? preservedCatalog)
     {
         var model = new CatalogViewModel(english, service)
         {
             OpenRevision = openRevision,
             OpenRequests = () => Navigate(Route.Requests)
         };
-        if (preservedCatalogMode is { } mode) model.InitializeMode(mode);
+        if (preservedCatalog is { } context) model.RestoreWorkingContext(context);
+        else if (preservedCatalogMode is { } mode) model.InitializeMode(mode);
         return (new CatalogView(), model);
+    }
+
+    /// <summary>Повторно загружает каталог и возвращает выбранную строку после смены языка.</summary>
+    private static async Task RestoreCatalogAsync(CatalogViewModel catalog, CatalogWorkingContext context)
+    {
+        await catalog.LoadAsync(context.Mode);
+        catalog.RestoreSelection(context.SelectedKey);
     }
 
     /// <summary>Создаёт экран установки модели, сохраняя прежний исход при переключении языка.</summary>
@@ -525,18 +552,22 @@ internal sealed partial class Shell : Window
         if (observedModel != null) observedModel.PropertyChanged += OnModelPropertyChanged;
     }
 
-    /// <summary>Показывает глобальный тост при изменении сообщения активной страницы.</summary>
+    /// <summary>Показывает сообщение активной страницы в закреплённой полосе состояния.</summary>
     private void OnModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (sender is PageViewModel model && model == observedModel && e.PropertyName == nameof(PageViewModel.Message)
-            && !string.IsNullOrEmpty(model.Message))
+        if (sender is not PageViewModel model || model != observedModel) return;
+        if (e.PropertyName == nameof(PageViewModel.Busy))
+            BusyStatus.Text = model.BusyStatus;
+        if (e.PropertyName != nameof(PageViewModel.Message)) return;
+        if (string.IsNullOrEmpty(model.Message)) HideToast();
+        else
         {
             systemToastKind = null;
             ShowToast(model.Message, model.IsError);
         }
     }
 
-    /// <summary>Показывает системное уведомление в глобальном верхнем тосте.</summary>
+    /// <summary>Показывает системное уведомление в закреплённой полосе состояния.</summary>
     private void SetStatus(string text, bool isError = true, string? kind = null)
     {
         if (string.IsNullOrEmpty(text))
@@ -548,61 +579,34 @@ internal sealed partial class Shell : Window
         ShowToast(text, isError);
     }
 
-    /// <summary>Показывает глобальный верхний тост поверх окна с плавным появлением и автоскрытием.</summary>
+    /// <summary>Показывает текст в полосе состояния фиксированной высоты без сдвига страницы.</summary>
     internal void ShowToast(string text, bool isError)
     {
         if (stop.IsCancellationRequested || string.IsNullOrEmpty(text)) return;
-        CancelToast();
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-        toastCts = cts;
-        ToastText.Text = text;
-        ToastBanner.Classes.Set("error", isError);
-        _ = RunToastAsync(cts);
+        StatusText.Text = text;
+        StatusStrip.Classes.Set("error", isError);
+        DismissStatus.IsVisible = true;
+        StatusStrip.Height = StatusStripHeight;
     }
 
-    /// <summary>Управляет жизненным циклом тоста: fade-in, удержание и fade-out без сброса модели страницы.</summary>
-    private async Task RunToastAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            ToastBanner.IsHitTestVisible = true;
-            await FadeAsync(ToastBanner, ToastBanner.Opacity, 1, ToastFadeDuration, cts.Token);
-            if (ToastDuration > TimeSpan.Zero)
-                await Task.Delay(ToastDuration, cts.Token);
-            ToastBanner.IsHitTestVisible = false;
-            await FadeAsync(ToastBanner, ToastBanner.Opacity, 0, ToastFadeDuration, cts.Token);
-        }
-        catch (OperationCanceledException) { }
-        finally
-        {
-            if (toastCts == cts)
-            {
-                ToastBanner.IsHitTestVisible = false;
-                ToastBanner.Opacity = 0;
-                systemToastKind = null;
-                toastCts = null;
-            }
-            cts.Dispose();
-        }
-    }
-
-    /// <summary>Скрывает активный тост и сбрасывает его состояние.</summary>
+    /// <summary>Очищает текст полосы состояния и сохраняет зарезервированную высоту.</summary>
     private void HideToast()
     {
-        CancelToast();
-        ToastBanner.IsHitTestVisible = false;
-        ToastBanner.Opacity = 0;
+        StatusText.Text = "";
+        StatusStrip.Classes.Set("error", false);
+        DismissStatus.IsVisible = false;
+        StatusStrip.Height = StatusStripHeight;
         systemToastKind = null;
     }
 
-    /// <summary>Отменяет активный таймер или анимацию тоста.</summary>
-    private void CancelToast()
+    /// <summary>Скрывает текущее сообщение полосы состояния по явному действию пользователя.</summary>
+    private void DismissStatusClicked(object? sender, RoutedEventArgs args) => HideToast();
+
+    /// <summary>Показывает панель восстановления, пока страница очищена после потери локальной службы.</summary>
+    private void UpdateRecovery()
     {
-        var previous = toastCts;
-        toastCts = null;
-        if (previous == null) return;
-        try { previous.Cancel(); }
-        catch (ObjectDisposedException) { }
+        RecoveryPanel.IsVisible = !Connected && Page.Content == null;
+        BusyStatus.Text = navigation.Active?.BusyStatus ?? "";
     }
 
     /// <summary>Обновляет форму после установки сертификата и удаляет старые данные входа.</summary>
@@ -627,14 +631,18 @@ internal sealed partial class Shell : Window
         ModelInstallOutcome? preservedOutcome = navigation.Active is ModelInstallViewModel install && !install.Active
             ? install.Outcome
             : null;
-        CatalogMode? preservedCatalogMode = navigation.Active is CatalogViewModel currentCatalog
-            ? currentCatalog.Mode
+        CatalogWorkingContext? preservedCatalog = navigation.Active is CatalogViewModel currentCatalog
+            ? CatalogWorkingContext.Capture(currentCatalog)
+            : null;
+        UploadWorkingContext? preservedUpload = navigation.Active is UploadFormViewModel currentUpload
+            ? new UploadWorkingContext(currentUpload.Expanded, currentUpload.Reason, currentUpload.Language)
             : null;
         english = !english;
         UpdateLabels();
         if (navigation.Current is { } route)
             Open(route, report: section, preservedOutcome: preservedOutcome,
-                preservedCatalogMode: preservedCatalogMode);
+                preservedCatalogMode: preservedCatalog?.Mode, preservedCatalog: preservedCatalog,
+                preservedUpload: preservedUpload);
         if (!LanguagePreference.Save(english)) SetStatus(Text.Failed, isError: true, kind: "failed");
     }
 
@@ -734,6 +742,7 @@ internal sealed partial class Shell : Window
             else if (previous != null && navigation.Active == previous) await previous.RefreshAsync();
             if (!Connected || current != api) return false;
             if (systemToastKind == "failed") HideToast();
+            UpdateRecovery();
             return true;
         }
         catch (ApiException) when (body != null)
@@ -797,10 +806,11 @@ internal sealed partial class Shell : Window
         state = null;
         UpdateHealth();
         Health.Flyout?.Hide();
-        HealthConnection.Text = HealthDetails.Text = HealthSummary.Text = Account.Text = "";
+        HealthConnection.Text = HealthDetails.Text = HealthSummary.Text = HealthCue.Text = Account.Text = "";
         ResizeNavigation();
         Side.Children.Clear();
         UpdateNavigation();
+        UpdateRecovery();
     }
 
     /// <summary>Определяет необходимость обязательной установки модели по сохранённой конфигурации станции.</summary>
@@ -859,9 +869,22 @@ internal sealed partial class Shell : Window
 
     protected override void OnClosed(EventArgs e)
     {
-        CancelToast();
         stop.Cancel();
         Disconnect();
         base.OnClosed(e);
     }
 }
+
+/// <summary>Сохраняет рабочий контекст каталога при смене языка без паролей и одноразовых кодов.</summary>
+internal sealed record CatalogWorkingContext(
+    CatalogMode Mode, string Query, int Status, int Source, int Agent, int Justified,
+    string Request, string Uploader, string From, string Until, string? SelectedKey)
+{
+    /// <summary>Снимает текущие фильтры, запрос и выбранную строку каталога.</summary>
+    internal static CatalogWorkingContext Capture(CatalogViewModel catalog) => new(
+        catalog.Mode, catalog.Query, catalog.Status, catalog.Source, catalog.Agent, catalog.Justified,
+        catalog.Request, catalog.Uploader, catalog.From, catalog.Until, catalog.Selected?.Key);
+}
+
+/// <summary>Сохраняет раскрытие основания загрузки при смене языка.</summary>
+internal sealed record UploadWorkingContext(bool Expanded, string Reason, string Language);

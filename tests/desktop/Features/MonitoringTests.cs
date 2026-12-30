@@ -1,6 +1,8 @@
 using System.Net;
 using System.Text;
 using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.VisualTree;
@@ -298,7 +300,7 @@ public sealed class MonitoringTests
             window.Show();
             var summary = view.FindControl<TextBlock>("ResourcesSummary")!;
 
-            // 85% включительно считается нормой.
+            // 85% включительно считается высокой нагрузкой.
             handler.ResourcesPayload = """
                 "available":true,
                 "host":{"cpu_percent":85,"memory_percent":40,"memory_used":2048,"memory_total":4096,"disk_percent":50,"disk_used":1048576,"disk_total":2097152,"rx_bytes":512,"tx_bytes":2048,"rx_bps":1024,"tx_bps":2048,"peak_rx_tx_bps":4096},
@@ -308,11 +310,11 @@ public sealed class MonitoringTests
             await model.RefreshAsync();
             window.UpdateLayout();
             var resources = Assert.IsType<ResourceChartsViewModel>(model.Report);
-            Assert.True(model.ResourcesNormal);
-            Assert.False(model.ResourcesHighLoad);
-            Assert.Equal("●  " + model.Text.AllNormal, model.ResourcesSummary);
-            Assert.Contains("ok", summary.Classes);
-            Assert.DoesNotContain("issue", summary.Classes);
+            Assert.False(model.ResourcesNormal);
+            Assert.True(model.ResourcesHighLoad);
+            Assert.Equal("●  " + model.Text.HighLoad, model.ResourcesSummary);
+            Assert.Contains("issue", summary.Classes);
+            Assert.DoesNotContain("ok", summary.Classes);
             Assert.Equal(english ? "Sent" : "Отправлено", model.Text.Send);
             Assert.Contains(english ? "KiB" : "КБ", resources.Meters[1].Details);
             Assert.Contains(english ? "MiB" : "МБ", resources.Meters[2].Details);
@@ -777,6 +779,35 @@ public sealed class MonitoringTests
             };
         }
     }
+
+    /// <summary>Проверяет клавиатурную подсказку графика и шкалы обеих серий.</summary>
+    [Fact]
+    public Task ResourcePlotKeyboardReadoutMatchesHoverHint() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        using var handler = new ReportsHandler();
+        using var api = new LocalApi(1, "monitoring-secret", () => true, handler);
+        using var model = new MonitoringViewModel(false, api);
+        model.InitializeSection(1);
+        var view = new MonitoringView { DataContext = model };
+        var window = new Window { Width = 900, Height = 640, Content = view };
+        try
+        {
+            window.Show();
+            await model.RefreshAsync();
+            window.UpdateLayout();
+            var resources = Assert.IsType<ResourceChartsViewModel>(model.Report);
+            Assert.Contains("0 –", resources.Groups[0].ScaleCaption);
+            var plot = view.GetVisualDescendants().OfType<ResourcePlot>().First(item => item.Bounds.Height >= 80);
+            Assert.True(plot.Focusable);
+            Assert.True(plot.Focus());
+            window.KeyPressQwerty(PhysicalKey.ArrowLeft, RawInputModifiers.None);
+            window.KeyReleaseQwerty(PhysicalKey.ArrowLeft, RawInputModifiers.None);
+            string keyboard = Avalonia.Controls.ToolTip.GetTip(plot)?.ToString() ?? "";
+            Assert.False(string.IsNullOrWhiteSpace(keyboard));
+            Assert.Contains(resources.Groups[0].Hints[^1].Split('\n')[0], keyboard);
+        }
+        finally { window.Close(); }
+    });
 
     /// <summary>Имитирует ответы маршрутов мониторинга и вспомогательных списков обзора.</summary>
     private sealed class ReportsHandler : HttpMessageHandler

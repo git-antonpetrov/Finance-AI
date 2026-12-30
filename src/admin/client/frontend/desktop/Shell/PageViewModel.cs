@@ -15,6 +15,7 @@ internal abstract class PageViewModel(bool english, LocalApi api) : INotifyPrope
     public bool English => english;
     public CancellationToken Token => lifetime.Token;
     public bool Busy { get; private set; }
+    public string BusyStatus => Busy ? DesktopText.For(English).BusyStatus : "";
     public string Message
     {
         get => message;
@@ -62,6 +63,7 @@ internal abstract class PageViewModel(bool english, LocalApi api) : INotifyPrope
         CancelBackground();
         Busy = true;
         Changed(nameof(Busy));
+        Changed(nameof(BusyStatus));
         Message = "";
         try { await action(); }
         catch (ApiException error) when (error.Status == 401)
@@ -81,6 +83,7 @@ internal abstract class PageViewModel(bool english, LocalApi api) : INotifyPrope
         {
             Busy = false;
             Changed(nameof(Busy));
+            Changed(nameof(BusyStatus));
         }
     }
 
