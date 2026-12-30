@@ -298,7 +298,8 @@ internal sealed class OnboardingView : ScrollView
                 : "Продолжи подтверждение.";
             if (workspace.Attempt.Phase == "cancelled")
             {
-                workspace.Attempt = await workspace.Onboarding.PrepareAsync(default) is { } state
+                bool replace = workspace.Purpose is "recover" or "add" || workspace.Gate == WorkspaceGate.Recovery;
+                workspace.Attempt = await workspace.Onboarding.PrepareAsync(default, replace) is { } state
                     ? new EnrollmentSnapshot(state.Alias, state.Phase, workspace.Purpose, null, null, null, default, state.DeviceId)
                     : workspace.Attempt;
                 workspace.Status = "Попытка отменена.";

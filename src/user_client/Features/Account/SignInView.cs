@@ -30,10 +30,7 @@ internal sealed class SignInView : ScrollView
             var recover = AccountChrome.Action("Восстановить доступ", true);
             recover.Clicked += async (_, _) =>
             {
-                workspace.Purpose = "recover";
-                await workspace.Onboarding.PrepareAsync(default, true);
-                workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
-                workspace.Gate = WorkspaceGate.Recovery;
+                await EnterRecoveryAsync();
                 workspace.Notify();
             };
             stack.Add(recover);
@@ -109,7 +106,7 @@ internal sealed class SignInView : ScrollView
             password.Text = "";
             workspace.Fail(ex);
             if (workspace.SignIn.CertificateRejected)
-                workspace.Gate = WorkspaceGate.Recovery;
+                await EnterRecoveryAsync();
         }
         Render();
         workspace.Notify();
@@ -142,6 +139,14 @@ internal sealed class SignInView : ScrollView
         catch (Exception ex) { workspace.Fail(ex); }
         Render();
         workspace.Notify();
+    }
+
+    private async Task EnterRecoveryAsync()
+    {
+        workspace.Purpose = "recover";
+        await workspace.Onboarding.PrepareAsync(default, true);
+        workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
+        workspace.Gate = WorkspaceGate.Recovery;
     }
 
     private void ClearSecrets()

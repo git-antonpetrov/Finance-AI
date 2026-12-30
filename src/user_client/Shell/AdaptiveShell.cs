@@ -94,7 +94,6 @@ internal sealed class AdaptiveShell : ContentPage
                 else if (workspace.SignIn.CertificateRejected)
                 {
                     workspace.Purpose = "recover";
-                    workspace.Attempt = await workspace.Onboarding.ResumeAsync(token);
                     await workspace.Onboarding.PrepareAsync(token, true);
                     workspace.Attempt = await workspace.Onboarding.ResumeAsync(token);
                     workspace.Gate = WorkspaceGate.Recovery;
