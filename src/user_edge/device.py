@@ -1,15 +1,28 @@
 """Проверяет устройство и доверенный секрет user-edge."""
+
 from __future__ import annotations
+
 import base64
 import hmac
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
-def _verify_device_certificate(der: bytes) -> None:
-    """Проверяет DER-представление клиентского сертификата и его профиль."""
+def _issued_by(cert: x509.Certificate, issuer: x509.Certificate) -> bool:
+    """Проверяет прямую подпись листа одним доверенным издателем."""
+    try:
+        cert.verify_directly_issued_by(issuer)
+        return True
+    except Exception:
+        return False
+
+
+def _verify_device_certificate(der: bytes, trusted_issuers: Sequence[x509.Certificate] = ()) -> None:
+    """Проверяет DER-представление клиентского сертификата, профиль и издателя."""
     if not 1 <= len(der) <= 32768:
         raise ValueError("invalid device certificate")
     try:
@@ -21,8 +34,32 @@ def _verify_device_certificate(der: bytes) -> None:
         if list(usages) != [ExtendedKeyUsageOID.CLIENT_AUTH]:
             raise ValueError
         cert.fingerprint(hashes.SHA256())
+        if trusted_issuers and not any(_issued_by(cert, issuer) for issuer in trusted_issuers):
+            raise ValueError
     except Exception as exc:
         raise ValueError("invalid device certificate") from exc
+
+
+def load_trusted_issuers(paths: Sequence[str]) -> tuple[x509.Certificate, ...]:
+    """Читает открытые сертификаты платформенного и пользовательского CA.
+
+    Аргументы:
+        paths: Пути к PEM-файлам доверенных издателей.
+
+    Возвращает:
+        Кортеж сертификатов в порядке переданных путей.
+
+    Вызывает:
+        ValueError: Файл отсутствует, пуст или содержит не один сертификат.
+    """
+    issuers: list[x509.Certificate] = []
+    for path in paths:
+        data = Path(path).read_bytes()
+        certificates = x509.load_pem_x509_certificates(data)
+        if len(certificates) != 1:
+            raise ValueError("invalid trusted issuer")
+        issuers.append(certificates[0])
+    return tuple(issuers)
 
 
 def verify_edge_request(secret: str | None, expected: str) -> bool:
@@ -32,14 +69,16 @@ def verify_edge_request(secret: str | None, expected: str) -> bool:
     return hmac.compare_digest(secret, expected)
 
 
-def extract_device_der(headers: Mapping[str, str]) -> bytes:
+def extract_device_der(
+    headers: Mapping[str, str], trusted_issuers: Sequence[x509.Certificate] = (),
+) -> bytes:
     """Извлекает ровно один стандартный Base64 заголовок проверенного DER."""
     values = [value for name, value in headers.items() if name.lower() == "x-client-cert-der"]
     if len(values) != 1 or not values[0] or len(values[0]) > 44000:
         raise ValueError("missing verified device certificate")
     try:
         der = base64.b64decode(values[0], validate=True)
-        _verify_device_certificate(der)
+        _verify_device_certificate(der, trusted_issuers)
         return der
     except Exception as exc:
         raise ValueError("invalid verified device certificate") from exc
