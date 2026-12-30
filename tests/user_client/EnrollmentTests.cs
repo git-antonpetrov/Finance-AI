@@ -33,6 +33,8 @@ internal sealed class TestKeys : IDeviceKey, IKeyStore
 {
     private readonly RSA rsa = RSA.Create(2048);
     public int Created { get; private set; }
+    public Guid? Deleted { get; private set; }
+    public Func<HttpRequestMessage, Task<HttpResponseMessage>>? Handler { get; set; }
     public byte[] PublicKeyInfo => rsa.ExportSubjectPublicKeyInfo();
     public byte[] Sign(byte[] message) => rsa.SignData(message, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
     public IDeviceKey Open(Guid alias, bool create)
@@ -41,8 +43,8 @@ internal sealed class TestKeys : IDeviceKey, IKeyStore
             Created++;
         return this;
     }
-    public HttpMessageHandler Bind(byte[] certificate) => new HttpClientHandler();
-    public void Delete(Guid alias) => rsa.Dispose();
+    public HttpMessageHandler Bind(byte[] certificate) => new Stub(Handler ?? (_ => throw new InvalidOperationException()));
+    public void Delete(Guid alias) => Deleted = alias;
     public void Dispose() { }
 }
 
@@ -50,6 +52,7 @@ public class EnrollmentTests
 {
 #if WINDOWS_CNG
     [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public void ReopenedWindowsKeySignsAndBindsWithoutExport()
     {
         if (!OperatingSystem.IsWindows())
@@ -138,9 +141,63 @@ public class EnrollmentTests
     }
 
     [Fact]
-    public void LeafMustMatchKeyProfileAndFingerprint()
+    public async Task RenewalChecksStatusAndKeepsPreviousDeviceUntilProfileSucceeds()
     {
+        var store = new MemoryStore();
         var keys = new TestKeys();
+        var prior = new EnrollmentState(Guid.NewGuid(), "bound", Guid.NewGuid(), null,
+            Issue(keys), Guid.NewGuid());
+        await store.WriteAsync("device", JsonSerializer.SerializeToUtf8Bytes(prior));
+        using var client = new EnrollmentClient(Hosts, keys, store);
+        Guid? attempted = null;
+        keys.Handler = async request =>
+        {
+            var body = JsonSerializer.Deserialize<JsonElement>(await request.Content!.ReadAsByteArrayAsync());
+            Guid alias = body.GetProperty("attempt_id").GetGuid();
+            if (attempted == null)
+            {
+                Assert.Equal("/user/v1/devices/renew", request.RequestUri!.AbsolutePath);
+                Assert.True(request.Headers.Contains("X-Device-Proof"));
+                Assert.True(body.TryGetProperty("csr", out _));
+                attempted = alias;
+                throw new HttpRequestException();
+            }
+            Assert.Equal(attempted, alias);
+            Assert.Equal("/user/v1/devices/status", request.RequestUri!.AbsolutePath);
+            Assert.False(request.Headers.Contains("X-Device-Proof"));
+            var leaf = Issue(keys);
+            return new(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    state = "bound", attempt_id = alias, device_id = prior.DeviceId,
+                    certificate = leaf.Certificate, fingerprint = leaf.Fingerprint, not_after = leaf.NotAfter
+                }))
+            };
+        };
+        using var old = await client.OpenAsync(false);
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.RenewAsync(old, "access", default));
+        await client.RenewAsync(old, "access", default);
+        Assert.Equal(1, keys.Created);
+        keys.Handler = _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.PromoteAfterLoginAsync(attempted!.Value, "rejected", default));
+        Assert.Null(keys.Deleted);
+        keys.Handler = request =>
+        {
+            Assert.Equal("/user/v1/profile", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"subject":"a"}""")
+            });
+        };
+        await client.PromoteAfterLoginAsync(attempted!.Value, "valid", default);
+        Assert.Equal(prior.Alias, keys.Deleted);
+        Assert.Equal(attempted, (await client.PrepareAsync(default)).Alias);
+    }
+
+    private static DeviceLeaf Issue(TestKeys keys)
+    {
         using var rsa = RSA.Create();
         rsa.ImportSubjectPublicKeyInfo(keys.PublicKeyInfo, out _);
         var request = new CertificateRequest($"CN=user-{Guid.NewGuid()}, OU=user_device, O=Finance AI Platform, C=RU",
@@ -156,6 +213,14 @@ public class EnrollmentTests
         var leaf = new DeviceLeaf(Base64Url.EncodeToString(cert.RawData),
             Convert.ToHexStringLower(SHA256.HashData(cert.RawData)), cert.NotAfter);
         Assert.Equal(cert.RawData, leaf.Validate(keys));
+        return leaf;
+    }
+
+    [Fact]
+    public void LeafMustMatchKeyProfileAndFingerprint()
+    {
+        var keys = new TestKeys();
+        var leaf = Issue(keys);
         Assert.Throws<CryptographicException>(() => leaf.Validate(new TestKeys()));
         Assert.Throws<CryptographicException>(() => (leaf with { Fingerprint = "" }).Validate(keys));
         Assert.Throws<CryptographicException>(() => (leaf with { NotAfter = DateTimeOffset.UtcNow }).Validate(keys));
@@ -192,6 +257,7 @@ public class EnrollmentTests
         var server = AcceptAsync();
         var failure = await Assert.ThrowsAsync<HttpRequestException>(() => sending);
         Assert.Equal(HttpRequestError.SecureConnectionError, failure.HttpRequestError);
+        Assert.IsAssignableFrom<AuthenticationException>(failure.InnerException);
         await server;
     }
 }

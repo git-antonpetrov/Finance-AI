@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace FinanceAI.Core.Transport;
 
@@ -16,6 +17,7 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
         public readonly UserApi Api = api;
         public readonly CancellationTokenSource Lifetime = new();
         public TokenPair Tokens = pair;
+        public TokenPair? Previous;
         public Task<TokenPair>? Refresh;
     }
 
@@ -41,7 +43,7 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pair.Access);
         ArgumentException.ThrowIfNullOrWhiteSpace(pair.Refresh);
-        return store.WriteAsync("session", JsonSerializer.SerializeToUtf8Bytes(pair));
+        return store.WriteAsync("session", JsonSerializer.SerializeToUtf8Bytes(pair, TransportJson.Default.TokenPair));
     }
 
     public async Task<T> RunAsync<T>(Func<UserApi, TokenPair, CancellationToken, Task<T>> action,
@@ -67,8 +69,10 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
         {
             if (session != current)
                 throw new OperationCanceledException();
-            if (session.Tokens != rejected)
+            if (session.Previous == rejected)
                 return session.Tokens;
+            if (session.Tokens != rejected)
+                throw new OperationCanceledException();
             flight = session.Refresh ??= RotateAsync(session);
         }
         finally { gate.Release(); }
@@ -82,11 +86,12 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
         try
         {
             var cancellation = session.Lifetime.Token;
-            byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { refresh_token = session.Tokens.Refresh });
+            byte[] body = JsonSerializer.SerializeToUtf8Bytes(
+                new JsonObject { ["refresh_token"] = session.Tokens.Refresh }, TransportJson.Default.JsonObject);
             using var response = await session.Api.SendAsync(HttpMethod.Post, "/user/v1/refresh",
                 Guid.NewGuid(), body, null, cancellation);
             response.EnsureSuccessStatusCode();
-            var json = JsonSerializer.Deserialize<JsonElement>(await response.Content.ReadAsByteArrayAsync(cancellation));
+            var json = JsonSerializer.Deserialize(await response.Content.ReadAsByteArrayAsync(cancellation), TransportJson.Default.JsonElement);
             if (json.GetProperty("token_type").GetString() != "bearer")
                 throw new InvalidDataException();
             var next = new TokenPair(json.GetProperty("access_token").GetString()!,
@@ -97,6 +102,7 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
                 if (current != session)
                     throw new OperationCanceledException();
                 await SaveAsync(next);
+                session.Previous = session.Tokens;
                 session.Tokens = next;
                 session.Refresh = null;
                 return next;

@@ -110,6 +110,7 @@ public class UserApiTests
         using var other = Client(_ => throw new InvalidOperationException());
         await session.StartAsync("b", other, new TokenPair("b", "other"));
         Assert.Null(await journal.PendingAsync("a"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.RefreshAsync(pair, default));
         late.SetResult(42);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
         await session.LockAsync(true);
