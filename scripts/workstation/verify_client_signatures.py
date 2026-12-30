@@ -131,11 +131,19 @@ def _require_present(environ: Mapping[str, str], names: Sequence[str], errors: l
             errors.append(f"Не задана или содержит шаблон переменная {name}.")
 
 
-def _first_present(environ: Mapping[str, str], names: Sequence[str]) -> str:
-    """Возвращает первое непустое значение из списка переменных окружения."""
+def _reject_placeholder_if_set(environ: Mapping[str, str], names: Sequence[str], errors: list[str]) -> None:
+    """Отклоняет шаблонные значения необязательных, но заданных переменных материалов."""
     for name in names:
         value = _env_value(environ, name)
-        if value:
+        if value and _is_placeholder(value):
+            errors.append(f"Переменная {name} содержит шаблонное значение.")
+
+
+def _first_present(environ: Mapping[str, str], names: Sequence[str]) -> str:
+    """Возвращает первое непустое и нешаблонное значение из списка переменных окружения."""
+    for name in names:
+        value = _env_value(environ, name)
+        if value and not _is_placeholder(value):
             return value
     return ""
 
@@ -218,16 +226,21 @@ def _apple_profile_present(environ: Mapping[str, str]) -> bool:
     )
 
 
+def _usable_env(environ: Mapping[str, str], name: str) -> bool:
+    """Проверяет, что переменная задана и не содержит шаблонное значение."""
+    return not _is_placeholder(_env_value(environ, name))
+
+
 def _apple_notary_present(environ: Mapping[str, str]) -> bool:
-    """Проверяет учётные данные нотаризации notarytool."""
+    """Проверяет учётные данные нотаризации notarytool без шаблонных значений."""
     api_key = _first_present(environ, ("APPLE_NOTARY_KEY_PATH", "APPLE_NOTARY_API_KEY_BASE64"))
     api_ready = bool(
-        api_key and _env_value(environ, "APPLE_NOTARY_KEY_ID") and _env_value(environ, "APPLE_NOTARY_ISSUER_ID")
+        api_key and _usable_env(environ, "APPLE_NOTARY_KEY_ID") and _usable_env(environ, "APPLE_NOTARY_ISSUER_ID")
     )
     apple_id_ready = bool(
-        _env_value(environ, "APPLE_ID")
-        and _env_value(environ, "APPLE_APP_SPECIFIC_PASSWORD")
-        and _env_value(environ, "APPLE_TEAM_ID")
+        _usable_env(environ, "APPLE_ID")
+        and _usable_env(environ, "APPLE_APP_SPECIFIC_PASSWORD")
+        and _usable_env(environ, "APPLE_TEAM_ID")
     )
     return api_ready or apple_id_ready
 
@@ -272,6 +285,11 @@ def collect_preflight_errors(
     errors: list[str] = []
     for item in targets:
         if item in ANDROID_TARGETS:
+            _reject_placeholder_if_set(
+                values,
+                ("ANDROID_KEYSTORE_PATH", "ANDROID_RELEASE_KEYSTORE_PATH", "ANDROID_KEYSTORE_BASE64"),
+                errors,
+            )
             if not _android_material_present(values):
                 errors.append("Не задано хранилище ключей Android ANDROID_KEYSTORE_PATH или ANDROID_KEYSTORE_BASE64.")
             _require_present(
@@ -289,6 +307,23 @@ def collect_preflight_errors(
                     errors.append("Переменная ANDROID_EXPECTED_CERT_SHA256 имеет недопустимый формат.")
             _reject_debug_android(values, errors)
         elif item in APPLE_TARGETS:
+            _reject_placeholder_if_set(
+                values,
+                (
+                    "APPLE_CERTIFICATE_PATH",
+                    "APPLE_CERTIFICATE_BASE64",
+                    "APPLE_PROVISIONING_PROFILE_PATH",
+                    "APPLE_PROVISIONING_PROFILE_BASE64",
+                    "APPLE_NOTARY_KEY_PATH",
+                    "APPLE_NOTARY_API_KEY_BASE64",
+                    "APPLE_NOTARY_KEY_ID",
+                    "APPLE_NOTARY_ISSUER_ID",
+                    "APPLE_ID",
+                    "APPLE_APP_SPECIFIC_PASSWORD",
+                    "APPLE_TEAM_ID",
+                ),
+                errors,
+            )
             if not _apple_certificate_present(values):
                 errors.append("Не задан сертификат Apple APPLE_CERTIFICATE_PATH или APPLE_CERTIFICATE_BASE64.")
             if not _apple_profile_present(values):
@@ -300,6 +335,11 @@ def collect_preflight_errors(
                 errors.append("Не заданы учётные данные нотаризации notarytool.")
             _reject_adhoc_apple(values, errors)
         elif item in WINDOWS_TARGETS:
+            _reject_placeholder_if_set(
+                values,
+                ("WINDOWS_SIGNING_PFX_PATH", "WINDOWS_SIGNING_CERT_PATH", "WINDOWS_SIGNING_PFX_BASE64"),
+                errors,
+            )
             if not _windows_certificate_present(values):
                 errors.append("Не задан сертификат WINDOWS_SIGNING_PFX_PATH или WINDOWS_SIGNING_PFX_BASE64.")
             _require_present(values, ("WINDOWS_SIGNING_PFX_PASSWORD", "WINDOWS_TIMESTAMP_URL"), errors)
@@ -427,31 +467,51 @@ def verify_android_artifact(
     return actual
 
 
-def verify_apple_artifact(artifact: Path, runner: CommandRunner | None = None) -> None:
-    """Проверяет codesign, Gatekeeper и квитанцию нотаризации Apple.
+def verify_apple_artifact(
+    artifact: Path,
+    runner: CommandRunner | None = None,
+    *,
+    apple_kind: str = "macos",
+    require_stapled: bool = False,
+) -> None:
+    """Проверяет подпись Apple с учётом типа артефакта и платформы.
 
     Аргументы:
-        artifact: Путь к `.app`, `.pkg` или иному подписанному артефакту.
+        artifact: Путь к `.app`, `.ipa`, `.pkg` или иному подписанному артефакту.
         runner: Подменяемый исполнитель команд для тестов.
+        apple_kind: `macos`, `ios` или `maccatalyst`.
+        require_stapled: Требовать квитанцию stapler для нотаризованных комплектов.
 
     Вызывает:
         SigningError: Если любая из обязательных проверок завершилась отказом.
     """
     if not artifact.exists():
         raise SigningError(f"Артефакт Apple не найден: {artifact.name}.")
+    if apple_kind not in {"macos", "ios", "maccatalyst"}:
+        raise SigningError(f"Неизвестный тип Apple-артефакта: {apple_kind}.")
     execute = default_runner if runner is None else runner
+    suffix = artifact.suffix.lower()
+    if suffix == ".pkg":
+        _run_checked(["pkgutil", "--check-signature", str(artifact)], execute, "Проверка pkgutil")
+        _run_checked(["spctl", "--assess", "--type", "install", str(artifact)], execute, "Проверка spctl")
+        _run_checked(["xcrun", "stapler", "validate", str(artifact)], execute, "Проверка stapler")
+        return
     _run_checked(
         ["codesign", "--verify", "--deep", "--strict", str(artifact)],
         execute,
         "Проверка codesign",
     )
-    assess_type = "install" if artifact.suffix.lower() == ".pkg" else "execute"
+    if apple_kind == "ios" or suffix == ".ipa":
+        return
+    assess_type = "execute"
     _run_checked(
         ["spctl", "--assess", "--type", assess_type, str(artifact)],
         execute,
         "Проверка spctl",
     )
-    _run_checked(["xcrun", "stapler", "validate", str(artifact)], execute, "Проверка stapler")
+    staple_required = require_stapled or apple_kind == "macos" or suffix in {".dmg", ".pkg"}
+    if staple_required:
+        _run_checked(["xcrun", "stapler", "validate", str(artifact)], execute, "Проверка stapler")
 
 
 def _windows_output_has_timestamp(output: str) -> bool:
@@ -582,14 +642,16 @@ def verify_artifact(
     *,
     expected_sha256: str | None = None,
     runner: CommandRunner | None = None,
+    require_stapled: bool = False,
 ) -> None:
     """Проверяет подпись артефакта выбранной платформы.
 
     Аргументы:
-        platform: `android`, `apple` или `windows`.
+        platform: `android`, `windows`, `apple`, `macos`, `ios` или `maccatalyst`.
         artifact: Путь к проверяемому файлу или комплекту.
         expected_sha256: Ожидаемый отпечаток сертификата Android.
         runner: Подменяемый исполнитель команд.
+        require_stapled: Требовать stapler для Mac Catalyst и нотаризованных комплектов.
 
     Вызывает:
         SigningError: Если платформа неизвестна или проверка не пройдена.
@@ -599,8 +661,14 @@ def verify_artifact(
             raise SigningError("Для проверки Android требуется ожидаемый отпечаток сертификата.")
         verify_android_artifact(artifact, expected_sha256, runner=runner)
         return
-    if platform == "apple":
-        verify_apple_artifact(artifact, runner=runner)
+    apple_kinds = {"apple": "macos", "macos": "macos", "ios": "ios", "maccatalyst": "maccatalyst"}
+    if platform in apple_kinds:
+        verify_apple_artifact(
+            artifact,
+            runner=runner,
+            apple_kind=apple_kinds[platform],
+            require_stapled=require_stapled,
+        )
         return
     if platform == "windows":
         verify_windows_artifact(artifact, runner=runner)
@@ -633,9 +701,18 @@ def build_parser() -> argparse.ArgumentParser:
     manifest_parser.add_argument("--write", action="store_true", help="Записать манифест перед проверкой.")
 
     artifact_parser = subparsers.add_parser("verify-artifact", help="Проверить подпись артефакта.")
-    artifact_parser.add_argument("--platform", required=True, choices=("android", "apple", "windows"))
+    artifact_parser.add_argument(
+        "--platform",
+        required=True,
+        choices=("android", "apple", "macos", "ios", "maccatalyst", "windows"),
+    )
     artifact_parser.add_argument("--path", type=Path, required=True)
     artifact_parser.add_argument("--expected-sha256", help="Ожидаемый SHA-256 сертификата Android.")
+    artifact_parser.add_argument(
+        "--require-stapled",
+        action="store_true",
+        help="Требовать квитанцию stapler для Mac Catalyst и нотаризованных комплектов.",
+    )
     return parser
 
 
@@ -666,7 +743,12 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
             return 0
         if args.command == "verify-artifact":
             expected = args.expected_sha256 or _env_value(values, "ANDROID_EXPECTED_CERT_SHA256")
-            verify_artifact(args.platform, args.path, expected_sha256=expected or None)
+            verify_artifact(
+                args.platform,
+                args.path,
+                expected_sha256=expected or None,
+                require_stapled=args.require_stapled,
+            )
             print(f"Подпись артефакта {args.path.name} подтверждена.")
             return 0
     except SigningError as exc:

@@ -502,14 +502,21 @@ def run_signature_preflight(target: str, python_bin: str | None = None) -> None:
     _run_checked(argv, "Проверка среды подписи")
 
 
-def _windows_certificate_path() -> Path:
-    """Возвращает путь к PFX Authenticode, при необходимости раскодируя base64 во временный файл."""
+def _windows_certificate_path() -> tuple[Path, Path | None]:
+    """Возвращает путь к PFX Authenticode и временный файл, если сертификат раскодирован из base64.
+
+    Возвращает:
+        Пару `(путь_к_pfx, временный_файл_или_None)`.
+
+    Вызывает:
+        RuntimeError: Если сертификат не задан или файл отсутствует.
+    """
     raw = os.environ.get("WINDOWS_SIGNING_PFX_PATH") or os.environ.get("WINDOWS_SIGNING_CERT_PATH") or ""
     if raw.strip():
         path = Path(raw)
         if not path.is_file():
             raise RuntimeError("Файл сертификата Authenticode не найден.")
-        return path
+        return path, None
     encoded = os.environ.get("WINDOWS_SIGNING_PFX_BASE64", "").strip()
     if not encoded:
         raise RuntimeError("Не задан путь WINDOWS_SIGNING_PFX_PATH для подписи Windows.")
@@ -517,7 +524,7 @@ def _windows_certificate_path() -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(b64decode(encoded))
     os.environ["WINDOWS_SIGNING_PFX_PATH"] = str(destination)
-    return destination
+    return destination, destination
 
 
 def sign_windows_file(path: Path) -> None:
@@ -542,26 +549,32 @@ def sign_windows_file(path: Path) -> None:
     password = os.environ.get("WINDOWS_SIGNING_PFX_PASSWORD", "")
     if not timestamp_url or not password:
         raise RuntimeError("Для подписи Windows нужны WINDOWS_TIMESTAMP_URL и пароль PFX.")
-    cert_path = _windows_certificate_path()
-    _run_checked(
-        [
-            signtool,
-            "sign",
-            "/fd",
-            "SHA256",
-            "/td",
-            "SHA256",
-            "/tr",
-            timestamp_url,
-            "/f",
-            str(cert_path),
-            "/p",
-            password,
-            str(path),
-        ],
-        "Подпись Authenticode",
-    )
-    _run_checked([signtool, "verify", "/pa", "/all", str(path)], "Проверка Authenticode")
+    cert_path, temporary_pfx = _windows_certificate_path()
+    try:
+        _run_checked(
+            [
+                signtool,
+                "sign",
+                "/fd",
+                "SHA256",
+                "/td",
+                "SHA256",
+                "/tr",
+                timestamp_url,
+                "/f",
+                str(cert_path),
+                "/p",
+                password,
+                str(path),
+            ],
+            "Подпись Authenticode",
+        )
+        _run_checked([signtool, "verify", "/pa", "/all", str(path)], "Проверка Authenticode")
+    finally:
+        if temporary_pfx is not None:
+            temporary_pfx.unlink(missing_ok=True)
+            if os.environ.get("WINDOWS_SIGNING_PFX_PATH") == str(temporary_pfx):
+                os.environ.pop("WINDOWS_SIGNING_PFX_PATH", None)
 
 
 def maybe_sign_windows_file(path: Path) -> None:

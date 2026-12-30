@@ -351,3 +351,193 @@ def test_preflight_errors_do_not_include_secret_values() -> None:
     message = str(exc_info.value)
     assert "store-secret-value" not in message
     assert "key-secret-value" not in message
+
+
+def test_workflow_run_blocks_do_not_interpolate_inputs() -> None:
+    """Проверяет, что цель подписи передаётся через env, а не через inputs в run."""
+    workflow = _load_workflow(WORKFLOW_PATH)
+    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "SIGNING_TARGET: ${{ inputs.target }}" in raw
+    for job in _jobs(workflow).values():
+        if not isinstance(job, dict):
+            continue
+        for step in _steps(job):
+            run = step.get("run")
+            if isinstance(run, str):
+                assert "${{ inputs." not in run
+                assert "${{inputs." not in run
+    preflight_env = None
+    for step in _steps(_jobs(workflow)["preflight"]):
+        if step.get("name") == "Validate trusted signing environment":
+            preflight_env = step.get("env", {})
+    assert isinstance(preflight_env, dict)
+    assert preflight_env.get("SIGNING_TARGET") == "${{ inputs.target }}"
+    assert '"$SIGNING_TARGET"' in _run_commands(_jobs(workflow)["preflight"])
+
+
+def test_windows_pwsh_steps_fail_closed_on_native_exit_codes() -> None:
+    """Проверяет fail-closed обработку кодов возврата в pwsh-шагах Windows."""
+    jobs = _jobs(_load_workflow(WORKFLOW_PATH))
+    for job_name in ("sign-admin-windows", "sign-user-windows"):
+        job = jobs[job_name]
+        for step in _steps(job):
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            shell = str(step.get("shell", "pwsh" if job.get("runs-on") == "windows-latest" else ""))
+            if shell != "pwsh" and step.get("shell") != "pwsh":
+                if job.get("runs-on") != "windows-latest" or step.get("shell") == "bash":
+                    continue
+            if "python " in run or "choco " in run or "dotnet " in run or "build.ps1" in run:
+                assert "$PSNativeCommandUseErrorActionPreference = $true" in run or "if ($LASTEXITCODE" in run
+                native_lines = [
+                    line.strip()
+                    for line in run.splitlines()
+                    if line.strip().startswith(("python ", "choco ", "dotnet ", "./src/"))
+                ]
+                if native_lines:
+                    assert "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }" in run
+    verify_commands = _run_commands(jobs["sign-admin-windows"])
+    assert "bundle/backend/FinancialAdmin.exe" in verify_commands
+    install_step = next(step for step in _steps(jobs["sign-admin-windows"]) if step.get("name") == "Install packaging tools")
+    assert "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }" in str(install_step.get("run"))
+
+
+def test_macos_admin_build_step_receives_certificate_password() -> None:
+    """Проверяет, что сборка admin-macos получает APPLE_CERTIFICATE_PASSWORD."""
+    job = _jobs(_load_workflow(WORKFLOW_PATH))["sign-admin-macos"]
+    build_step = next(step for step in _steps(job) if step.get("name") == "Build and sign macOS admin package")
+    env = build_step.get("env", {})
+    assert isinstance(env, dict)
+    assert env.get("APPLE_CERTIFICATE_PASSWORD") == "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
+    import_step = next(step for step in _steps(job) if step.get("name") == "Import Apple signing materials")
+    assert "-T /usr/bin/productsign" in str(import_step.get("run"))
+
+
+def test_apple_pkg_ios_and_macos_verification_paths(tmp_path: Path) -> None:
+    """Проверяет раздельные команды pkgutil, iOS codesign и macOS stapler."""
+    pkg = tmp_path / "FinancialAdmin-arm64.pkg"
+    pkg.write_bytes(b"pkg")
+    ios_app = tmp_path / "FinanceAI.app"
+    ios_app.mkdir()
+    mac_app = tmp_path / "Finance AI Admin.app"
+    mac_app.mkdir()
+    catalyst_app = tmp_path / "FinanceAI-catalyst.app"
+    catalyst_app.mkdir()
+
+    pkg_seen: list[list[str]] = []
+    ios_seen: list[list[str]] = []
+    mac_seen: list[list[str]] = []
+    catalyst_seen: list[list[str]] = []
+
+    def collector(bucket: list[list[str]]):
+        def runner(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+            command = list(argv)
+            bucket.append(command)
+            return _completed(command)
+
+        return runner
+
+    verify.verify_apple_artifact(pkg, runner=collector(pkg_seen), apple_kind="macos")
+    assert pkg_seen[0][:2] == ["pkgutil", "--check-signature"]
+    assert all(command[0] != "codesign" for command in pkg_seen)
+    assert any(command[:4] == ["spctl", "--assess", "--type", "install"] for command in pkg_seen)
+    assert any(command[:3] == ["xcrun", "stapler", "validate"] for command in pkg_seen)
+
+    verify.verify_apple_artifact(ios_app, runner=collector(ios_seen), apple_kind="ios")
+    assert ios_seen == [["codesign", "--verify", "--deep", "--strict", str(ios_app)]]
+
+    verify.verify_apple_artifact(mac_app, runner=collector(mac_seen), apple_kind="macos")
+    assert any(command[0] == "codesign" for command in mac_seen)
+    assert any(command[0] == "spctl" for command in mac_seen)
+    assert any(command[:3] == ["xcrun", "stapler", "validate"] for command in mac_seen)
+
+    verify.verify_apple_artifact(catalyst_app, runner=collector(catalyst_seen), apple_kind="maccatalyst")
+    assert any(command[0] == "codesign" for command in catalyst_seen)
+    assert all(command[:3] != ["xcrun", "stapler", "validate"] for command in catalyst_seen)
+
+    stapled: list[list[str]] = []
+    verify.verify_apple_artifact(
+        catalyst_app,
+        runner=collector(stapled),
+        apple_kind="maccatalyst",
+        require_stapled=True,
+    )
+    assert any(command[:3] == ["xcrun", "stapler", "validate"] for command in stapled)
+
+    workflow = _load_workflow(WORKFLOW_PATH)
+    ios_verify = _run_commands(_jobs(workflow)["sign-user-ios"])
+    catalyst_verify = _run_commands(_jobs(workflow)["sign-user-maccatalyst"])
+    macos_verify = _run_commands(_jobs(workflow)["sign-admin-macos"])
+    assert "--platform ios" in ios_verify
+    assert "--platform maccatalyst" in catalyst_verify
+    assert "--require-stapled" in catalyst_verify
+    assert "notarytool submit" in catalyst_verify
+    assert "--platform macos" in macos_verify
+    assert "FinancialAdmin-arm64.pkg" in macos_verify
+
+
+@pytest.mark.parametrize(
+    ("target", "environ"),
+    [
+        (
+            "user-android",
+            {
+                **{key: value for key, value in TRUSTED_ANDROID_ENV.items() if key != "ANDROID_KEYSTORE_PATH"},
+                "ANDROID_KEYSTORE_BASE64": "placeholder",
+            },
+        ),
+        (
+            "admin-windows",
+            {
+                **{key: value for key, value in TRUSTED_WINDOWS_ENV.items() if key != "WINDOWS_SIGNING_PFX_PATH"},
+                "WINDOWS_SIGNING_PFX_BASE64": "changeme",
+            },
+        ),
+        (
+            "admin-macos",
+            {
+                **{key: value for key, value in TRUSTED_APPLE_ENV.items() if key != "APPLE_CERTIFICATE_PATH"},
+                "APPLE_CERTIFICATE_BASE64": "placeholder",
+            },
+        ),
+        (
+            "user-ios",
+            {
+                **TRUSTED_APPLE_ENV,
+                "APPLE_PROVISIONING_PROFILE_PATH": "",
+                "APPLE_PROVISIONING_PROFILE_BASE64": "todo",
+            },
+        ),
+        (
+            "admin-macos",
+            {
+                **TRUSTED_APPLE_ENV,
+                "APPLE_NOTARY_KEY_ID": "placeholder",
+            },
+        ),
+        (
+            "user-maccatalyst",
+            {
+                **TRUSTED_APPLE_ENV,
+                "APPLE_NOTARY_ISSUER_ID": "example",
+            },
+        ),
+        (
+            "admin-macos",
+            {
+                **{key: value for key, value in TRUSTED_APPLE_ENV.items() if not key.startswith("APPLE_NOTARY_")},
+                "APPLE_ID": "release@financeai.test",
+                "APPLE_TEAM_ID": "TEAMID12",
+                "APPLE_APP_SPECIFIC_PASSWORD": "dummy",
+            },
+        ),
+    ],
+)
+def test_preflight_rejects_placeholder_certificate_and_notary_values(
+    target: str,
+    environ: dict[str, str],
+) -> None:
+    """Проверяет fail-closed отказ на шаблонные сертификаты, профили и notary-переменные."""
+    with pytest.raises(verify.SigningError):
+        verify.preflight(target, environ, trusted=True)

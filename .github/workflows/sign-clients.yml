@@ -54,8 +54,9 @@ jobs:
           WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
           WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+          SIGNING_TARGET: ${{ inputs.target }}
         run: |
-          python scripts/workstation/verify_client_signatures.py preflight --target "${{ inputs.target }}" --trusted
+          python scripts/workstation/verify_client_signatures.py preflight --target "$SIGNING_TARGET" --trusted
 
   sign-admin-windows:
     name: Sign admin Windows client
@@ -80,30 +81,50 @@ jobs:
         env:
           WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $dir = Join-Path $env:RUNNER_TEMP 'signing'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $pfx = Join-Path $dir 'authenticode.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
           Add-Content -Path $env:GITHUB_ENV -Value "WINDOWS_SIGNING_PFX_PATH=$pfx"
       - name: Fail-closed Windows signing preflight
+        shell: pwsh
         env:
           WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-        run: python scripts/workstation/verify_client_signatures.py preflight --target admin-windows --trusted
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/workstation/verify_client_signatures.py preflight --target admin-windows --trusted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install packaging tools
+        shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install -r src/admin/client/backend/requirements.txt pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and sign Windows admin package
+        shell: pwsh
         env:
           WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-        run: ./src/admin/client/scripts/windows/build.ps1 -MakeNSIS "C:\Program Files (x86)\NSIS\makensis.exe"
-      - name: Verify Authenticode signatures
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./src/admin/client/scripts/windows/build.ps1 -MakeNSIS "C:\Program Files (x86)\NSIS\makensis.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Authenticode signatures
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform windows --path artifacts/client/win-x64/Release/bundle/FinancialAdmin.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/workstation/verify_client_signatures.py verify-artifact --platform windows --path artifacts/client/win-x64/Release/bundle/backend/FinancialAdmin.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform windows --path artifacts/client/win-x64/Release/installer/FinancialAdmin-Setup-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/workstation/verify_client_signatures.py verify-manifest --root artifacts/client/win-x64/Release/installer --manifest artifacts/client/win-x64/Release/installer/manifest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
           name: signed-FinancialAdmin-win-x64
@@ -113,6 +134,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $dir = Join-Path $env:RUNNER_TEMP 'signing'
           if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 
@@ -157,7 +179,8 @@ jobs:
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
           security set-keychain-settings -lut 21600 "$signing_dir/signing.keychain-db"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
-          security import "$signing_dir/apple.p12" -k "$signing_dir/signing.keychain-db" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security import "$signing_dir/apple.p12" -k "$signing_dir/signing.keychain-db" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
           security list-keychains -d user -s "$signing_dir/signing.keychain-db"
       - name: Fail-closed Apple signing preflight
         env:
@@ -168,6 +191,7 @@ jobs:
         run: python scripts/workstation/verify_client_signatures.py preflight --target admin-macos --trusted
       - name: Build and sign macOS admin package
         env:
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -176,8 +200,8 @@ jobs:
           bash src/admin/client/scripts/macos/build.sh --configuration Release --installer --python python
       - name: Verify Apple signatures
         run: |
-          python scripts/workstation/verify_client_signatures.py verify-artifact --platform apple --path "artifacts/client/osx-arm64/Release/bundle/Finance AI Admin.app"
-          python scripts/workstation/verify_client_signatures.py verify-artifact --platform apple --path artifacts/client/osx-arm64/Release/installer/FinancialAdmin-arm64.pkg
+          python scripts/workstation/verify_client_signatures.py verify-artifact --platform macos --path "artifacts/client/osx-arm64/Release/bundle/Finance AI Admin.app" --require-stapled
+          python scripts/workstation/verify_client_signatures.py verify-artifact --platform macos --path artifacts/client/osx-arm64/Release/installer/FinancialAdmin-arm64.pkg --require-stapled
       - uses: actions/upload-artifact@v7
         with:
           name: signed-FinancialAdmin-osx-arm64
@@ -297,8 +321,11 @@ jobs:
           echo "APPLE_PROVISIONING_PROFILE_PATH=$signing_dir/profile.mobileprovision" >> "$GITHUB_ENV"
           echo "APPLE_NOTARY_KEY_PATH=$signing_dir/notary.p8" >> "$GITHUB_ENV"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
+          security set-keychain-settings -lut 21600 "$signing_dir/signing.keychain-db"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
           security import "$signing_dir/apple.p12" -k "$signing_dir/signing.keychain-db" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
+          security list-keychains -d user -s "$signing_dir/signing.keychain-db"
       - name: Fail-closed iOS signing preflight
         env:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -319,7 +346,7 @@ jobs:
         run: |
           app="$(find src/user_client/bin -name '*.app' | head -n 1)"
           test -n "$app"
-          python scripts/workstation/verify_client_signatures.py verify-artifact --platform apple --path "$app"
+          python scripts/workstation/verify_client_signatures.py verify-artifact --platform ios --path "$app"
       - name: Cleanup iOS signing materials
         if: always()
         run: |
@@ -369,8 +396,11 @@ jobs:
           echo "APPLE_PROVISIONING_PROFILE_PATH=$signing_dir/profile.provisionprofile" >> "$GITHUB_ENV"
           echo "APPLE_NOTARY_KEY_PATH=$signing_dir/notary.p8" >> "$GITHUB_ENV"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
+          security set-keychain-settings -lut 21600 "$signing_dir/signing.keychain-db"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
           security import "$signing_dir/apple.p12" -k "$signing_dir/signing.keychain-db" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
+          security list-keychains -d user -s "$signing_dir/signing.keychain-db"
       - name: Fail-closed Mac Catalyst signing preflight
         env:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -387,11 +417,27 @@ jobs:
           dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-maccatalyst \
             -p:CodesignKey="$APPLE_CODESIGN_IDENTITY" \
             -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_PATH"
+      - name: Notarize and staple Mac Catalyst package
+        env:
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          test -n "$app"
+          archive="$RUNNER_TEMP/signing/catalyst.zip"
+          ditto -c -k --keepParent "$app" "$archive"
+          xcrun notarytool submit "$archive" --wait \
+            --key "$APPLE_NOTARY_KEY_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID"
+          xcrun stapler staple "$app"
       - name: Verify Mac Catalyst signature
         run: |
           app="$(find src/user_client/bin -name '*.app' | head -n 1)"
           test -n "$app"
-          python scripts/workstation/verify_client_signatures.py verify-artifact --platform apple --path "$app"
+          python scripts/workstation/verify_client_signatures.py verify-artifact --platform maccatalyst --path "$app" --require-stapled
       - name: Cleanup Mac Catalyst signing materials
         if: always()
         run: |
@@ -422,35 +468,47 @@ jobs:
         env:
           WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $dir = Join-Path $env:RUNNER_TEMP 'signing'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $pfx = Join-Path $dir 'authenticode.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
           Add-Content -Path $env:GITHUB_ENV -Value "WINDOWS_SIGNING_PFX_PATH=$pfx"
       - name: Fail-closed Windows signing preflight
+        shell: pwsh
         env:
           WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-        run: python scripts/workstation/verify_client_signatures.py preflight --target user-windows --trusted
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/workstation/verify_client_signatures.py preflight --target user-windows --trusted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install maui-windows workload
         shell: bash
         run: dotnet workload install maui-windows maui-android --version 11.0.101.1
       - name: Publish Windows user client
-        run: dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign and verify Windows user binaries
         env:
           WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $exe = Get-ChildItem -Path src/user_client/bin -Recurse -Filter FinanceAI.exe | Select-Object -First 1
           if (-not $exe) { throw 'Windows user client executable was not found' }
           python src/admin/client/scripts/shared/packaging.py sign-windows --path $exe.FullName
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform windows --path $exe.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Cleanup Windows signing materials
         if: always()
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $dir = Join-Path $env:RUNNER_TEMP 'signing'
           if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
