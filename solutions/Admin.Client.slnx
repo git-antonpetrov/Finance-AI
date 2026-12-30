@@ -41,6 +41,7 @@
     <File Path="../docs/architecture/src.md" />
     <File Path="../docs/architecture/storage.md" />
     <File Path="../docs/architecture/tools.md" />
+    <File Path="../docs/architecture/user-client.md" />
     <File Path="../docs/architecture/user-server.md" />
   </Folder>
   <Folder Name="/Documentation/Deployment/">
@@ -204,6 +205,10 @@
     <Project Path="python/Python Tests.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="dad6a15e-4858-568a-9517-9ff3847f65e1">
       <Build Project="false" />
     </Project>
+  </Folder>
+  <Folder Name="/Tests/Contracts/" />
+  <Folder Name="/Tests/Contracts/User Client/">
+    <File Path="../tests/contracts/user-client/wire.json" />
   </Folder>
   <Folder Name="/Tests/Desktop/">
     <Project Path="../tests/desktop/FinancialAdmin.Tests.csproj" />

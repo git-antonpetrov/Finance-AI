@@ -283,6 +283,9 @@
     <Compile Include="..\..\tests\connectors\test_tinvest_driver.py">
       <Link>Connectors\test_tinvest_driver.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\contracts\user-client\test_wire.py">
+      <Link>Contracts\User Client\test_wire.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\document_processing\test_cascade.py">
       <Link>Document Processing\test_cascade.py</Link>
     </Compile>
@@ -646,6 +649,8 @@
     <Folder Include="Agent Runtime\" />
     <Folder Include="Benchmarks\" />
     <Folder Include="Connectors\" />
+    <Folder Include="Contracts\" />
+    <Folder Include="Contracts\User Client\" />
     <Folder Include="Document Processing\" />
     <Folder Include="End-to-End\" />
     <Folder Include="Gramine\" />
