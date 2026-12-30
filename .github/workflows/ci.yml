@@ -113,13 +113,11 @@ jobs:
         timeout-minutes: 10
         run: python tests/smoke/smoke_storage.py
 
-      - name: Verify live user server, edge, and Caddy smoke
-        timeout-minutes: 15
-        run: python tests/smoke/smoke_user_server.py
-
-      - name: Verify signed dialogs through Gramine, LiteLLM and RAG in Compose
-        timeout-minutes: 35
-        run: python tests/smoke/smoke_core.py
+      - name: Verify complete user, admin, RAG, Gramine, and connector Compose contour
+        timeout-minutes: 50
+        run: |
+          python tests/smoke/smoke_user_server.py
+          python tests/smoke/smoke_core.py
 
   test-bank-browser:
     name: Bank driver tests in sandboxed Chromium

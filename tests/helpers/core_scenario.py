@@ -105,6 +105,40 @@ def _persisted_task(stack: CoreStack, thread: str, expected: int) -> str:
     return str(UUID(ids[-1]))
 
 
+def _assert_stack_lifecycle(stack: CoreStack) -> None:
+    """Проверяет готовность административного контура, ключей и connector socket."""
+    status = stack.compose(
+        "ps", "--format", "{{.Service}}|{{.State}}|{{.Health}}",
+    )
+    rows = {
+        line.split("|", 2)[0]: line
+        for line in status.splitlines()
+        if line.strip()
+    }
+    required = ("app-server", "rag-api", "agent-runtime", "vector-worker", "connector-api")
+    assert set(required) <= rows.keys(), (required, sorted(rows))
+    for service in required:
+        assert "running" in rows[service].lower(), rows[service]
+    for service in ("app-server", "rag-api", "agent-runtime"):
+        assert "healthy" in rows[service].lower(), rows[service]
+
+    health = stack.compose(
+        "exec", "-T", "app-server", "python", "-c",
+        "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())",
+    )
+    assert '"status":"ok"' in health.replace(" ", ""), health
+    stack.compose(
+        "exec", "-T", "agent-runtime", "sh", "-c",
+        "test -s /app/jobs-key/jobs.key && test -s /app/jobs-key/privacy.key && "
+        "test -S /app/run/runtime.sock && test -S /app/connectors/api/connector.sock",
+    )
+    stack.compose(
+        "exec", "-T", "connector-api", "sh", "-c",
+        "test -S /app/run/connector.sock && test -s /app/catalog/catalog.json",
+    )
+    print("PASS admin health, signed runtime keys and connector socket lifecycle", flush=True)
+
+
 def _check_missing_document(stack: CoreStack, api: _ComposeClient) -> None:
     """Проверяет создание одной тематической заявки без передачи текста диалога в административную БД."""
     thread = api.request("/v1/dialogs", "dialogs:create")["thread_id"]
@@ -142,6 +176,7 @@ asyncio.run(read_requests())
 def run_scenario(stack: CoreStack) -> None:
     """Проверяет пополнение пустого корпуса и поиск документа до и после перезапуска ядра."""
     api = _ComposeClient(stack)
+    _assert_stack_lifecycle(stack)
     sync_entitlements(api, ["client-1"])
     _check_missing_document(stack, api)
     hit = _seed_corpus(stack)
@@ -165,6 +200,7 @@ def run_scenario(stack: CoreStack) -> None:
 
     stack.compose("restart", "--no-deps", "agent-runtime")
     stack.compose("up", "-d", "--wait", "--no-deps", "--no-build", "agent-runtime", timeout=150)
+    _assert_stack_lifecycle(stack)
     restored = api.request(path, "tasks:read")
     assert restored["status"] == "succeeded" and restored["result"] == first
     second = api.task(thread, f"Повтори правило opalquartz для {_EMAIL}")

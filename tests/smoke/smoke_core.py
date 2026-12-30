@@ -93,6 +93,9 @@ class CoreStack:
         (self.root / "data").chmod(0o755)
         path = self.root / "docker-compose.yml"
         config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for name in ("user-server", "user-edge"):
+            assert config["services"][name].get("profiles") == ["user"], name
+        assert config["services"]["connector-api"].get("profiles") == ["connectors"]
         for name, service in config["services"].items():
             service.pop("container_name", None)
             service.pop("ports", None)
@@ -165,14 +168,18 @@ class CoreStack:
             file = self.root / ".secrets/connectors/api/catalog.json"
             file.write_text(json.dumps({"catalog": catalog, "signature": signature}), encoding="ascii")
             file.chmod(0o644)
+            self.approval.public_key().verify(base64.b64decode(signature), raw)
             self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "240", timeout=300)
             run_scenario(self)
         finally:
-            self.compose("down", "--volumes", "--timeout", "15", timeout=180)
-            subprocess.run(
-                ["docker", "image", "rm", *self._images],
-                cwd=self.root, env=self._env, stdout=subprocess.DEVNULL, check=built, timeout=90,
-            )
+            try:
+                self.compose("down", "--volumes", "--remove-orphans", "--timeout", "15", timeout=180)
+            finally:
+                if self._images:
+                    subprocess.run(
+                        ["docker", "image", "rm", *self._images],
+                        cwd=self.root, env=self._env, stdout=subprocess.DEVNULL, check=built, timeout=90,
+                    )
 
 
 if __name__ == "__main__":
