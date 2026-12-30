@@ -50,12 +50,18 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
     exit 1
 fi
 
-command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Не найден интерпретатор Python: $PYTHON_BIN" >&2; exit 1; }
-command -v dotnet >/dev/null 2>&1 || { echo "Не найден инструмент dotnet (.NET 10 SDK)." >&2; exit 1; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../../.." && pwd)"
+
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Не найден интерпретатор Python: $PYTHON_BIN" >&2; exit 1; }
+command -v dotnet >/dev/null 2>&1 || { echo "Не найден инструмент dotnet (.NET 10 SDK)." >&2; exit 1; }
+
+# Доверенный выпуск останавливается до сборки, если нет материалов издателя Apple.
+trusted_signing="$(printf '%s' "${FINANCE_AI_REQUIRE_TRUSTED_SIGNING:-}" | tr '[:upper:]' '[:lower:]')"
+if [[ "$trusted_signing" == "1" || "$trusted_signing" == "true" || "$trusted_signing" == "yes" || "$trusted_signing" == "on" ]]; then
+    "$PYTHON_BIN" "$SCRIPTS_ROOT/shared/packaging.py" preflight-macos
+fi
 
 STAGE_BASE="$REPO_ROOT/artifacts/client/osx-arm64/$CONFIGURATION"
 BACKEND_DIR="$STAGE_BASE/backend"
@@ -135,7 +141,9 @@ cat >"$APP_DIR/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-if [[ "$INSTALLER" -eq 1 ]]; then
+if [[ "$trusted_signing" == "1" || "$trusted_signing" == "true" || "$trusted_signing" == "yes" || "$trusted_signing" == "on" ]]; then
+    "$PYTHON_BIN" "$SCRIPTS_ROOT/shared/packaging.py" sign-macos --path "$APP_DIR"
+elif [[ "$INSTALLER" -eq 1 ]]; then
     codesign --force --deep --sign - "$APP_DIR"
     codesign --verify --strict --deep "$APP_DIR"
 fi
@@ -160,4 +168,23 @@ if [[ "$INSTALLER" -eq 1 ]]; then
     pkgbuild --root "$package_root" --install-location /Applications --identifier org.financialai.admin \
         --version "$version" "$package"
     pkgutil --payload-files "$package" | grep -F 'Finance AI Admin.app/Contents/MacOS/FinancialAdmin'
+    if [[ "$trusted_signing" == "1" || "$trusted_signing" == "true" || "$trusted_signing" == "yes" || "$trusted_signing" == "on" ]]; then
+        installer_identity="${APPLE_INSTALLER_IDENTITY:-${APPLE_CODESIGN_IDENTITY:?Для подписи пакета требуется APPLE_CODESIGN_IDENTITY.}}"
+        productsign --sign "$installer_identity" "$package" "$package.signed"
+        mv "$package.signed" "$package"
+        if [[ -n "${APPLE_NOTARY_KEY_PATH:-}" ]]; then
+            xcrun notarytool submit "$package" --wait \
+                --key "$APPLE_NOTARY_KEY_PATH" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID"
+        else
+            xcrun notarytool submit "$package" --wait \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID"
+        fi
+        xcrun stapler staple "$package"
+        spctl --assess --type install "$package"
+        xcrun stapler validate "$package"
+    fi
 fi

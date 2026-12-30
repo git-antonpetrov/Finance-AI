@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64decode
 from hashlib import file_digest
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
+from tempfile import gettempdir
 from typing import Any
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[5]
 CLIENT_ROOT: Path = Path(__file__).resolve().parents[2]
+VERIFY_SIGNATURES_SCRIPT: Path = REPO_ROOT / "scripts" / "workstation" / "verify_client_signatures.py"
+TRUSTED_SIGNING_ENV: str = "FINANCE_AI_REQUIRE_TRUSTED_SIGNING"
 
 APP_VERSION: str = "0.2.0"
 PRODUCT_NAME: str = "Finance AI Admin"
@@ -448,15 +454,236 @@ def verify_bundle_contents(root: Path) -> None:
         raise ValueError(f"Обнаружены запрещённые элементы в комплекте '{root}':\n{details}")
 
 
+def trusted_signing_required(environ: dict[str, str] | None = None) -> bool:
+    """Возвращает истину, если сборка требует доверенную подпись издателя ОС.
+
+    Аргументы:
+        environ: Карта переменных окружения. По умолчанию используется `os.environ`.
+
+    Возвращает:
+        `True`, если `FINANCE_AI_REQUIRE_TRUSTED_SIGNING` включён.
+    """
+    values = os.environ if environ is None else environ
+    flag = values.get(TRUSTED_SIGNING_ENV, "").strip().lower()
+    return flag in {"1", "true", "yes", "on"}
+
+
+def _run_checked(argv: list[str], action: str) -> None:
+    """Запускает внешнюю команду подписи и поднимает ошибку без печати секретов."""
+    completed = subprocess.run(
+        argv,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"{action} завершилась с кодом {completed.returncode}.")
+
+
+def run_signature_preflight(target: str, python_bin: str | None = None) -> None:
+    """Запускает CLI preflight доверенной подписи для административной цели.
+
+    Аргументы:
+        target: `admin-windows` или `admin-macos`.
+        python_bin: Интерпретатор Python. По умолчанию текущий процесс.
+
+    Вызывает:
+        RuntimeError: Если проверка среды завершилась отказом.
+        FileNotFoundError: Если скрипт проверки отсутствует.
+    """
+    if not VERIFY_SIGNATURES_SCRIPT.is_file():
+        raise FileNotFoundError(f"Не найден скрипт проверки подписи: {VERIFY_SIGNATURES_SCRIPT}.")
+    interpreter = python_bin or sys.executable
+    argv = [interpreter, str(VERIFY_SIGNATURES_SCRIPT), "preflight", "--target", target]
+    if trusted_signing_required():
+        argv.append("--trusted")
+    _run_checked(argv, "Проверка среды подписи")
+
+
+def _windows_certificate_path() -> Path:
+    """Возвращает путь к PFX Authenticode, при необходимости раскодируя base64 во временный файл."""
+    raw = os.environ.get("WINDOWS_SIGNING_PFX_PATH") or os.environ.get("WINDOWS_SIGNING_CERT_PATH") or ""
+    if raw.strip():
+        path = Path(raw)
+        if not path.is_file():
+            raise RuntimeError("Файл сертификата Authenticode не найден.")
+        return path
+    encoded = os.environ.get("WINDOWS_SIGNING_PFX_BASE64", "").strip()
+    if not encoded:
+        raise RuntimeError("Не задан путь WINDOWS_SIGNING_PFX_PATH для подписи Windows.")
+    destination = Path(os.environ.get("RUNNER_TEMP") or gettempdir()) / "finance-ai-signing" / "authenticode.pfx"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(b64decode(encoded))
+    os.environ["WINDOWS_SIGNING_PFX_PATH"] = str(destination)
+    return destination
+
+
+def sign_windows_file(path: Path) -> None:
+    """Подписывает EXE или установщик Authenticode с меткой времени RFC 3161.
+
+    Аргументы:
+        path: Подписываемый файл.
+
+    Вызывает:
+        RuntimeError: Если файл отсутствует либо signtool завершился отказом.
+        FileNotFoundError: Если обязательные инструменты недоступны.
+
+    Побочные эффекты:
+        Добавляет подпись издателя к файлу. Пароль сертификата в вывод не пишется.
+    """
+    if not path.is_file():
+        raise RuntimeError(f"Файл для подписи Windows не найден: {path.name}.")
+    signtool = shutil.which("signtool")
+    if signtool is None:
+        raise FileNotFoundError("Не найден инструмент signtool.")
+    timestamp_url = os.environ.get("WINDOWS_TIMESTAMP_URL", "").strip()
+    password = os.environ.get("WINDOWS_SIGNING_PFX_PASSWORD", "")
+    if not timestamp_url or not password:
+        raise RuntimeError("Для подписи Windows нужны WINDOWS_TIMESTAMP_URL и пароль PFX.")
+    cert_path = _windows_certificate_path()
+    _run_checked(
+        [
+            signtool,
+            "sign",
+            "/fd",
+            "SHA256",
+            "/td",
+            "SHA256",
+            "/tr",
+            timestamp_url,
+            "/f",
+            str(cert_path),
+            "/p",
+            password,
+            str(path),
+        ],
+        "Подпись Authenticode",
+    )
+    _run_checked([signtool, "verify", "/pa", "/all", str(path)], "Проверка Authenticode")
+
+
+def maybe_sign_windows_file(path: Path) -> None:
+    """Подписывает файл Windows только при наличии сертификата или в доверенном режиме.
+
+    Аргументы:
+        path: Подписываемый EXE или установщик.
+
+    Вызывает:
+        RuntimeError: Если доверенный режим включён, а подпись невозможна.
+    """
+    has_cert = bool(os.environ.get("WINDOWS_SIGNING_PFX_PATH") or os.environ.get("WINDOWS_SIGNING_CERT_PATH"))
+    if trusted_signing_required():
+        run_signature_preflight("admin-windows")
+        sign_windows_file(path)
+        return
+    if has_cert:
+        sign_windows_file(path)
+
+
+def _apple_notary_argv(artifact: Path) -> list[str]:
+    """Собирает аргументы notarytool без включения секретов в диагностику."""
+    argv = ["xcrun", "notarytool", "submit", str(artifact), "--wait"]
+    key_path = os.environ.get("APPLE_NOTARY_KEY_PATH", "").strip()
+    if key_path:
+        argv.extend(
+            [
+                "--key",
+                key_path,
+                "--key-id",
+                os.environ.get("APPLE_NOTARY_KEY_ID", ""),
+                "--issuer",
+                os.environ.get("APPLE_NOTARY_ISSUER_ID", ""),
+            ]
+        )
+        return argv
+    argv.extend(
+        [
+            "--apple-id",
+            os.environ.get("APPLE_ID", ""),
+            "--password",
+            os.environ.get("APPLE_APP_SPECIFIC_PASSWORD", ""),
+            "--team-id",
+            os.environ.get("APPLE_TEAM_ID", ""),
+        ]
+    )
+    return argv
+
+
+def sign_macos_app(app_dir: Path) -> None:
+    """Подписывает комплект .app сертификатом Developer ID и выполняет нотаризацию.
+
+    Аргументы:
+        app_dir: Каталог `Finance AI Admin.app`.
+
+    Вызывает:
+        RuntimeError: Если комплект отсутствует или одна из проверок Apple завершилась отказом.
+
+    Побочные эффекты:
+        Заменяет ad-hoc подпись, отправляет архив на нотаризацию и прикрепляет квитанцию.
+    """
+    if not app_dir.is_dir():
+        raise RuntimeError(f"Комплект macOS не найден: {app_dir.name}.")
+    identity = os.environ.get("APPLE_CODESIGN_IDENTITY", "").strip()
+    if not identity:
+        raise RuntimeError("Не задана переменная APPLE_CODESIGN_IDENTITY.")
+    _run_checked(
+        ["codesign", "--force", "--deep", "--options", "runtime", "--timestamp", "--sign", identity, str(app_dir)],
+        "Подпись codesign",
+    )
+    _run_checked(["codesign", "--verify", "--deep", "--strict", str(app_dir)], "Проверка codesign")
+    archive = app_dir.with_suffix(".zip")
+    _run_checked(["ditto", "-c", "-k", "--keepParent", str(app_dir), str(archive)], "Архивация для нотаризации")
+    try:
+        _run_checked(_apple_notary_argv(archive), "Нотаризация notarytool")
+        _run_checked(["xcrun", "stapler", "staple", str(app_dir)], "Прикрепление квитанции stapler")
+        _run_checked(["spctl", "--assess", "--type", "execute", str(app_dir)], "Проверка spctl")
+        _run_checked(["xcrun", "stapler", "validate", str(app_dir)], "Проверка stapler")
+    finally:
+        if archive.exists():
+            archive.unlink()
+
+
+def maybe_sign_macos_app(app_dir: Path) -> None:
+    """Выполняет доверенную подпись macOS либо сохраняет локальную ad-hoc подпись установщика.
+
+    Аргументы:
+        app_dir: Каталог приложения `.app`.
+
+    Вызывает:
+        RuntimeError: Если доверенный режим включён, а материалы издателя недоступны.
+    """
+    if trusted_signing_required():
+        run_signature_preflight("admin-macos")
+        sign_macos_app(app_dir)
+        return
+    identity = os.environ.get("APPLE_CODESIGN_IDENTITY", "").strip()
+    if identity and identity != "-":
+        sign_macos_app(app_dir)
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     """Создаёт CLI-парсер для вызова проверок и записи манифеста из shell-скриптов."""
     parser = argparse.ArgumentParser(description="Проверка комплекта клиента и запись manifest.json.")
-    parser.add_argument("command", choices=("verify", "manifest", "verify-and-manifest"))
-    parser.add_argument("--root", type=Path, required=True, help="Каталог комплекта.")
+    parser.add_argument(
+        "command",
+        choices=(
+            "verify",
+            "manifest",
+            "verify-and-manifest",
+            "preflight-windows",
+            "preflight-macos",
+            "sign-windows",
+            "sign-macos",
+        ),
+    )
+    parser.add_argument("--root", type=Path, help="Каталог комплекта.")
     parser.add_argument("--manifest", type=Path, help="Путь к manifest.json.")
     parser.add_argument("--rid", choices=SUPPORTED_RIDS, help="Целевой RID для метаданных.")
     parser.add_argument("--configuration", choices=SUPPORTED_CONFIGURATIONS, help="Конфигурация сборки.")
     parser.add_argument("--stage", choices=SUPPORTED_STAGES, help="Этап сборки.")
+    parser.add_argument("--path", type=Path, help="Файл или комплект для подписи.")
     return parser
 
 
@@ -464,20 +691,38 @@ def main(argv: list[str] | None = None) -> int:
     """Точка входа CLI для shell-скриптов сборки комплектов."""
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
-    if args.command in {"verify", "verify-and-manifest"}:
-        verify_bundle_contents(args.root)
-    if args.command in {"manifest", "verify-and-manifest"}:
-        manifest_path = args.manifest or (args.root / "manifest.json")
-        metadata = {
-            key: value
-            for key, value in (
-                ("rid", args.rid),
-                ("configuration", args.configuration),
-                ("stage", args.stage),
-            )
-            if value is not None
-        }
-        write_manifest(args.root, manifest_path, metadata=metadata or None)
+    if args.command in {"verify", "manifest", "verify-and-manifest"}:
+        if args.root is None:
+            parser.error("Для проверки комплекта требуется --root.")
+        if args.command in {"verify", "verify-and-manifest"}:
+            verify_bundle_contents(args.root)
+        if args.command in {"manifest", "verify-and-manifest"}:
+            manifest_path = args.manifest or (args.root / "manifest.json")
+            metadata = {
+                key: value
+                for key, value in (
+                    ("rid", args.rid),
+                    ("configuration", args.configuration),
+                    ("stage", args.stage),
+                )
+                if value is not None
+            }
+            write_manifest(args.root, manifest_path, metadata=metadata or None)
+        return 0
+    if args.command == "preflight-windows":
+        run_signature_preflight("admin-windows")
+        return 0
+    if args.command == "preflight-macos":
+        run_signature_preflight("admin-macos")
+        return 0
+    if args.path is None:
+        parser.error("Для подписи требуется --path.")
+    if args.command == "sign-windows":
+        maybe_sign_windows_file(args.path)
+        return 0
+    if args.command == "sign-macos":
+        maybe_sign_macos_app(args.path)
+        return 0
     return 0
 
 

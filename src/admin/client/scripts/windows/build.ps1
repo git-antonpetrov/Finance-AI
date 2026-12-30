@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$trustedSigning = @('1', 'true', 'yes', 'on') -contains ([string]$env:FINANCE_AI_REQUIRE_TRUSTED_SIGNING).Trim().ToLowerInvariant()
 $MakeNSIS = (Get-Command $MakeNSIS -CommandType Application | Select-Object -First 1).Source
 
 $PythonExe = (Get-Command $Python -CommandType Application | Select-Object -First 1).Source
@@ -24,6 +25,11 @@ $backendDir = Join-Path $stageBase 'backend'
 $frontendDir = Join-Path $stageBase 'frontend'
 $bundleDir = Join-Path $stageBase 'bundle'
 $installerDir = Join-Path $stageBase 'installer'
+
+if ($trustedSigning) {
+    & $PythonExe -X utf8 $packagingScript preflight-windows
+    if ($LASTEXITCODE -ne 0) { throw 'Trusted signing preflight failed' }
+}
 
 $backendArgs = @(
     $backendScript,
@@ -52,6 +58,13 @@ Copy-Item -LiteralPath $frontendExe -Destination (Join-Path $bundleDir 'Financia
 Copy-Item -LiteralPath $backendExe -Destination (Join-Path $bundleDir 'backend/FinancialAdmin.exe')
 Copy-Item -LiteralPath $processorDir -Destination (Join-Path $bundleDir 'backend/processor') -Recurse
 
+$bundleFrontendExe = Join-Path $bundleDir 'FinancialAdmin.exe'
+$bundleBackendExe = Join-Path $bundleDir 'backend/FinancialAdmin.exe'
+& $PythonExe -X utf8 $packagingScript sign-windows --path $bundleFrontendExe
+if ($LASTEXITCODE -ne 0) { throw 'Frontend Authenticode signing failed' }
+& $PythonExe -X utf8 $packagingScript sign-windows --path $bundleBackendExe
+if ($LASTEXITCODE -ne 0) { throw 'Backend Authenticode signing failed' }
+
 & $PythonExe -X utf8 $packagingScript verify-and-manifest --root $bundleDir --manifest (Join-Path $bundleDir 'manifest.json') --rid win-x64 --configuration $Configuration --stage bundle
 if ($LASTEXITCODE -ne 0) { throw 'Bundle verification failed' }
 
@@ -60,15 +73,20 @@ New-Item -ItemType Directory -Force -Path $installerDir | Out-Null
 
 $setupExe = Join-Path $installerDir 'FinancialAdmin-Setup-x64.exe'
 $iconPath = (Resolve-Path "$PSScriptRoot/../../frontend/desktop/Resources/Icons/icon.ico").Path
+$nsisDefines = @(
+    "/DFRONTEND_EXE=$bundleDir\FinancialAdmin.exe",
+    "/DBACKEND_EXE=$bundleDir\backend\FinancialAdmin.exe",
+    "/DPROCESSOR_DIR=$bundleDir\backend\processor",
+    "/DOUT_FILE=$setupExe",
+    "/DICON_PATH=$iconPath"
+)
+if ($trustedSigning) { $nsisDefines += '/DTRUSTED_SIGNING=1' }
 
-& $MakeNSIS /INPUTCHARSET UTF8 `
-    "/DFRONTEND_EXE=$bundleDir\FinancialAdmin.exe" `
-    "/DBACKEND_EXE=$bundleDir\backend\FinancialAdmin.exe" `
-    "/DPROCESSOR_DIR=$bundleDir\backend\processor" `
-    "/DOUT_FILE=$setupExe" `
-    "/DICON_PATH=$iconPath" `
-    "$PSScriptRoot/installer/installer.nsi"
+& $MakeNSIS /INPUTCHARSET UTF8 @nsisDefines "$PSScriptRoot/installer/installer.nsi"
 if ($LASTEXITCODE -ne 0) { throw 'NSIS failed' }
+
+& $PythonExe -X utf8 $packagingScript sign-windows --path $setupExe
+if ($LASTEXITCODE -ne 0) { throw 'Installer Authenticode signing failed' }
 
 & $PythonExe -X utf8 $packagingScript verify-and-manifest --root $installerDir --manifest (Join-Path $installerDir 'manifest.json') --rid win-x64 --configuration $Configuration --stage installer
 if ($LASTEXITCODE -ne 0) { throw 'Installer manifest failed' }

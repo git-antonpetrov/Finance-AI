@@ -1,3 +1,5 @@
+# Неподписанные диагностические комплекты. Секреты издателя сюда не передаются.
+# Доверенная подпись выпускается только вручную через sign-clients.yml.
 name: Admin client platform checks
 
 on:
@@ -5,6 +7,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  FINANCE_AI_REQUIRE_TRUSTED_SIGNING: "false"
 
 jobs:
   smoke:

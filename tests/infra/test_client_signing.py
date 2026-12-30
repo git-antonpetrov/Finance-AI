@@ -1,0 +1,353 @@
+"""Проверяет ручной workflow доверенной подписи клиентов и CLI проверки артефактов."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import ModuleType
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "sign-clients.yml"
+PLATFORM_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "client-platforms.yml"
+CI_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+VERIFY_SCRIPT = ROOT / "scripts" / "workstation" / "verify_client_signatures.py"
+SIGNING_TARGETS = (
+    "admin-windows",
+    "admin-macos",
+    "user-android",
+    "user-ios",
+    "user-maccatalyst",
+    "user-windows",
+)
+JOB_BY_TARGET = {
+    "admin-windows": "sign-admin-windows",
+    "admin-macos": "sign-admin-macos",
+    "user-android": "sign-user-android",
+    "user-ios": "sign-user-ios",
+    "user-maccatalyst": "sign-user-maccatalyst",
+    "user-windows": "sign-user-windows",
+}
+ANDROID_PIN = "ab" * 32
+TRUSTED_ANDROID_ENV = {
+    "FINANCE_AI_REQUIRE_TRUSTED_SIGNING": "true",
+    "ANDROID_KEYSTORE_PATH": "/tmp/release.keystore",
+    "ANDROID_KEY_ALIAS": "financeai-release",
+    "ANDROID_KEYSTORE_PASSWORD": "store-secret-value",
+    "ANDROID_KEY_PASSWORD": "key-secret-value",
+    "ANDROID_EXPECTED_CERT_SHA256": ANDROID_PIN,
+}
+TRUSTED_APPLE_ENV = {
+    "FINANCE_AI_REQUIRE_TRUSTED_SIGNING": "true",
+    "APPLE_CERTIFICATE_PATH": "/tmp/apple.p12",
+    "APPLE_CERTIFICATE_PASSWORD": "apple-secret-value",
+    "APPLE_PROVISIONING_PROFILE_PATH": "/tmp/profile.provisionprofile",
+    "APPLE_CODESIGN_IDENTITY": "Developer ID Application: Finance AI LLC (TEAMID12)",
+    "APPLE_NOTARY_KEY_PATH": "/tmp/notary.p8",
+    "APPLE_NOTARY_KEY_ID": "ABC123KEY",
+    "APPLE_NOTARY_ISSUER_ID": "11111111-2222-3333-4444-555555555555",
+}
+TRUSTED_WINDOWS_ENV = {
+    "FINANCE_AI_REQUIRE_TRUSTED_SIGNING": "true",
+    "WINDOWS_SIGNING_PFX_PATH": "/tmp/authenticode.pfx",
+    "WINDOWS_SIGNING_PFX_PASSWORD": "windows-secret-value",
+    "WINDOWS_TIMESTAMP_URL": "https://timestamp.digicert.com",
+    "WINDOWS_SIGNING_CERT_SUBJECT": "CN=Finance AI LLC",
+    "WINDOWS_SIGNING_CERT_ISSUER": "CN=Trusted Publisher CA",
+}
+
+
+def _load_module(module_name: str, path: Path) -> ModuleType:
+    """Загружает CLI проверки подписей без установки пакета."""
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+verify = _load_module("verify_client_signatures", VERIFY_SCRIPT)
+
+
+def _load_workflow(path: Path) -> dict[str, Any]:
+    """Читает GitHub workflow как словарь."""
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def _jobs(workflow: dict[str, Any]) -> dict[str, Any]:
+    """Возвращает словарь заданий workflow."""
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    return jobs
+
+
+def _steps(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Возвращает шаги задания."""
+    steps = job.get("steps", [])
+    assert isinstance(steps, list)
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def _run_commands(job: dict[str, Any]) -> str:
+    """Собирает shell-команды задания."""
+    commands: list[str] = []
+    for step in _steps(job):
+        run = step.get("run")
+        if isinstance(run, str):
+            commands.append(run)
+    return "\n".join(commands)
+
+
+def _completed(argv: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    """Создаёт синтетический результат внешней команды проверки."""
+    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+def test_sign_clients_workflow_is_manual_and_fail_closed() -> None:
+    """Проверяет workflow_dispatch, минимальные права, preflight и очистку секретов."""
+    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = _load_workflow(WORKFLOW_PATH)
+    trigger = workflow.get("on", workflow.get(True))
+    assert isinstance(trigger, dict)
+    assert set(trigger) == {"workflow_dispatch"}
+    assert "pull_request" not in trigger
+    assert "\npull_request:" not in raw
+    assert workflow["permissions"] == {"contents": "read"}
+    inputs = trigger["workflow_dispatch"]["inputs"]["target"]["options"]
+    assert inputs == [*SIGNING_TARGETS, "all"]
+
+    jobs = _jobs(workflow)
+    assert "preflight" in jobs
+    preflight_commands = _run_commands(jobs["preflight"])
+    assert "verify_client_signatures.py preflight" in preflight_commands
+    assert "--trusted" in preflight_commands
+
+    for target, job_name in JOB_BY_TARGET.items():
+        assert job_name in jobs
+        job = jobs[job_name]
+        assert job.get("needs") == "preflight" or job.get("needs") == ["preflight"]
+        condition = str(job.get("if", ""))
+        assert target in condition
+        assert "all" in condition
+        assert job.get("continue-on-error") not in {True, "true"}
+        commands = _run_commands(job)
+        assert "verify_client_signatures.py preflight" in commands
+        preflight_at = commands.index("verify_client_signatures.py preflight")
+        build_markers = ("dotnet publish", "build.ps1", "build.sh", "dotnet build")
+        build_positions = [commands.index(marker) for marker in build_markers if marker in commands]
+        assert build_positions, job_name
+        assert preflight_at < min(build_positions)
+        cleanup_steps = [step for step in _steps(job) if str(step.get("if", "")).replace(" ", "") == "always()"]
+        assert cleanup_steps, job_name
+        assert any("signing" in str(step.get("run", "")).lower() or "remove-item" in str(step.get("run", "")).lower()
+                   or "rm -rf" in str(step.get("run", "")) for step in cleanup_steps)
+        for step in _steps(job):
+            name = str(step.get("name", "")).lower()
+            if any(token in name for token in ("sign", "verify", "preflight", "notar")):
+                assert step.get("continue-on-error") not in {True, "true"}
+        lowered = yaml.safe_dump(job, sort_keys=False).lower()
+        assert "echo $" not in lowered
+        assert "printenv" not in lowered
+
+
+def test_unsigned_ci_and_platform_workflows_keep_zero_publisher_secrets() -> None:
+    """Проверяет, что PR CI и платформенный smoke не получают секреты издателя."""
+    ci_raw = CI_PATH.read_text(encoding="utf-8")
+    platform_raw = PLATFORM_WORKFLOW_PATH.read_text(encoding="utf-8")
+    for secret_name in (
+        "ANDROID_RELEASE_KEYSTORE_BASE64",
+        "APPLE_CERTIFICATE_BASE64",
+        "WINDOWS_SIGNING_PFX_BASE64",
+        "WINDOWS_SIGNING_PFX_PASSWORD",
+    ):
+        assert secret_name not in ci_raw
+        assert secret_name not in platform_raw
+    platform = _load_workflow(PLATFORM_WORKFLOW_PATH)
+    trigger = platform.get("on", platform.get(True))
+    assert trigger == "workflow_dispatch" or (isinstance(trigger, dict) and set(trigger) == {"workflow_dispatch"})
+    assert platform["permissions"] == {"contents": "read"}
+    assert "secrets." not in platform_raw
+
+
+def test_preflight_allows_unsigned_local_builds() -> None:
+    """Проверяет, что без доверенного режима пустая среда не блокирует локальную сборку."""
+    verify.preflight("all", {}, trusted=False)
+
+
+@pytest.mark.parametrize(
+    ("target", "environ"),
+    [
+        ("user-android", {"FINANCE_AI_REQUIRE_TRUSTED_SIGNING": "true"}),
+        ("admin-macos", {"FINANCE_AI_REQUIRE_TRUSTED_SIGNING": "true"}),
+        ("admin-windows", {"FINANCE_AI_REQUIRE_TRUSTED_SIGNING": "true"}),
+        (
+            "user-android",
+            {
+                **TRUSTED_ANDROID_ENV,
+                "ANDROID_KEY_ALIAS": "androiddebugkey",
+            },
+        ),
+        (
+            "user-android",
+            {
+                **TRUSTED_ANDROID_ENV,
+                "ANDROID_KEYSTORE_PATH": "/tmp/debug.keystore",
+            },
+        ),
+        (
+            "admin-windows",
+            {
+                **TRUSTED_WINDOWS_ENV,
+                "WINDOWS_SIGNING_CERT_SUBJECT": "CN=Self-Signed Test",
+                "WINDOWS_SIGNING_CERT_ISSUER": "CN=Self-Signed Test",
+            },
+        ),
+        (
+            "admin-macos",
+            {
+                **TRUSTED_APPLE_ENV,
+                "APPLE_CODESIGN_IDENTITY": "-",
+            },
+        ),
+        (
+            "user-windows",
+            {
+                **TRUSTED_WINDOWS_ENV,
+                "WINDOWS_SIGNING_PFX_PASSWORD": "placeholder",
+            },
+        ),
+    ],
+)
+def test_preflight_fail_closed_on_missing_placeholder_or_debug_material(
+    target: str,
+    environ: dict[str, str],
+) -> None:
+    """Проверяет отказ preflight при пустых, шаблонных и отладочных материалах."""
+    with pytest.raises(verify.SigningError):
+        verify.preflight(target, environ, trusted=True)
+
+
+def test_preflight_accepts_complete_trusted_environment() -> None:
+    """Проверяет успешный preflight для полной доверенной среды всех целей."""
+    environ = {**TRUSTED_ANDROID_ENV, **TRUSTED_APPLE_ENV, **TRUSTED_WINDOWS_ENV}
+    verify.preflight("all", environ, trusted=True)
+
+
+def test_android_fingerprint_continuity_match_and_mismatch(tmp_path: Path) -> None:
+    """Проверяет совпадение и отказ закреплённого SHA-256 сертификата Android."""
+    artifact = tmp_path / "client.apk"
+    artifact.write_bytes(b"apk")
+    digest = ":".join(ANDROID_PIN[index : index + 2] for index in range(0, 64, 2))
+
+    def matching_runner(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        return _completed(list(argv), stdout=f"Signer #1 certificate SHA-256 digest: {digest}\n")
+
+    assert verify.verify_android_artifact(artifact, ANDROID_PIN, runner=matching_runner) == ANDROID_PIN
+
+    def mismatch_runner(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        other = "cd" * 32
+        return _completed(list(argv), stdout=f"SHA-256 digest: {other}\n")
+
+    with pytest.raises(verify.SigningError, match="не совпадает"):
+        verify.verify_android_artifact(artifact, ANDROID_PIN, runner=mismatch_runner)
+
+
+def test_windows_authenticode_requires_rfc3161_timestamp(tmp_path: Path) -> None:
+    """Проверяет Authenticode verify и обязательную метку времени RFC 3161."""
+    artifact = tmp_path / "FinancialAdmin.exe"
+    artifact.write_bytes(b"exe")
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        command = list(argv)
+        seen.append(command)
+        return _completed(command, stdout="Successfully verified\nThe signature is timestamped: 2026-12-31\n")
+
+    verify.verify_windows_artifact(artifact, runner=runner)
+    assert seen[0][1:5] == ["verify", "/pa", "/all", "/v"]
+
+    def missing_timestamp(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        return _completed(list(argv), stdout="Successfully verified\n")
+
+    with pytest.raises(verify.SigningError, match="RFC 3161"):
+        verify.verify_windows_artifact(artifact, runner=missing_timestamp)
+
+
+def test_apple_verification_runs_codesign_spctl_and_stapler(tmp_path: Path) -> None:
+    """Проверяет обязательные команды codesign, spctl и stapler для Apple-артефакта."""
+    artifact = tmp_path / "Finance AI Admin.app"
+    artifact.mkdir()
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        command = list(argv)
+        seen.append(command)
+        return _completed(command)
+
+    verify.verify_apple_artifact(artifact, runner=runner)
+    flattened = [" ".join(command) for command in seen]
+    assert any(command[:4] == ["codesign", "--verify", "--deep", "--strict"] for command in seen)
+    assert any(command[0] == "spctl" for command in seen)
+    assert any(command[:3] == ["xcrun", "stapler", "validate"] for command in seen)
+    assert flattened
+
+    def failing_codesign(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        command = list(argv)
+        code = 1 if command[0] == "codesign" else 0
+        return _completed(command, returncode=code)
+
+    with pytest.raises(verify.SigningError, match="codesign"):
+        verify.verify_apple_artifact(artifact, runner=failing_codesign)
+
+
+def test_release_manifest_generation_and_verification(tmp_path: Path) -> None:
+    """Проверяет запись SHA-256 манифеста и отказ при подмене файла."""
+    root = tmp_path / "release"
+    root.mkdir()
+    payload = root / "client.bin"
+    payload.write_bytes(b"release-bytes")
+    manifest_path = root / "release-manifest.json"
+    written = verify.write_release_manifest(root, manifest_path)
+    assert written["files"]["client.bin"] == verify.sha256_file(payload)
+    verify.verify_release_manifest(root, manifest_path)
+
+    payload.write_bytes(b"tampered")
+    with pytest.raises(verify.SigningError, match="не совпадает"):
+        verify.verify_release_manifest(root, manifest_path)
+
+
+def test_cli_preflight_and_manifest_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет CLI preflight и verify-manifest без живых сертификатов издателя."""
+    for key, value in TRUSTED_WINDOWS_ENV.items():
+        monkeypatch.setenv(key, value)
+    assert verify.main(["preflight", "--target", "admin-windows", "--trusted"]) == 0
+
+    root = tmp_path / "bundle"
+    root.mkdir()
+    (root / "setup.bin").write_bytes(b"setup")
+    manifest = root / "manifest.json"
+    assert verify.main(["verify-manifest", "--root", str(root), "--manifest", str(manifest), "--write"]) == 0
+    loaded = json.loads(manifest.read_text(encoding="utf-8"))
+    assert loaded["algorithm"] == "sha256"
+
+
+def test_preflight_errors_do_not_include_secret_values() -> None:
+    """Проверяет, что отказ preflight не возвращает значения паролей."""
+    environ = {
+        **TRUSTED_ANDROID_ENV,
+        "ANDROID_KEY_ALIAS": "androiddebugkey",
+    }
+    with pytest.raises(verify.SigningError) as exc_info:
+        verify.preflight("user-android", environ, trusted=True)
+    message = str(exc_info.value)
+    assert "store-secret-value" not in message
+    assert "key-secret-value" not in message
