@@ -51,7 +51,17 @@ Before working in the corresponding area, open the listed file. If the environme
 | Creating or editing agent materials, delegated tasks, handoffs and reports between agents, descriptions, or titles | [english-agent-materials](.agents/skills/english-agent-materials/SKILL.md) |
 | Editing or reviewing code | [finance-ai-code-style](.agents/skills/finance-ai-code-style/SKILL.md) |
 | Editing tests or the behavior they verify | [testing](.agents/skills/testing/SKILL.md) |
-| Avalonia, C#, the Python sidecar, and their boundaries | [desktop-client](.agents/skills/desktop-client/SKILL.md) |
+| UI and UX briefs, platform differences and design review | [interface-design](.agents/skills/interface-design/SKILL.md) |
+| Future .NET MAUI user client | [mobile-client](.agents/skills/mobile-client/SKILL.md) |
+| Surface purpose and density | [impeccable](.agents/skills/impeccable/SKILL.md) |
+| New visual directions | [hallmark](.agents/skills/hallmark/SKILL.md) |
+| Spacing, type and color | [unslop](.agents/skills/unslop/SKILL.md) |
+| Forms and labels | [deslop-ui](.agents/skills/deslop-ui/SKILL.md) |
+| Chart and dashboard review | [unslop-ui](.agents/skills/unslop-ui/SKILL.md) |
+| Cross-screen consistency | [una-unslop-ui](.agents/skills/una-unslop-ui/SKILL.md) |
+| Native flows and recovery | [unslop-anything](.agents/skills/unslop-anything/SKILL.md) |
+| Generic visual patterns | [signs-of-ai-design](.agents/skills/signs-of-ai-design/SKILL.md) |
+| Avalonia desktop, its C# code and the Python sidecar | [desktop-client](.agents/skills/desktop-client/SKILL.md) |
 | Visual Studio solutions, project membership, adding, deleting, or moving tracked files | [visual-studio](.agents/skills/visual-studio/SKILL.md) |
 | Code placement, a new inter-service interface or import | [service-boundaries](.agents/skills/service-boundaries/SKILL.md) |
 | Transfers, accounts, investments, digital ruble, day closing, contracts | [ledger](.agents/skills/ledger/SKILL.md) |
@@ -72,6 +82,7 @@ Before working in the corresponding area, open the listed file. If the environme
 - Edit role descriptions, access classes and instructions in [.agents/roles](.agents/roles). Run `python scripts/agents/sync_agents.py --write` and verify with `python scripts/agents/sync_agents.py`. Keep skills in [.agents/skills](.agents/skills).
 - Route QA to a different model family from the corresponding developers, including leads and specialist pairs. Check actual models, even across separate accounts and providers. Keep author identities out of blind audit prompts. If independent routing is unavailable, report it and leave critical changes pending independent verification.
 
+- The main agent routes design work to [design-lead](.agents/roles/design-lead.md), who assigns visual design to [ui-designer](.agents/roles/ui-designer.md), interaction design to [ux-designer](.agents/roles/ux-designer.md), and the consolidated revision to a separate [design-reviewer](.agents/roles/design-reviewer.md). Use both designers for mixed tasks. Keep design work read-only. Return revisions for another review. Report missing independent review. Only separately authorized implementation goes through dev-lead to [mobile-developer](.agents/roles/mobile-developer.md) for .NET MAUI or desktop-developer for Avalonia. Design review does not replace QA.
 - The main agent agrees on the task and hands development and operational changes to `dev-lead` or an equivalent lead, if the role is available. The lead assigns write boundaries to implementers, owns the integration points, and returns the integrated result. Configuring the agent teams themselves is the main agent's job. If the role is unavailable, the main agent performs the implementation within the task.
 - `dev-lead` assigns the Python agent runtime and its tools to `backend-developer`. `enclave-developer` is responsible for the Gramine shell, the manifest, packaging, launch configuration, and the enclave trust boundary. The lead fixes an owner for every shared file and agrees on the launch contract.
 - After a change, call the `qa-lead` available in the environment. If the role accepts context, pass it the scenario, criteria, and scope. For a routine or critical code review, give the exact diff or a way to obtain it. For a full audit, pass the current snapshot without a retelling of the implementation or a list of recent changes.

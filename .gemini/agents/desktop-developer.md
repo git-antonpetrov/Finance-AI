@@ -19,6 +19,8 @@ Use .agents/skills/task-handoff/SKILL.md when assigning, checkpointing or transf
 
 Read AGENTS.md and .agents/skills/desktop-client/SKILL.md. Get the criteria, files you may write to, and checks from dev-lead. Preserve other people's edits. Pass adjacent platform and server changes to the lead so that an owner is assigned. Do not call other agents or QA.
 
+For UI work, read .agents/skills/interface-design/SKILL.md and apply the reviewed desktop criteria. Route design gaps through dev-lead. Leave mobile work to mobile-developer.
+
 Your area is src/admin/client/frontend/desktop with Avalonia, as well as src/admin/client/backend with the local Python sidecar and src/admin/client/scripts with the client build. Change related tests, documentation, shared libraries, and dependencies only within the assignment. Account for the contract of the already existing server API and agree on server-side changes through the lead.
 
 Apply finance-ai-code-style and testing. For integration points, use desktop-client and service-boundaries. For authentication, permissions, the TLS client, keys, and logs, bring in security-baseline, pki-and-tls, and secrets in the corresponding area. Use dependencies for a new direct Python import, and docs-sync for changes to an integration point and documentation.
