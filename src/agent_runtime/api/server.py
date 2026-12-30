@@ -29,7 +29,7 @@ from ..jobs.events import ProviderSignal, publish
 from ..jobs.proactive import DelegatedDispatch
 from ..jobs.scheduler import Scheduler
 from ..jobs.queue import DispatchReconciliationPending, JobError, Jobs
-from ..jobs.dialog_history import DialogHistoryStore, DialogNotFound
+from ..jobs.dialog_history import HistoryError
 from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyEngine, PrivacyError, PrivacyKeyError, PrivacyPrincipal, PrivacyScope, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
@@ -81,66 +81,38 @@ class StateRequest(BaseModel):
         raise NotImplementedError
 
 
-class DialogList(StateRequest):
-    """Задаёт bounded страницу диалогов владельца."""
+class HistoryPage(BaseModel):
+    """Принимает обязательные границы страницы без неявных преобразований."""
 
-    limit: int = Field(default=50, ge=1, le=50)
-    cursor: str | None = None
-
-    def execute(self, path: str, owner: str) -> dict:
-        """Возвращает список диалогов только после schema 5."""
-        with closing(postgres.open_postgres(path)) as db:
-            if not db.dialog_history_available:
-                raise JobError(404, "disabled")
-            return DialogHistoryStore(db, postgres.resolve_state_cipher(path), owner).list_dialogs(limit=self.limit, cursor=self.cursor)
+    model_config = ConfigDict(extra="forbid", strict=True)
+    limit: int = Field(ge=1, le=50)
+    cursor: str | None = Field(max_length=512, pattern=r"^[A-Za-z0-9_-]+$")
 
 
-class DialogHistory(StateRequest):
-    """Задаёт bounded страницу расшифрованной истории одного диалога."""
+class AnalyticsList(HistoryPage):
+    """Проверяет фильтры по валюте и времени формирования отчёта."""
 
-    thread_id: str = Field(min_length=1, max_length=128)
-    limit: int = Field(default=50, ge=1, le=50)
-    cursor: str | None = None
-
-    def execute(self, path: str, owner: str) -> dict:
-        """Возвращает историю с owner-scoped проверкой в SQL."""
-        with closing(postgres.open_postgres(path)) as db:
-            if not db.dialog_history_available:
-                raise JobError(404, "disabled")
-            return DialogHistoryStore(db, postgres.resolve_state_cipher(path), owner).history(self.thread_id, limit=self.limit, cursor=self.cursor)
+    from_at: str | None = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
+    to_at: str | None = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
+    currency: str | None = Field(pattern=r"^[A-Z]{3}$")
 
 
-class AnalyticsList(StateRequest):
-    """Задаёт bounded страницу структурированных аналитических отчётов."""
-
-    limit: int = Field(default=50, ge=1, le=50)
-    cursor: str | None = None
-    from_at: str | None = None
-    to_at: str | None = None
-    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
-
-    def execute(self, path: str, owner: str) -> dict:
-        """Возвращает только сохранённые отчёты, без текстового парсинга."""
-        with closing(postgres.open_postgres(path)) as db:
-            if not db.dialog_history_available:
-                raise JobError(404, "disabled")
-            return DialogHistoryStore(db, postgres.resolve_state_cipher(path), owner).analytics(
-                limit=self.limit, cursor=self.cursor, from_at=self.from_at, to_at=self.to_at, currency=self.currency,
-            )
-
-
-class UnresolvedDecisions(StateRequest):
-    """Читает durable записи решений, требующих сверки."""
-
-    limit: int = Field(default=50, ge=1, le=50)
-    cursor: str | None = None
-
-    def execute(self, path: str, owner: str) -> dict:
-        """Возвращает нерешённые решения владельца без раскрытия чужих записей."""
-        with closing(postgres.open_postgres(path)) as db:
-            if not db.dialog_history_available:
-                raise JobError(404, "disabled")
-            return DialogHistoryStore(db, postgres.resolve_state_cipher(path), owner).unresolved_decisions(limit=self.limit, cursor=self.cursor)
+async def _history_page(request: Request, scope: str, route: str, thread: str | None = None) -> dict:
+    """Проверяет подпись исходного тела до разбора параметров чтения."""
+    user, body = await _authorize(request, scope, payload=True)
+    try:
+        model = AnalyticsList if route == "analytics" else HistoryPage
+        params = model.model_validate(_parse(body))
+        if isinstance(params, AnalyticsList):
+            start = datetime.fromisoformat(params.from_at) if params.from_at else None
+            end = datetime.fromisoformat(params.to_at) if params.to_at else None
+            if start and end and start >= end:
+                raise ValueError
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "invalid_request") from None
+    return await asyncio.to_thread(
+        request.app.state.jobs.history_page, user.client_id, route, thread=thread, **params.model_dump(),
+    )
 
 
 class IngestEvent(StateRequest, ProviderSignal):
@@ -682,15 +654,11 @@ def _create_app(
     app.state.worker = worker
     app.state.delegated_executor = delegated_executor
 
+    @app.exception_handler(HistoryError)
     @app.exception_handler(JobError)
     async def job_error(request: Request, error: JobError) -> JSONResponse:
         """Возвращает согласованный код без внутренних деталей."""
         return JSONResponse({"detail": error.code}, status_code=error.status_code)
-
-    @app.exception_handler(DialogNotFound)
-    async def dialog_not_found(request: Request, error: DialogNotFound) -> JSONResponse:
-        """Скрывает наличие чужих или отсутствующих диалогов."""
-        return JSONResponse({"detail": "not_found"}, status_code=404)
 
     @app.exception_handler(PrivacyError)
     async def privacy_error(request: Request, error: PrivacyError) -> JSONResponse:
@@ -764,24 +732,27 @@ def _create_app(
         return await asyncio.to_thread(request.app.state.jobs.cancel, user.client_id, str(task_id))
 
     app.post("/v1/events/ingest")(_state_endpoint("events:ingest", IngestEvent))
-    app.post("/v1/dialogs/list")(_state_endpoint("dialogs:read", DialogList))
 
-    @app.post("/v1/dialogs/{thread_id}/history")
-    async def read_dialog_history(request: Request, thread_id: str) -> dict:
-        """Читает историю по идентификатору пути и подписанным параметрам страницы."""
-        user, body = await _authorize(request, "dialogs:read", payload=True)
-        try:
-            params = _parse(body)
-            if not isinstance(params, dict):
-                raise ValueError
-            params["thread_id"] = thread_id
-            model = DialogHistory.model_validate(params)
-        except (ValueError, RecursionError):
-            raise HTTPException(422, "invalid_request") from None
-        return await asyncio.to_thread(model.execute, request.app.state.verifier.path, user.client_id)
+    @app.post("/v1/dialogs/list")
+    async def list_dialogs(request: Request) -> dict:
+        """Возвращает диалоги текущего владельца."""
+        return await _history_page(request, "dialogs:read", "dialogs")
 
-    app.post("/v1/analytics/list")(_state_endpoint("analytics:read", AnalyticsList))
-    app.post("/v1/decisions/unresolved")(_state_endpoint("decisions:read", UnresolvedDecisions))
+    @app.post("/v1/dialogs/{thread_id:uuid}/history")
+    async def read_dialog_history(request: Request, thread_id: UUID) -> dict:
+        """Возвращает сообщения выбранного диалога."""
+        return await _history_page(request, "history:read", "history", str(thread_id))
+
+    @app.post("/v1/analytics/list")
+    async def list_analytics(request: Request) -> dict:
+        """Возвращает сохранённые карточки аналитики."""
+        return await _history_page(request, "analytics:read", "analytics")
+
+    @app.post("/v1/decisions/unresolved")
+    async def list_unresolved(request: Request) -> dict:
+        """Возвращает решения, ожидающие выбора или сверки."""
+        return await _history_page(request, "decisions:read", "unresolved")
+
     app.post("/v1/schedules/list")(_state_endpoint("schedules:read", ListSchedules))
     app.post("/v1/schedules/cancel")(_state_endpoint("schedules:cancel", CancelSchedule))
     app.post("/v1/authority/grants")(_state_endpoint("authority:grant", IssueGrant))

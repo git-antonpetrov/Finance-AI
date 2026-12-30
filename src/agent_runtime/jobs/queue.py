@@ -25,7 +25,8 @@ from . import proactive, worker
 from .proactive import DelegatedDispatch
 from .scheduler import Scheduler
 from ..privacy import sanitize_log_text
-from ..privacy.errors import PrivacyStorageError
+from ..privacy.detector import PrivacyDetector
+from ..privacy.errors import PrivacyAuthSecretInputError, PrivacyStorageError
 from ..storage import postgres
 from ..storage.activity import Activity
 from ..storage.entitlements import ClaimedJobContext, Consultation, finalize_consultation
@@ -220,6 +221,8 @@ class Jobs:
                 (task_id, dedup_key),
             ).fetchone()
             if row is not None:
+                if self._db.dialog_history_available:
+                    DialogHistoryStore(self._db, self._state_cipher, row["client_id"]).reconcile(task_id)
                 Activity(self._db, self._state_cipher, row["client_id"]).terminal(
                     task_id, "interrupted", "reconciliation_required"
                 )
@@ -347,6 +350,15 @@ class Jobs:
         aad = phase + row["owner"] + row["request_id"] + _json([row["thread_id"], row["task_id"]])
         return self._cipher.decrypt(encrypted[:12], encrypted[12:], aad)
 
+    def history_page(self, client_id: str, route: str, **params: Any) -> dict:
+        """Читает страницу на отдельном соединении с единым срезом журнала."""
+        with closing(postgres.open_postgres(self._path)) as db, db:
+            if not db.dialog_history_available:
+                raise JobError(404, "disabled")
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            store = DialogHistoryStore(db, self._state_cipher, client_id)
+            return store.page(route, self._digest("owner", client_id), **params)
+
     def create(self, client_id: str, request_id: str) -> dict[str, str]:
         """Создаёт диалог или возвращает существующий по ключу повтора клиента."""
         request = self._digest("request", client_id, request_id)
@@ -386,6 +398,8 @@ class Jobs:
         if approved is None:
             if not message or not message.strip() or operation_id is not None or draft_hash is not None:
                 raise JobError(422, "invalid_request")
+            if PrivacyDetector().detect_auth_secrets(message):
+                raise PrivacyAuthSecretInputError()
         elif not isinstance(approved, bool) or message is not None or not (operation_id or draft_hash):
             raise JobError(422, "invalid_request")
         owner = self._digest("owner", client_id)
@@ -424,22 +438,10 @@ class Jobs:
                 (task_id, thread_id, owner, request, fingerprint, payload),
             )
             if db.dialog_history_available:
-                DialogHistoryStore(db, self._state_cipher, client_id).append_submission(
-                    thread_id, task_id, request,
-                    {"message": message, "approved": approved, "operation_id": operation_id, "draft_hash": draft_hash},
-                )
+                history = DialogHistoryStore(db, self._state_cipher, client_id)
                 if approved is not None:
-                    decision_id = request.hex()
-                    decision_payload = self._state_cipher.encrypt_bytes(
-                        _json({"operation_id": operation_id, "draft_hash": draft_hash, "approved": approved, "task_id": task_id}),
-                        table="unresolved_decisions", row_key=decision_id, client_id=client_id,
-                    )
-                    db.execute(
-                        """INSERT INTO operations.unresolved_decisions
-                           (client_id, decision_id, thread_id, payload)
-                           VALUES (%s,%s,%s,%s) ON CONFLICT (client_id, decision_id) DO NOTHING""",
-                        (client_id, decision_id, thread_id, decision_payload),
-                    )
+                    history.submit_decision(thread_id, params, request_id, task_id)
+                history.append(thread_id, task_id, request, "submission", params)
             if db.core_available:
                 sched_payload = self._state_cipher.encrypt_bytes(
                     _json({"thread_id": thread_id, "task_id": task_id, "request_digest": request.hex()}),
@@ -498,6 +500,8 @@ class Jobs:
                     (client_id, task_id),
                 )
                 if updated.rowcount == 1:
+                    if db.dialog_history_available:
+                        DialogHistoryStore(db, self._state_cipher, client_id).reconcile(task_id)
                     Activity(db, self._state_cipher, client_id).terminal(task_id, "cancelled", None)
             return self.get(client_id, task_id)
 
@@ -600,6 +604,8 @@ class Jobs:
                     Activity(self._db, self._state_cipher, job_context.owner).terminal(
                         job_context.task_id, "interrupted", "lease_expired"
                     )
+                    if self._db.dialog_history_available:
+                        DialogHistoryStore(self._db, self._state_cipher, job_context.owner).reconcile(row["task_id"])
                     self._total.record("interrupted", duration)
                     return False
                 updated = self._db.execute(
@@ -610,15 +616,10 @@ class Jobs:
                 if updated.rowcount != 1:
                     return False
                 if self._db.dialog_history_available:
-                    DialogHistoryStore(self._db, self._state_cipher, job_context.owner).append_result(
-                        row["thread_id"], row["task_id"], row["request_id"],
-                        parsed_payload if isinstance(parsed_payload, dict) else {"status": status, "error": safe_error},
-                    )
-                    if row["request_id"] is not None and parsed_payload is not None and status in ("succeeded", "failed"):
-                        self._db.execute(
-                            "UPDATE operations.unresolved_decisions SET status='resolved' WHERE client_id=%s AND decision_id=%s",
-                            (job_context.owner, row["request_id"].hex()),
-                        )
+                    history = DialogHistoryStore(self._db, self._state_cipher, job_context.owner)
+                    history.reconcile(row["task_id"])
+                    if isinstance(parsed_payload, dict) and parsed_payload.get("message"):
+                        history.append(row["thread_id"], row["task_id"], row["request_id"], "result", parsed_payload)
                 has_reservation = (
                     self._db.entitlements_available
                     and self._db.execute(

@@ -83,7 +83,6 @@ from ..knowledge.routing import (
 )
 from . import tool_loop
 from .coordination import Coordinator, PlanLimit, stopped
-from ..analytics.cards import normalize_card
 from .instructions import EXTERNAL_INSTRUCTION, SANDBOX_INSTRUCTION, SUPERVISOR_INSTRUCTION
 from .planning import JOB_DEADLINE, Plan, remaining_time
 
@@ -1380,8 +1379,7 @@ def _analytics_payload(outcome: AnalyticsResult) -> dict[str, Any]:
         "status": outcome["status"],
         "route": "analytics",
         "message": outcome["message"],
-        "analytics_data": normalize_card(outcome.get("analytics_data"), source="analytics")
-        if outcome.get("analytics_data") is not None else None,
+        "analytics_data": outcome.get("analytics_data"),
     }
 
 

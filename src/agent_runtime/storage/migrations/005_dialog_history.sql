@@ -1,3 +1,6 @@
+ALTER TABLE conversations.job_threads ADD COLUMN created_at TIMESTAMPTZ;
+ALTER TABLE conversations.job_threads ALTER COLUMN created_at SET DEFAULT clock_timestamp();
+
 CREATE TABLE conversations.dialog_history (
     message_id TEXT NOT NULL UNIQUE,
     sequence_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

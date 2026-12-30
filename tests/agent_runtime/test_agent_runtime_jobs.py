@@ -113,7 +113,7 @@ def test_jobs_shutdown_recovery_and_limits(tmp_path: Path) -> None:
         cancelled = jobs.cancel("client", queued)
         assert cancelled["status"] == "cancelled"
         assert jobs.cancel("client", queued) == cancelled
-        decision = jobs.submit("client", "decision", second, approved=False, operation_id="op")["task_id"]
+        decision = jobs.submit("client", "decision", second, message="after restart")["task_id"]
     with _running(path, enabled=False) as jobs:
         assert jobs.healthy()
         assert jobs.metrics()["authorized_api"] is False
@@ -135,7 +135,7 @@ def test_jobs_shutdown_recovery_and_limits(tmp_path: Path) -> None:
         assert interrupted["error"] == "reconciliation_required"
         assert jobs.submit("client", "run", first, message="wait") == interrupted
         data = _wait(jobs, decision, "succeeded")["result"]["data"]
-        assert data["client_id"] == "client" and data["approved"] is False and data["operation_id"] == "op"
+        assert data["client_id"] == "client" and data["message"] == "after restart"
 
 
 def test_jobs_reject_modified_payload(tmp_path: Path) -> None:
