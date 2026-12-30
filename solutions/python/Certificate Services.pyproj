@@ -40,6 +40,9 @@
     <Compile Include="..\..\src\pki\issue_admin_device.py">
       <Link>issue_admin_device.py</Link>
     </Compile>
+    <Compile Include="..\..\src\pki\issue_user_device.py">
+      <Link>issue_user_device.py</Link>
+    </Compile>
     <Compile Include="..\..\src\pki\renew_admin_device.py">
       <Link>renew_admin_device.py</Link>
     </Compile>

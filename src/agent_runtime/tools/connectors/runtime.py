@@ -19,7 +19,7 @@ from src.common.wire.connector import (
 
 from . import reconciliation, selection
 from .gateway import ExternalDenied, ExternalGateway, ExternalUncertain
-from ...agents.supervisor.policy import EvidenceSource, Operation, PolicyEngine
+from ...agents.supervisor.policy import Capability, EvidenceSource, Operation, PolicyEngine
 from ...privacy import TOKEN_REGEX, PrivacyEngine, PrivacyError, PrivacyPrincipal, PrivacyScope, TrustZone
 from ...privacy.models import SAFE_PLACEHOLDERS, EntityCategory
 from ...privacy.policies import permits_tool_token
@@ -71,6 +71,21 @@ class DelegatedCall:
     operation: Operation
     tool: ExternalToolV2
     sequence_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class _EvidenceSnapshot:
+    """Предоставляет политике локальный ответ только для исходной части операции."""
+
+    owner: str
+    operation: Operation
+    capability: Capability | None
+
+    def lookup(self, owner: str, operation: Operation, index: int) -> Capability | None:
+        """Запрещает повторное использование ответа в другом контексте."""
+        if owner != self.owner or operation != self.operation or index != 0:
+            return None
+        return self.capability
 
 
 ProofIssuer = Callable[[DriverRequestV2, Grant], DelegationProof]
@@ -435,6 +450,23 @@ class DynamicRuntime:
         except (ExternalUncertain, PrivacyError, ValueError):
             return uncertain
 
+    def recover_dispatch(self, principal: PrivacyPrincipal, key: str, digest: str) -> dict | None:
+        """Сверяет ранее отправленное поручение даже после отзыва полномочия или отключения записи."""
+        saved = self._read(key, principal)
+        if saved is None:
+            return None
+        state, _ = saved
+        draft = state["draft"]
+        if not state.get("delegated") or draft["sequence_digest"] != digest or draft["operation_id"] != key:
+            raise AuthorityError()
+        if state["status"] not in _PENDING:
+            return state["result"]
+        tool = self.gateway._pending_tool(principal.owner_client_id, state)
+        if not isinstance(tool, ExternalToolV2):
+            return reconciliation.escalate(_result(draft["tool_id"], key, "uncertain", {}), retryable=False)
+        operation = Operation.model_validate_json(canonical_json(draft["operation"]))
+        return self._execute_delegated(DelegatedCall(operation, tool, digest), principal, None, None)
+
     def execute_delegated(
         self, call: DelegatedCall, *, principal: PrivacyPrincipal, evidence: EvidenceSource,
         issue_proof: ProofIssuer,
@@ -446,7 +478,8 @@ class DynamicRuntime:
             return _failure()
 
     def _execute_delegated(
-        self, call: DelegatedCall, principal: PrivacyPrincipal, evidence: EvidenceSource, issue_proof: ProofIssuer,
+        self, call: DelegatedCall, principal: PrivacyPrincipal, evidence: EvidenceSource | None,
+        issue_proof: ProofIssuer | None,
     ) -> dict:
         """Удерживает блокировку операции, освобождая транзакцию до обращения к провайдеру."""
         operation, tool = call.operation, call.tool
@@ -488,8 +521,15 @@ class DynamicRuntime:
                     return uncertain
                 checking = True
             else:
+                if evidence is None or issue_proof is None:
+                    return uncertain
+                try:
+                    capability = evidence.lookup(owner, operation, 0)
+                except (OSError, ValueError):
+                    capability = None
+                snapshot = _EvidenceSnapshot(owner, operation, capability)
                 with db:
-                    decision = PolicyEngine(store, evidence).evaluate(operation)
+                    decision = PolicyEngine(store, snapshot).evaluate(operation)
                     if decision.status != "reserved":
                         return _failure()
                     checking = decision.reused
@@ -518,7 +558,7 @@ class DynamicRuntime:
 
     def _send_delegated(
         self, call: DelegatedCall, principal: PrivacyPrincipal, store: AuthorityStore,
-        state: dict, previous: bytes, checking: bool, issue_proof: ProofIssuer, uncertain: dict,
+        state: dict, previous: bytes, checking: bool, issue_proof: ProofIssuer | None, uncertain: dict,
         *, evidence_expires_at: datetime | None = None,
     ) -> dict:
         """Сверяет точное намерение и атомарно закрывает резервы только по конечному исходу."""

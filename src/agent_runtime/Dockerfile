@@ -29,6 +29,7 @@ RUN install -d /legacy-state /app/empty && gramine-direct --version
 
 # Подготавливает приватные каталоги томов UDS даже при запуске ядра до коннекторов.
 RUN install -d -o 10001 -g 10001 -m 0700 /app/connectors/api /app/connectors/browser /app/connectors/mcp /app/connectors/sandbox
+RUN install -d -o 10001 -g 10001 -m 0700 /app/user-issue /app/user-check
 
 # Копирует только общую библиотеку и пакет рантайма.
 COPY --chown=10001:10001 src/common /app/src/common

@@ -155,7 +155,7 @@ def test_storage_services_and_application_roles() -> None:
     assert retired.isdisjoint(services)
     assert "simulation_net" not in compose["networks"]
     postgres = services["postgres-db"]
-    assert postgres["networks"] == ["data_net", "runtime_pg_net"]
+    assert postgres["networks"] == ["data_net", "runtime_pg_net", "user_pg_net"]
     assert postgres["environment"]["POSTGRES_DB"] == "admin_db"
     assert "./src/agent_runtime/storage/migrations:/runtime-migrations:ro" in postgres["volumes"]
     assert any((root / "src/agent_runtime/storage/migrations").glob("*.sql"))
@@ -376,7 +376,7 @@ def test_docker_compose_isolated_networks():
 def test_docker_compose_caddy_and_volumes_configuration():
     """
     Проверяет конфигурацию шлюзов caddy-app и caddy-rag и персистентных томов:
-    - caddy-app зависит от app-server и root-ca, подключён к edge_net и admin_net;
+    - caddy-app зависит от app-server и root-ca, подключён к edge_net, admin_net и user_net;
     - caddy-rag зависит от rag-api и root-ca, подключён к agent_runtime_net, connectors_net и rag_api_net;
     - Наличие персистентных томов и выделенных сертификатных томов.
     """
@@ -393,7 +393,7 @@ def test_docker_compose_caddy_and_volumes_configuration():
     assert "root-ca" in app_deps
 
     caddy_app_nets = list(caddy_app.get("networks", {}).keys())
-    assert set(caddy_app_nets) == {"edge_net", "admin_net"}
+    assert set(caddy_app_nets) == {"edge_net", "admin_net", "user_net"}
 
     caddy_rag = services["caddy-rag"]
     rag_deps = list(caddy_rag.get("depends_on", {}).keys())
@@ -420,6 +420,54 @@ def test_docker_compose_caddy_and_volumes_configuration():
         "ca_public", "admin_certs", "caddy_internal_certs", "agent_runtime_certs", "agent_runtime_data",
     ]:
         assert vol in vols, f"Том {vol} должен быть объявлен в volumes"
+
+
+def test_user_services_share_only_dedicated_networks() -> None:
+    """Проверяет связность пользовательского контура и отсутствие лишних сетей, портов и прав."""
+    compose = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text(encoding="utf-8"))
+    services, networks = compose["services"], compose["networks"]
+    members = {
+        network: {name for name, service in services.items() if network in service.get("networks", ())}
+        for network in ("user_net", "user_pg_net")
+    }
+    assert members == {"user_net": {"caddy-app", "user-edge"}, "user_pg_net": {"postgres-db", "user-server"}}
+    assert all(networks[name]["internal"] for name in members)
+    assert services["user-edge"]["networks"] == ["user_net"]
+    assert services["user-server"]["networks"] == ["user_pg_net"]
+    for name in ("user-edge", "user-server"):
+        service = services[name]
+        assert service["profiles"] == ["user"] and not service.get("ports")
+        assert service["read_only"] and service["cap_drop"] == ["ALL"] and service["user"] == "10001:10001"
+    # Без кавычек YAML делит параметры по запятым, и Docker отклоняет контейнер.
+    mount, = services["user-server"]["tmpfs"]
+    assert mount.startswith("/tmp:") and "noexec" in mount and "mode=700" in mount
+    assert {"user_server_keys:/app/keys:ro", "user_state:/app/state:ro"} <= set(services["user-server"]["volumes"])
+    probe = services["user-server"]["healthcheck"]["test"][-1]
+    for path in ("user-mobile/mobile", "user-issue/issue", "user-check/check", "run/runtime"):
+        assert f"test -S /app/{path}.sock" in probe
+    probe = services["user-edge"]["healthcheck"]["test"][-1]
+    assert "('127.0.0.1', 8080)" in probe and "/app/user-mobile/mobile.sock" in probe
+    compile(probe, "healthcheck", "exec")
+
+
+def test_declared_volumes_are_mounted_once_per_service() -> None:
+    """Проверяет отсутствие неиспользуемых томов и повторного монтирования тома в одном сервисе."""
+    compose = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text(encoding="utf-8"))
+    used = {
+        name: [mount.split(":")[0] for mount in service.get("volumes", ()) if not mount.startswith((".", "$"))]
+        for name, service in compose["services"].items()
+    }
+    assert set(compose["volumes"]) == {volume for volumes in used.values() for volume in volumes}
+    assert len(used["caddy-app"]) == len(set(used["caddy-app"]))
+
+
+@pytest.mark.parametrize("service", ["user_edge", "user_server"])
+def test_user_build_context_is_an_allowlist(service: str) -> None:
+    """Передаёт сборке только код сервиса, общие модули и список зависимостей."""
+    path = Path(__file__).resolve().parents[2] / "src" / service / "Dockerfile.dockerignore"
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        "**", "!src/common/**/*.py", f"!src/{service}/**/*.py", f"!src/{service}/requirements.txt", "**/__pycache__/",
+    ]
 
 
 def test_docker_compose_host_process_isolation_no_internal_ports():
@@ -555,7 +603,7 @@ def test_vector_worker_does_not_receive_proxy_secret():
     for name, secret in (("app", "PROXY_APP_SECRET"), ("rag", "PROXY_RAG_SECRET")):
         for service in (f"caddy-{name}", "app-server" if name == "app" else "rag-api"):
             env = services[service]["environment"]
-            assert {item.split("=")[0] for item in env if item.startswith("PROXY_")} == {secret}
+            assert {item.split("=")[0] for item in env if item.startswith("PROXY_")} == ({secret, "PROXY_USER_SECRET"} if service == "caddy-app" else {secret})
     assert "rag_api_certs:/certs:ro" in services["rag-api"]["volumes"]
     admin_env = services["app-server"]["environment"]
     assert any("PROXY_APP_SECRET" in item for item in admin_env)
@@ -643,6 +691,8 @@ def test_agent_runtime_service_isolation_environment_and_db_sentinel():
     assert runtime["volumes"] == [
         "agent_runtime_data:/legacy-state:ro",
         "agent_runtime_socket:/app/run",
+        "user_issue_socket:/app/user-issue:ro",
+        "user_check_socket:/app/user-check:ro",
         "agent_runtime_jobs_key:/app/jobs-key",
         "connector_api_socket:/app/connectors/api:ro",
         "connector_mcp_socket:/app/connectors/mcp:ro",
@@ -887,3 +937,4 @@ def test_app_server_and_vector_worker_hardening_and_minio_least_privilege() -> N
     assert "mc admin policy create storage vector-worker /vector-policy.json" in setup_text
     assert "mc admin user add storage vector-worker" in setup_text
     assert "mc admin policy attach storage vector-worker --user vector-worker" in setup_text
+

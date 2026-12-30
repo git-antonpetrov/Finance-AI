@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from datetime import UTC, datetime
+from hashlib import sha256
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from ..jobs.queue import DispatchReconciliationPending, JobError, Jobs
 from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyEngine, PrivacyError, PrivacyKeyError, PrivacyPrincipal, PrivacyScope, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
+from .user_issuer import UserIssuer, verifier_from_env
 from .auth import Principal, RequestVerifier
 from ..storage import activity, authority, goals, memory, postgres
 from ..storage.entitlements import EntitlementError, Entitlements, save_trusted_entitlements
@@ -34,7 +36,7 @@ from ..agents.supervisor.graph import MAX_MESSAGE_LENGTH
 from ..shared.transport import API_PORT, HOST, uses_loopback
 from ..tools.connectors.gateway import ExternalGateway
 from ..tools.connectors.runtime import DelegatedCall, DynamicRuntime, ProofIssuer
-from src.common.wire.connector import ExternalToolV2
+from src.common.wire.connector import ExternalToolV2, canonical_json
 
 _MAX_BODY = 64 * 1024
 
@@ -473,15 +475,57 @@ def _build_delegated_executor(
 
     Без независимого издателя доказательств, источника подтверждений и внешнего шлюза
     исполнитель отклоняет поручение без обращения к провайдерам (эскалация на ручной разбор).
+    Уже отправленное поручение штатный исполнитель сверяет и без ключа доказательств.
     """
+    custom = proof_issuer is not None or evidence_factory is not None
+    configured = not custom and verifier_from_env() is not None
+
     def execute_dispatch(dispatch: DelegatedDispatch) -> None:
-        """Перепроверяет полномочия владельца и передаёт поручение в DynamicRuntime."""
-        if proof_issuer is None or evidence_factory is None:
-            raise authority.AuthorityError("Делегированное исполнение не настроено.")
+        """Сначала ищет прежний исход, затем авторизует только новое поручение."""
         gateway = gateway_factory()
-        evidence = evidence_factory()
-        if gateway is None or evidence is None:
-            raise authority.AuthorityError("Недоступен внешний шлюз или источник подтверждений.")
+        if gateway is None:
+            raise authority.AuthorityError("Недоступен внешний шлюз.")
+        principal = PrivacyPrincipal(dispatch.client_id, PrivacyScope.DIALOG, f"goal:{dispatch.goal_id}")
+        with PrivacyEngine.for_runtime() as privacy:
+            runtime = DynamicRuntime(gateway, privacy, path)
+            digest = None
+            if not custom:
+                digest = sha256(canonical_json(dispatch.model_dump())).hexdigest()
+                result = runtime.recover_dispatch(principal, dispatch.operation_id, digest)
+                if result is not None:
+                    return finish(result)
+            if configured:
+                issuer = UserIssuer(dispatch)
+                evidence, issue = issuer, issuer.issue
+            else:
+                evidence = evidence_factory() if evidence_factory is not None else None
+                issue = proof_issuer
+            if evidence is None or issue is None:
+                raise authority.AuthorityError("Делегированное исполнение не настроено.")
+            operation = prepare(dispatch)
+            grant_source = operation.legs[0].source
+            candidates = [
+                candidate
+                for candidate in runtime.available(dispatch.client_id).values()
+                if isinstance(candidate, ExternalToolV2)
+                and candidate.delegated_write is True
+                and candidate.effect == "write"
+                and candidate.provider_id == grant_source.provider
+                and candidate.connection_id == grant_source.connection
+                and runtime.select_delegated_write(principal, candidate) == candidate
+            ]
+            if len(candidates) != 1:
+                raise authority.AuthorityError("Не найден однозначный инструмент делегированной записи.")
+            result = runtime.execute_delegated(
+                DelegatedCall(operation, candidates[0], digest),
+                principal=principal,
+                evidence=evidence,
+                issue_proof=issue,
+            )
+        finish(result)
+
+    def prepare(dispatch: DelegatedDispatch) -> Operation:
+        """Строит единственную часть распоряжения по действующему полномочию владельца."""
         with closing(postgres.open_postgres(path, require_entitlements=True)) as db:
             cipher = postgres.resolve_state_cipher(path)
             store = authority.AuthorityStore(db, cipher, dispatch.client_id)
@@ -505,33 +549,15 @@ def _build_delegated_executor(
                 amount=dispatch.amount,
                 entitlement_version=dispatch.entitlement_version,
             )
-            operation = Operation(
+            return Operation(
                 operation_id=dispatch.operation_id,
                 registry_version=store.registry.version,
                 action=grant.action,
                 legs=(leg,),
             )
-        principal = PrivacyPrincipal(dispatch.client_id, PrivacyScope.DIALOG, f"goal:{dispatch.goal_id}")
-        with PrivacyEngine.for_runtime() as privacy:
-            runtime = DynamicRuntime(gateway, privacy, path)
-            candidates = [
-                candidate
-                for candidate in runtime.available(dispatch.client_id).values()
-                if isinstance(candidate, ExternalToolV2)
-                and candidate.delegated_write is True
-                and candidate.effect == "write"
-                and candidate.provider_id == grant.source.provider
-                and candidate.connection_id == grant.source.connection
-                and runtime.select_delegated_write(principal, candidate) == candidate
-            ]
-            if len(candidates) != 1:
-                raise authority.AuthorityError("Не найден однозначный инструмент делегированной записи.")
-            result = runtime.execute_delegated(
-                DelegatedCall(operation, candidates[0]),
-                principal=principal,
-                evidence=evidence,
-                issue_proof=proof_issuer,
-            )
+
+    def finish(result: dict) -> None:
+        """Сообщает очереди о необходимости сверки без повторной записи."""
         status = result.get("status")
         if status == "operation_completed":
             return

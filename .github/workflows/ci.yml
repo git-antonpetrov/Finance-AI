@@ -23,6 +23,7 @@ jobs:
   test-backend:
     name: Backend Unit & Security Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 150
 
     steps:
       - name: Checkout repository
@@ -81,9 +82,40 @@ jobs:
           python tests/smoke/smoke_vertex_egress.py
           python tests/smoke/smoke_dynamic.py
 
+      - name: Build and validate isolated user services
+        timeout-minutes: 15
+        env:
+          USER_DB_PASSWORD: ci-user-db-password
+          PROXY_USER_SECRET: ci-user-proxy-secret
+          PROXY_APP_SECRET: ci-app-proxy-secret
+          PROXY_RAG_SECRET: ci-rag-proxy-secret
+          AGENT_RUNTIME_ISSUER_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          AGENT_RUNTIME_PROOF_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+          AGENT_RUNTIME_CONNECTOR_KEY: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+          RUNTIME_DB_PASSWORD: ci-runtime-db
+          ADMIN_DB_PASSWORD: ci-admin-db
+          VECTOR_DB_PASSWORD: ci-vector-db
+          DOCUMENT_DB_PASSWORD: ci-document-db
+          RAG_API_DB_PASSWORD: ci-rag-db
+          REDIS_PASSWORD: ci-redis
+          REDIS_DOCUMENT_PASSWORD: ci-redis-document
+          REDIS_RAG_PASSWORD: ci-redis-rag
+          DOCUMENT_MINIO_PASSWORD: ci-document-minio
+          VECTOR_MINIO_PASSWORD: ci-vector-minio
+          DATA_ENCRYPTION_KEY: ci-data-encryption-key
+        run: |
+          docker compose --profile "*" config --quiet
+          docker build -t faa-user-server:local -f src/user_server/Dockerfile .
+          docker build -t faa-user-edge:local -f src/user_edge/Dockerfile .
+          docker build -t faa-root-ca-smoke:local -f src/pki/Dockerfile .
+
       - name: Verify isolated PostgreSQL migration and restart
         timeout-minutes: 10
         run: python tests/smoke/smoke_storage.py
+
+      - name: Verify live user server, edge, and Caddy smoke
+        timeout-minutes: 15
+        run: python tests/smoke/smoke_user_server.py
 
       - name: Verify signed dialogs through Gramine, LiteLLM and RAG in Compose
         timeout-minutes: 35

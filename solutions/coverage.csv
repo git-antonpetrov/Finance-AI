@@ -15,6 +15,8 @@ Rag.Vectors,src/admin/servers/rag/workers/vectors,ST,pyproj
 Documents,src/admin/document_processing,CSDUT,pyproj
 Runtime,src/agent_runtime,RT,pyproj
 Connectors,src/connectors,KT,pyproj
+UserEdge,src/user_edge,RPT,pyproj
+UserServer,src/user_server,RPT,pyproj
 Common,src/common,CSDRKPUT,pyproj
 Pki,src/pki,PUT,pyproj
 Infrastructure,src/infra,PT,items

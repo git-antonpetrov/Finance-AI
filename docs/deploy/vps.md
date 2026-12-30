@@ -76,6 +76,8 @@ sudo install -D -o 10001 -g 10001 -m 0400 /path/to/gcp-service-account.json \
 
 Если в проекте ещё работают сети `admin_backend_net` и `rag_driver_net`, запланируй окно остановки. До смены ревизии выполни в каталоге действующего проекта `docker compose --profile connectors down --remove-orphans`. Старые сети занимают подсети новых мостов. Сохрани тома данных и сертификатов, не добавляй `-v`. После обновления запусти штатный выпуск и верни используемые профили.
 
+Подсеть `10.90.80.0/24` должна быть свободна на сервере до выпуска. Её занимает сеть `user_pg_net`, к которой `postgres-db` подключён и при выключенном мобильном API. Сверь маршруты хоста командой `ip route` и подсети Docker командой `docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'`. При пересечении Compose не создаст сеть и выпуск остановится. Адрес связан с правилами `pg_hba.conf`, поэтому освободи подсеть, а не меняй её в Compose.
+
 Из клона на открытом томе:
 
 ```bash
@@ -90,6 +92,8 @@ bash scripts/deploy/deploy_prod.sh
 4. Ждёт до 180 секунд готовности всех критических сервисов, включая `agent-runtime`, `vertex-egress` и `admin-device-renewal`, и `/health` внутри контейнера `caddy-app` по `http://127.0.0.1/health`. После прогрева автоматически сверяет `RAG_CLIENT_CERT_SHA256` в `.env` с `/certs/rag_runtime.sha256` от `root-ca` и при изменении непустого значения пересоздаёт `rag-api` и `app-server` с повторным ожиданием готовности. Если контур не готов, процесс завершается с кодом 1.
 
 Профили `connectors` и `tools` запускаются отдельно. Для внешних поставщиков вместе с `connectors` включи нужные профили `web`, `tinvest`, `tbank`, `sber`, `alfa` или `vtb`. Перед запуском настрой [каталоги, ключи и ограничения доступа](../architecture/connectors.md).
+
+Профиль `user` запускает мобильный API: `user-server` и `user-edge`. Скрипт выпуска его не включает и не проверяет готовность этих сервисов. До первого запуска создай [ключи оператора](../architecture/user-server.md#ключи-оператора), затем установи `USER_API_ENABLED=true` и выполни [запуск контура](../architecture/user-server.md#запуск). После каждого выпуска повтори `docker compose --profile user up -d --build --wait`, чтобы обновить оба сервиса.
 
 Повторный запуск не пересоздаёт уже случайные секреты в `.env`. Перед первым боевым выпуском рекомендуется зафиксировать digest MinIO в `.env` (`MINIO_IMAGE=elestio/minio@sha256:...` через `docker manifest inspect elestio/minio:latest`), так как по умолчанию Compose использует `elestio/minio:latest`.
 

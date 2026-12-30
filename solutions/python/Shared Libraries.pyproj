@@ -73,6 +73,9 @@
     <Compile Include="..\..\src\common\wire\rag.py">
       <Link>Wire\rag.py</Link>
     </Compile>
+    <Compile Include="..\..\src\common\wire\user_issuer.py">
+      <Link>Wire\user_issuer.py</Link>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <Folder Include="LLM\" />

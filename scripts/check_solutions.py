@@ -43,6 +43,8 @@ PYTHON_PROJECTS = {
     "Solutions": ("Solution Generator", "d0ab2f42-3de7-5929-a59c-7666b9e7e550"),
     "Tests": ("Python Tests", "dad6a15e-4858-568a-9517-9ff3847f65e1"),
     "Tools": ("Repository Tools", "79e2cb27-37de-522b-84be-d4adbb9130fe"),
+    "UserEdge": ("User Edge", "baf654cb-9ec2-5182-9ef6-71f5bfe232b2"),
+    "UserServer": ("User Server", "ac18bec4-9f79-5032-b3af-3e5ca0673236"),
     "Workstation": ("Workstation Tools", "baf516b5-7ee9-5fb4-a03d-97aa51096a85"),
 }
 

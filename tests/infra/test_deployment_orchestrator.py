@@ -933,14 +933,44 @@ def test_setup_vps_rejects_invalid_admin_origins_before_writing(tmp_path: Path, 
     "POSTGRES_USER=rag_api_app",
     "RAG_API_DB_PASSWORD=change_this_unknown",
     "RAG_API_DB_PASSWORD=test-same\nDOCUMENT_DB_PASSWORD=test-same",
+    "POSTGRES_USER=user_app",
+    "USER_DB_PASSWORD=change_this_unknown",
+    "USER_DB_PASSWORD=test-same\nRUNTIME_DB_PASSWORD=test-same",
 ])
 def test_setup_vps_rejects_unsafe_rag_database_settings(tmp_path: Path, settings: str) -> None:
-    """Проверяет отказ до перезаписи ошибочной конфигурации роли поиска."""
+    """Проверяет отказ до перезаписи ошибочной конфигурации ролей поиска и пользовательского сервера."""
     env_path = tmp_path / ".env"
     env_path.write_text(settings, encoding="utf-8")
     with pytest.raises(ValueError, match="PostgreSQL"):
         setup_vps(str(tmp_path))
     assert env_path.read_text(encoding="utf-8") == settings
+
+
+@pytest.mark.parametrize(("settings", "message"), [
+    ("PROXY_APP_SECRET=test-same\nPROXY_RAG_SECRET=test-same", "PROXY_APP_SECRET"),
+    ("PROXY_APP_SECRET=test-same\nPROXY_USER_SECRET=test-same", "PROXY_USER_SECRET"),
+    ("PROXY_RAG_SECRET=test-same\nPROXY_USER_SECRET=test-same", "PROXY_USER_SECRET"),
+    ("USER_API_ENABLED=True", "USER_API_ENABLED"),
+    ("USER_API_ENABLED=1", "USER_API_ENABLED"),
+])
+def test_setup_vps_rejects_unsafe_user_api_settings(tmp_path: Path, settings: str, message: str) -> None:
+    """Отклоняет общий секрет прокси и неоднозначный флаг мобильного API до перезаписи файла."""
+    path = tmp_path / ".env"
+    path.write_text(settings, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        setup_vps(str(tmp_path))
+    assert path.read_text(encoding="utf-8") == settings
+
+
+@pytest.mark.parametrize("flag", ["", "true", "false"])
+def test_setup_vps_accepts_user_api_flag_and_generates_secrets(tmp_path: Path, flag: str) -> None:
+    """Сохраняет допустимый флаг и создаёт отдельные секреты пользовательского контура."""
+    path = tmp_path / ".env"
+    path.write_text(f"USER_API_ENABLED={flag}\nPROXY_USER_SECRET=\nUSER_DB_PASSWORD=\n", encoding="utf-8")
+    setup_vps(str(tmp_path))
+    content = path.read_text(encoding="utf-8")
+    assert _env_value(content, "USER_API_ENABLED") == flag
+    assert len(_env_value(content, "PROXY_USER_SECRET")) >= 32 and len(_env_value(content, "USER_DB_PASSWORD")) == 48
 
 
 @pytest.mark.parametrize("other", ["REDIS_PASSWORD", "REDIS_DOCUMENT_PASSWORD"])

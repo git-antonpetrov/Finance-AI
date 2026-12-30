@@ -13,6 +13,7 @@ import yaml
 
 from scripts.monitoring import collect_metrics as collector
 from src.admin.servers.app.services.monitoring import snapshot
+from src.agent_runtime.api import healthcheck
 
 
 def test_compose_observation_boundary() -> None:
@@ -636,3 +637,19 @@ def test_manifest_evidence() -> None:
     assert not inspect(now - timedelta(seconds=50), report)
     row["started"] = (now + timedelta(seconds=1)).isoformat()
     assert not inspect(now, report)
+
+
+@pytest.mark.parametrize("host", ["aiplatform.googleapis.com", "europe-west4-aiplatform.googleapis.com"])
+def test_runtime_channels_pass_both_validators(host: str) -> None:
+    """Пропускает полный набор каналов работающего ядра через сборщик и административный API."""
+    now = datetime.now(UTC)
+    channels = [channel.replace("{vertex}", host) for channel in sorted(healthcheck._CHANNELS)]
+    report = {"verified": True, "sha256": "a" * 64, "connections": channels}
+    evidence = collector._manifest({
+        "started": (now - timedelta(minutes=1)).isoformat(), "probes": [[now.isoformat(), json.dumps(report)], None],
+    })
+    enclave = snapshot._Enclave(
+        mode="gramine-direct", read_only=True, privileged=False, no_new_privileges=True,
+        cap_drop_all=True, seccomp=True, **evidence,
+    )
+    assert enclave.manifest_verified and enclave.allowed_connections == channels

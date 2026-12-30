@@ -20,7 +20,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DB = "admin_db"
+USER_DB = "user_db"
 LEGACY_DB = "financial_agent"
+USER_SUBJECT = "00000000-0000-4000-8000-000000000001"
 OWNER = "bootstrap_test"
 LEGACY_DOCUMENTS = """
 CREATE TABLE documents (
@@ -85,7 +87,7 @@ def docker(*args: str, environment: dict[str, str] | None = None, failure: str =
 
 
 class Cluster:
-    """Управляет кластером с отдельным одноразовым томом и четырьмя случайными паролями."""
+    """Управляет кластером с отдельным одноразовым томом и случайными паролями ролей."""
 
     def __init__(self, stack: ExitStack, certs: Path, network: str = "none") -> None:
         self.service = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf8"))["services"][
@@ -95,7 +97,7 @@ class Cluster:
         stack.callback(docker, "volume", "rm", self.volume)
         self.network = network
         self.certs = certs
-        roles = (OWNER, "admin_app", "vector_app", "document_app", "rag_api_app", "runtime_app")
+        roles = (OWNER, "admin_app", "vector_app", "document_app", "rag_api_app", "runtime_app", "user_app")
         self.passwords = {name: secrets.token_hex(32) for name in roles}
         self.container = ""
         stack.callback(self.stop)
@@ -107,7 +109,7 @@ class Cluster:
             docker("rm", self.container)
             self.container = ""
 
-    def start(self, *, legacy: bool = False, expected_error: str = "") -> None:
+    def start(self, *, legacy: bool = False, users: bool = True, expected_error: str = "") -> None:
         """Поднимает исходный образ либо запускает штатную обёртку с параметрами из Compose."""
         env = {
             "POSTGRES_USER": OWNER,
@@ -117,13 +119,13 @@ class Cluster:
         args = [
             "--network",
             self.network,
-            "--add-host",
-            "postgres-db:127.0.0.1",
             "-v",
             f"{self.volume}:/var/lib/postgresql/data",
         ]
         if self.network != "none":
             args.extend(["--network-alias", "postgres-db"])
+        else:
+            args.extend(["--add-host", "postgres-db:127.0.0.1"])
         command = []
         if not legacy:
             env.update(
@@ -132,6 +134,8 @@ class Cluster:
                 RAG_API_DB_PASSWORD=self.passwords["rag_api_app"],
                 DOCUMENT_DB_PASSWORD=self.passwords["document_app"],
                 RUNTIME_DB_PASSWORD=self.passwords["runtime_app"],
+                USER_API_ENABLED="true" if users else "false",
+                USER_DB_PASSWORD=self.passwords["user_app"] if users else "",
             )
             for mount in self.service["volumes"]:
                 if mount.startswith(("./src/infra/storage/postgres/", "./src/agent_runtime/storage/migrations:")):
@@ -391,12 +395,65 @@ class Cluster:
         self.sql("SELECT 1", OWNER, failure="rejects connection")
         self.sql("SELECT 1", mode="disable", failure="rejects connection")
         self.sql("SELECT 1", database="postgres", failure="rejects connection")
+        self.verify_user_storage()
         self.sql("SELECT file_limit FROM document_registry.worker_settings", "vector_app")
         for statement in (
             "SELECT * FROM public.system_settings",
             "CREATE TABLE public.unwanted(id int)",
         ):
             self.sql(statement, "vector_app", failure="permission denied")
+
+    def user_sql(self, statement: str, user: str = "user_app", *, failure: str = "") -> str:
+        """Обращается к user_db через сокет, поскольку TCP разрешён только из сети user_pg_net."""
+        return self.sql(statement, user, database=USER_DB, mode="socket", failure=failure)
+
+    def add_user_profile(self) -> None:
+        """Сохраняет учебный профиль для проверки данных после перезапусков."""
+        self.user_sql(
+            "INSERT INTO user_service.profiles(subject, login_hash, password_salt, password_hash, profile_ciphertext) "
+            f"VALUES ('{USER_SUBJECT}', decode(repeat('01', 32), 'hex'), "
+            "decode(repeat('02', 16), 'hex'), decode(repeat('03', 32), 'hex'), decode(repeat('04', 16), 'hex'))"
+        )
+
+    def verify_user_storage(self) -> None:
+        """Проверяет сохранённый профиль, версию схемы и взаимную изоляцию ролей."""
+        assert self.user_sql("SELECT version FROM user_service.schema_migrations") == "1"
+        assert self.user_sql("SELECT subject FROM user_service.profiles") == USER_SUBJECT
+        for role in ("admin_app", "runtime_app", "vector_app", "document_app", "rag_api_app"):
+            self.user_sql("SELECT 1", role, failure="permission denied for database")
+        for database in (DB, "runtime_db"):
+            self.sql(
+                "SELECT 1", "user_app", database=database, mode="socket", failure="permission denied for database",
+            )
+        # Даже с верным паролем роль не подключается по TCP с адреса вне user_pg_net.
+        self.sql("SELECT 1", "user_app", database=USER_DB, failure="rejects connection")
+        for statement in (
+            "CREATE TABLE user_service.unwanted(id int)",
+            "CREATE TEMP TABLE unwanted(id int)",
+            "CREATE SCHEMA unwanted",
+            "INSERT INTO user_service.schema_migrations VALUES (2)",
+            "DELETE FROM user_service.profiles",
+            "DELETE FROM user_service.outbox",
+        ):
+            self.user_sql(statement, failure="permission denied")
+
+    def verify_user_restarts(self) -> None:
+        """Отключает и включает user API, затем отклоняет неизвестную версию без потери профиля."""
+        self.stop()
+        self.start(users=False)
+        self.user_sql("SELECT 1", failure="is not permitted to log in")
+        self.stop()
+        self.start()
+        self.verify_user_storage()
+        self.user_sql("INSERT INTO user_service.schema_migrations VALUES (2)", OWNER)
+        self.stop()
+        self.start(expected_error="Несовместимая версия схемы user_db")
+        self.stop()
+        self.start(legacy=True)
+        self.user_sql("DELETE FROM user_service.schema_migrations WHERE version=2", OWNER)
+        self.stop()
+        self.start()
+        self.verify_user_storage()
 
 
 def main() -> None:
@@ -431,11 +488,14 @@ def main() -> None:
                     mode="socket",
                 )
                 cluster.verify_upgrade_rollback()
+                absent = "SELECT count(*) FROM pg_database WHERE datname='user_db'"
+                assert cluster.sql(absent, OWNER, database="postgres", mode="socket") == "0"
                 cluster.stop()
             cluster.start()
             if not legacy:
-                assert cluster.sql("SELECT count(*) FROM pg_database WHERE datname LIKE '%_db'") == "2"
+                assert cluster.sql("SELECT count(*) FROM pg_database WHERE datname LIKE '%_db'") == "3"
                 cluster.sql(APP_TABLES)
+            cluster.add_user_profile()
             asyncio.run(database["grant_vector_access"](cluster))
             asyncio.run(database["grant_rag_api_access"](cluster))
             cluster.verify()
@@ -450,8 +510,10 @@ def main() -> None:
             cluster.stop()
             cluster.passwords["runtime_app"] = secrets.token_hex(32)
             cluster.passwords["vector_app"] = secrets.token_hex(32)
+            cluster.passwords["user_app"] = secrets.token_hex(32)
             cluster.start()
             cluster.verify()
+            cluster.verify_user_restarts()
             if legacy:
                 assert cluster.sql(
                     "SELECT client_id FROM operations.thread_owners WHERE thread_id='retained'",

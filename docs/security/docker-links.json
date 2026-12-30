@@ -1,10 +1,12 @@
 [
   {"from":"caddy-app","to":"app-server","network":"admin_net","port":8000,"protocol":"HTTP","ru":"Внутренний HTTP, служебный секрет приложения","en":"Internal HTTP, application proxy secret"},
+  {"from":"caddy-app","to":"user-edge","network":"user_net","port":8080,"protocol":"HTTP","ru":"Внутренний HTTP мобильного API, служебный секрет user-edge","en":"Internal mobile API HTTP, user-edge proxy secret"},
   {"from":"caddy-rag","to":"rag-api","network":"rag_api_net","port":8000,"protocol":"HTTP","ru":"Внутренний HTTP, служебный секрет RAG","en":"Internal HTTP, RAG proxy secret"},
   {"from":"agent-runtime","to":"caddy-rag","network":"agent_runtime_net","port":443,"protocol":"HTTPS","ru":"mTLS, далее подписанный запрос RAG","en":"mTLS, then signed RAG request"},
   {"from":"rag-connector","to":"caddy-rag","network":"connectors_net","port":443,"protocol":"HTTPS","ru":"mTLS, далее запрос коннектора RAG","en":"mTLS, then RAG connector request"},
   {"from":"agent-runtime","to":"vertex-egress","network":"agent_runtime_net","port":443,"protocol":"TLS","ru":"Передача TLS через шлюз по SNI","en":"TLS passthrough over the SNI gateway"},
   {"from":"agent-runtime","to":"postgres-db","network":"runtime_pg_net","port":5432,"protocol":"PostgreSQL / TLS","ru":"Проверка CA и имени сервера, роль runtime_app","en":"CA and hostname verification, runtime_app role"},
+  {"from":"user-server","to":"postgres-db","network":"user_pg_net","port":5432,"protocol":"PostgreSQL / TLS","ru":"Проверка CA и имени сервера, роль user_app","en":"CA and hostname verification, user_app role"},
   {"from":"app-server","to":"postgres-db","network":"data_net","port":5432,"protocol":"PostgreSQL / TLS","ru":"Проверка CA и имени сервера","en":"CA and hostname verification"},
   {"from":"rag-api","to":"postgres-db","network":"data_net","port":5432,"protocol":"PostgreSQL / TLS","ru":"Проверка CA и имени сервера, роль rag_api_app","en":"CA and hostname verification, rag_api_app role"},
   {"from":"vector-worker","to":"postgres-db","network":"data_net","port":5432,"protocol":"PostgreSQL / TLS","ru":"Проверка CA и имени сервера","en":"CA and hostname verification"},

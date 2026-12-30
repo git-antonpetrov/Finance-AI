@@ -12,6 +12,7 @@ import pytest
 
 from src.agent_runtime.tools.connectors import gateway as external
 from src.agent_runtime.api import server as service
+from src.agent_runtime.enclave import bridge
 from src.agent_runtime.shared import transport
 from src.common.wire.connector import KINDS
 
@@ -73,6 +74,11 @@ def test_loopback_channels_match_wire() -> None:
     """Проверяет наличие отдельного маршрута для каждого типа подписанного каталога."""
     assert set(transport.CONNECTOR_PORTS) == set(KINDS)
     assert len(set(transport.CONNECTOR_PORTS.values())) == len(KINDS)
+    assert bridge._USER_ROUTES == {
+        17005: Path("/app/user-issue/issue.sock"),
+        17006: Path("/app/user-check/check.sock"),
+    }
+    assert set(bridge._USER_ROUTES).isdisjoint({transport.API_PORT, *transport.CONNECTOR_PORTS.values()})
 
 
 @pytest.mark.parametrize(("kind", "port"), [("api", 17001), ("mcp", 17002), ("browser", 17003), ("sandbox", 17004)])

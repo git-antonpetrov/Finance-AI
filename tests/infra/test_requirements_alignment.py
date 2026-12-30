@@ -2,6 +2,9 @@
 
 import ast
 from pathlib import Path
+import sys
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -17,10 +20,14 @@ REQUIREMENT_FILES = (
     ROOT / "src" / "agent_runtime" / "requirements.txt",
     ROOT / "src" / "connectors" / "requirements.txt",
     ROOT / "src" / "connectors" / "browser" / "requirements.txt",
+    ROOT / "src" / "user_edge" / "requirements.txt",
+    ROOT / "src" / "user_server" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "ocr" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "correction" / "requirements.txt",
 )
+# Имя модуля отличается от имени пакета в requirements.txt.
+_IMPORT_PACKAGES = {"jwt": "pyjwt"}
 
 
 def requirement_specs(path: Path) -> dict[str, str]:
@@ -93,6 +100,49 @@ def test_service_requirements_cover_direct_imports() -> None:
     assert "google-auth" in vectors
 
 
+def _imported_names(path: Path) -> set[str]:
+    """Возвращает абсолютные имена импортов файла, включая отложенные импорты внутри функций."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            package = path.relative_to(ROOT).with_suffix("").parts[:-node.level] if node.level else ()
+            base = ".".join((*package, *filter(None, [node.module])))
+            names.update((base, *(f"{base}.{alias.name}" for alias in node.names)))
+    return names
+
+
+def _direct_packages(service: Path) -> set[str]:
+    """Собирает внешние пакеты сервиса и модулей проекта, до которых доходят его импорты."""
+    pending, visited, packages = list(service.rglob("*.py")), set(), set()
+    assert pending, f"Нет исходников сервиса: {service}"
+    while pending:
+        path = pending.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        for name in _imported_names(path):
+            module = name.split(".")[0]
+            if module == "src":
+                target = ROOT.joinpath(*name.split("."))
+                pending.extend(item for item in (target.with_suffix(".py"), target / "__init__.py") if item.is_file())
+            elif module not in sys.stdlib_module_names:
+                packages.add(_IMPORT_PACKAGES.get(module, module))
+    return packages
+
+
+@pytest.mark.parametrize("service", ["user_edge", "user_server"])
+def test_user_services_declare_every_direct_import(service: str) -> None:
+    """Сверяет все импорты пользовательского сервиса с его requirements.txt.
+
+    Uvicorn добавлен отдельно, потому что user-edge запускает его командой из Dockerfile.
+    """
+    source = ROOT / "src" / service
+    missing = (_direct_packages(source) | {"uvicorn"}) - requirement_specs(source / "requirements.txt").keys()
+    assert not missing, f"{service}: в requirements.txt нет пакетов {sorted(missing)}"
+
+
 def _file_imports_zoneinfo(py_path: Path) -> bool:
     """Проверяет через AST, импортирует ли Python-файл модуль ``zoneinfo`` или символ ``ZoneInfo``."""
     tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
@@ -152,6 +202,8 @@ def test_services_using_zoneinfo_require_tzdata() -> None:
             ROOT / "src" / "connectors",
             ROOT / "src" / "common",
         ),
+        ROOT / "src" / "user_edge" / "requirements.txt": (ROOT / "src" / "user_edge", ROOT / "src" / "common"),
+        ROOT / "src" / "user_server" / "requirements.txt": (ROOT / "src" / "user_server", ROOT / "src" / "common"),
     }
 
     covered_dirs = {directory.resolve() for dirs in service_sources.values() for directory in dirs}

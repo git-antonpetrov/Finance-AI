@@ -206,6 +206,7 @@
     <File Path="../docs/architecture/src.md" />
     <File Path="../docs/architecture/storage.md" />
     <File Path="../docs/architecture/tools.md" />
+    <File Path="../docs/architecture/user-server.md" />
   </Folder>
   <Folder Name="/Documentation/Deployment/">
     <File Path="../docs/deploy/env.md" />

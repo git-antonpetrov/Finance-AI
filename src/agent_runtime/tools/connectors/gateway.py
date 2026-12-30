@@ -37,6 +37,7 @@ from src.common.wire.connector import (
     verify_request,
 )
 
+from ...api.user_issuer import verifier_from_env
 from ...storage import postgres
 from ...shared.transport import CONNECTOR_PORTS, HOST, uses_loopback
 
@@ -124,6 +125,7 @@ class ExternalGateway:
             directory=Path(os.getenv("AGENT_RUNTIME_CONNECTOR_DIR", "/app/connectors")),
             state=postgres.state_locator(),
             writes=flag == "true",
+            verifier=verifier_from_env(),
         )
 
     def _exchange(self, kind: str, method: str, body: bytes | None = None) -> bytes:

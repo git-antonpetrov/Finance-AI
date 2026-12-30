@@ -14,6 +14,7 @@ _START_HASH = Path("/tmp/runtime.manifest.sha256")
 _CHANNELS = {
     "postgres-db:5432", "admin-server.internal:443", "oauth2.googleapis.com:443", "{vertex}:443",
     "127.0.0.1:17000", "127.0.0.1:17001", "127.0.0.1:17002", "127.0.0.1:17003", "127.0.0.1:17004",
+    "127.0.0.1:17005", "127.0.0.1:17006",
 }
 
 

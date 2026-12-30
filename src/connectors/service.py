@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import socket
 import stat
+import struct
+import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
 import httpx
@@ -17,6 +19,7 @@ from src.common.wire.connector import (
     KINDS,
     MAX_WIRE_BYTES,
     PROVIDER_KINDS,
+    DelegationClaims,
     DelegationVerifier,
     DriverRequestV2,
     ExternalToolV2,
@@ -32,6 +35,8 @@ from src.common.wire.connector import (
     verify_driver,
     verify_request,
 )
+from src.common.wire.user_issuer import Check, frame
+
 from .drivers import browser_origins, call_driver
 
 
@@ -188,13 +193,54 @@ def serve(app: FastAPI, path: Path) -> None:
             path.unlink(missing_ok=True)
 
 
+_CHECK_SOCKET = Path("/app/user-check/check.sock")
+
+
+def _active(claims: DelegationClaims) -> bool:
+    """Принимает только точный положительный кадр от процесса владельца закрытого сокета."""
+    for path, mode in ((_CHECK_SOCKET.parent, stat.S_IFDIR | 0o700), (_CHECK_SOCKET, stat.S_IFSOCK | 0o600)):
+        info = path.lstat()
+        if (info.st_mode, info.st_uid, info.st_gid) != (mode, os.geteuid(), os.getegid()):
+            return False
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(3)
+        channel.connect(str(_CHECK_SOCKET))
+        peer = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        if struct.unpack("iII", peer)[1] != os.geteuid():
+            return False
+        channel.sendall(frame(Check(command="active", claims=claims).model_dump()))
+        expected = frame({"active": True})
+        deadline = time.monotonic() + 3
+        received = bytearray()
+        while len(received) <= len(expected):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            channel.settimeout(remaining)
+            chunk = channel.recv(len(expected) + 1 - len(received))
+            if not chunk:
+                return received == expected
+            received.extend(chunk)
+        return False
+
+
+def _verifier() -> DelegationVerifier | None:
+    """Оставляет делегирование закрытым без отдельного открытого ключа издателя."""
+    key = os.getenv("AGENT_RUNTIME_PROOF_KEY", "").strip()
+    if not key:
+        return None
+    if len(base64.b64decode(key, validate=True)) != 32:
+        raise ValueError("Требуется открытый ключ Ed25519 издателя.")
+    return DelegationVerifier(key, _active)
+
+
 def main() -> None:
     """Инициализирует коннектор без сетевого слушателя и без ключей подписи."""
     app = create_app(
         os.environ["CONNECTOR_KIND"], os.environ["AGENT_RUNTIME_CONNECTOR_KEY"],
         Path(os.environ.get("CONNECTOR_CATALOG", "/app/catalog/catalog.json")),
         Path(os.environ.get("CONNECTOR_DRIVER_DIR", "/app/drivers")),
-        os.environ.get("CONNECTOR_BROWSER_ORIGINS", ""), verifier=None,
+        os.environ.get("CONNECTOR_BROWSER_ORIGINS", ""), verifier=_verifier(),
     )
     serve(app, Path(os.environ.get("CONNECTOR_SOCKET", "/app/run/connector.sock")))
 

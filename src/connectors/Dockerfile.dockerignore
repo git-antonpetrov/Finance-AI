@@ -2,6 +2,7 @@
 !src/common/__init__.py
 !src/common/wire/__init__.py
 !src/common/wire/connector.py
+!src/common/wire/user_issuer.py
 !src/common/wire/rag.py
 !src/connectors/api/__init__.py
 !src/connectors/api/knowledge.py

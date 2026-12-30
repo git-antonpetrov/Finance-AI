@@ -1,0 +1,74 @@
+<Project ToolsVersion="4.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <SchemaVersion>2.0</SchemaVersion>
+    <ProjectGuid>{AC18BEC4-9F79-5032-B3AF-3E5CA0673236}</ProjectGuid>
+    <Name>User Server</Name>
+    <ProjectHome>.</ProjectHome>
+    <WorkingDirectory>..\..</WorkingDirectory>
+    <SearchPath>..\..\</SearchPath>
+    <OutputPath>.</OutputPath>
+    <LaunchProvider>Standard Python launcher</LaunchProvider>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+    <DebugSymbols>true</DebugSymbols>
+    <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugSymbols>true</DebugSymbols>
+    <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\user_server\__init__.py">
+      <Link>__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\app.py">
+      <Link>app.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\authority.py">
+      <Link>authority.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\connections.py">
+      <Link>connections.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\delegation.py">
+      <Link>delegation.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\entitlements.py">
+      <Link>entitlements.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\events.py">
+      <Link>events.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\evidence.py">
+      <Link>evidence.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\identity.py">
+      <Link>identity.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\issuer.py">
+      <Link>issuer.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\mobile.py">
+      <Link>mobile.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\operator.py">
+      <Link>operator.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\runtime_client.py">
+      <Link>runtime_client.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\sessions.py">
+      <Link>sessions.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\settings.py">
+      <Link>settings.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\storage.py">
+      <Link>storage.py</Link>
+    </Compile>
+  </ItemGroup>
+  <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
+  <Target Name="BeforeBuild" />
+  <Target Name="AfterBuild" />
+</Project>

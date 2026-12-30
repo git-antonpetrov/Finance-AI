@@ -47,6 +47,10 @@ _AGENT_RUNTIME_DEFAULTS: dict[str, str] = {
     "AGENT_RUNTIME_RAG_CLIENT_KEY": "/app/certs/rag_runtime.key",
     "AGENT_RUNTIME_RAG_SERVER_CERT": "/app/certs/admin_server.crt",
     "AGENT_RUNTIME_PRIVACY_KEY_FILE": "/app/jobs-key/privacy.key",
+    "USER_CA_FILE": "/app/certs/ca.crt",
+    "USER_STATE_KEY_FILE": "/app/state/user.key",
+    "USER_API_KEY_FILE": "/app/keys/api.key",
+    "USER_PROOF_KEY_FILE": "/app/keys/proof.key",
 }
 _DEPRECATED_ENV_KEYS: frozenset[str] = frozenset({
     "PROXY_INTERNAL_SECRET",
@@ -487,6 +491,8 @@ def setup_vps(
         "CHROMA_AUTH_TOKEN": ("chroma_token_secret_placeholder", lambda: secrets.token_urlsafe(24)),
         "PROXY_APP_SECRET": ("change_this_proxy_app_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_RAG_SECRET": ("change_this_proxy_rag_secret", lambda: secrets.token_urlsafe(32)),
+        "PROXY_USER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
+        "USER_DB_PASSWORD": ("", lambda: secrets.token_hex(24)),
     }
 
     for key, (placeholder_val, gen_fn) in placeholders.items():
@@ -498,13 +504,14 @@ def setup_vps(
 
     if env_dict.get("POSTGRES_USER") in {
         "admin_app", "vector_app", "document_app", "rag_api_app", "runtime_app",
-        "bank_app", "invest_app", "digital_app",
+        "bank_app", "invest_app", "digital_app", "user_app",
     }:
         raise ValueError("Требуется отдельная роль владельца кластера PostgreSQL")
     database_passwords = [
         env_dict[key] for key in (
             "POSTGRES_PASSWORD", "ADMIN_DB_PASSWORD", "VECTOR_DB_PASSWORD",
             "RUNTIME_DB_PASSWORD", "DOCUMENT_DB_PASSWORD", "RAG_API_DB_PASSWORD",
+            "USER_DB_PASSWORD",
         )
     ]
     if any(value.startswith("change_this_") for value in database_passwords):
@@ -522,8 +529,14 @@ def setup_vps(
     if len(set(redis_passwords)) != len(redis_passwords):
         raise ValueError("Каждой учётной записи Redis необходим отдельный пароль")
 
-    if env_dict["PROXY_APP_SECRET"] == env_dict["PROXY_RAG_SECRET"]:
-        raise ValueError("PROXY_APP_SECRET и PROXY_RAG_SECRET должны различаться")
+    proxy_secrets = [
+        env_dict[key] for key in ("PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET") if env_dict[key]
+    ]
+    if len(set(proxy_secrets)) != len(proxy_secrets):
+        raise ValueError("PROXY_APP_SECRET, PROXY_RAG_SECRET и PROXY_USER_SECRET должны различаться")
+    # Пустое значение Compose заменяет на false.
+    if (env_dict.get("USER_API_ENABLED") or "false") not in {"true", "false"}:
+        raise ValueError("USER_API_ENABLED должен быть true или false")
 
     # 5. MinIO KMS ключ (32 байта в кодировке Base64)
     cur_kms = env_dict.get("MINIO_KMS_SECRET_KEY", "")

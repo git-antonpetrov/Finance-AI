@@ -50,6 +50,7 @@
     <File Path="../docs/architecture/src.md" />
     <File Path="../docs/architecture/storage.md" />
     <File Path="../docs/architecture/tools.md" />
+    <File Path="../docs/architecture/user-server.md" />
   </Folder>
   <Folder Name="/Documentation/Deployment/">
     <File Path="../docs/deploy/env.md" />
@@ -212,6 +213,7 @@
     <File Path="../src/infra/storage/postgres/pg_hba.conf" />
     <File Path="../src/infra/storage/postgres/pgadmin_servers.json" />
     <File Path="../src/infra/storage/postgres/postgres-wrapper.sh" />
+    <File Path="../src/infra/storage/postgres/user_server.sql" />
   </Folder>
   <Folder Name="/Source Code/Infrastructure/Vertex Egress/">
     <File Path="../src/infra/vertex_egress/haproxy.cfg" />
@@ -220,6 +222,22 @@
     <File Path="../src/pki/Dockerfile" />
     <File Path="../src/pki/requirements.txt" />
     <Project Path="python/Certificate Services.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="05b4cdb3-0d80-5da1-a167-eab8db684c55">
+      <Build Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Source Code/User Edge/">
+    <File Path="../src/user_edge/Dockerfile" />
+    <File Path="../src/user_edge/Dockerfile.dockerignore" />
+    <File Path="../src/user_edge/requirements.txt" />
+    <Project Path="python/User Edge.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="baf654cb-9ec2-5182-9ef6-71f5bfe232b2">
+      <Build Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Source Code/User Server/">
+    <File Path="../src/user_server/Dockerfile" />
+    <File Path="../src/user_server/Dockerfile.dockerignore" />
+    <File Path="../src/user_server/requirements.txt" />
+    <Project Path="python/User Server.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="ac18bec4-9f79-5032-b3af-3e5ca0673236">
       <Build Project="false" />
     </Project>
   </Folder>

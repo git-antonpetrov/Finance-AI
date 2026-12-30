@@ -241,6 +241,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_supervisor_coordination.py">
       <Link>Agent Runtime\test_supervisor_coordination.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_user_issuer.py">
+      <Link>Agent Runtime\test_user_issuer.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\benchmarks\benchmark_privacy.py">
       <Link>Benchmarks\benchmark_privacy.py</Link>
     </Compile>
@@ -252,6 +255,9 @@
     </Compile>
     <Compile Include="..\..\tests\connectors\test_common_llm_client.py">
       <Link>Connectors\test_common_llm_client.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_connector_user_issuer.py">
+      <Link>Connectors\test_connector_user_issuer.py</Link>
     </Compile>
     <Compile Include="..\..\tests\connectors\test_connector_wire.py">
       <Link>Connectors\test_connector_wire.py</Link>
@@ -544,6 +550,9 @@
     <Compile Include="..\..\tests\security\test_token_rotation_and_ttl.py">
       <Link>Security\test_token_rotation_and_ttl.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\security\test_user_device.py">
+      <Link>Security\test_user_device.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\security\test_windows_certificate_renewal.py">
       <Link>Security\test_windows_certificate_renewal.py</Link>
     </Compile>
@@ -592,11 +601,35 @@
     <Compile Include="..\..\tests\smoke\smoke_storage.py">
       <Link>Smoke\smoke_storage.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\smoke\smoke_user_server.py">
+      <Link>Smoke\smoke_user_server.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\smoke\smoke_vertex_egress.py">
       <Link>Smoke\smoke_vertex_egress.py</Link>
     </Compile>
     <Compile Include="..\..\tests\smoke\smoke_workstation.py">
       <Link>Smoke\smoke_workstation.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_delegation.py">
+      <Link>User Server\test_delegation.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_edge.py">
+      <Link>User Server\test_edge.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_events.py">
+      <Link>User Server\test_events.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_identity.py">
+      <Link>User Server\test_identity.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_mobile.py">
+      <Link>User Server\test_mobile.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_postgres.py">
+      <Link>User Server\test_postgres.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_runtime_client.py">
+      <Link>User Server\test_runtime_client.py</Link>
     </Compile>
   </ItemGroup>
   <ItemGroup>
@@ -622,6 +655,7 @@
     <Folder Include="RAG\" />
     <Folder Include="Security\" />
     <Folder Include="Smoke\" />
+    <Folder Include="User Server\" />
   </ItemGroup>
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
   <Target Name="BeforeBuild" />

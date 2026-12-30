@@ -2,6 +2,7 @@ import datetime
 import ipaddress
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
@@ -15,6 +16,7 @@ from .ca_engine import RootCAEngine
 ADMIN_CLIENT_COMMON_NAME = "superadmin-workstation"
 ADMIN_CLIENT_ROLE = "admin_operator"
 ADMIN_DEVICE_VALIDITY_DAYS = 90
+USER_DEVICE_VALIDITY_DAYS = 90
 
 
 def admin_device_subject(*, legacy: bool = False) -> x509.Name:
@@ -225,6 +227,35 @@ class CertificateIssuer:
         """Подписывает открытый ключ устройства с фиксированным профилем администратора."""
         return sign_admin_device_certificate(
             public_key, serial_number, now, self.ca_engine.get_ca_cert(), self.ca_engine.get_ca_private_key()
+        )
+
+    def issue_user_device_certificate(
+        self,
+        public_key: rsa.RSAPublicKey,
+        now: datetime.datetime,
+    ) -> x509.Certificate:
+        """Выдаёт клиентский сертификат с новым идентификатором без переноса полей из CSR."""
+        ca = self.ca_engine.get_ca_cert()
+        subject = x509.Name([
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Platform"),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "user_device"),
+            x509.NameAttribute(NameOID.COMMON_NAME, f"user-{uuid4()}"),
+        ])
+        return (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(ca.subject)
+            .public_key(public_key)
+            .serial_number(x509.random_serial_number() | (1 << 158))
+            .not_valid_before(now)
+            .not_valid_after(min(ca.not_valid_after_utc, now + datetime.timedelta(days=USER_DEVICE_VALIDITY_DAYS)))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(admin_device_key_usage(), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca.public_key()), critical=False)
+            .sign(self.ca_engine.get_ca_private_key(), hashes.SHA256())
         )
 
     @staticmethod

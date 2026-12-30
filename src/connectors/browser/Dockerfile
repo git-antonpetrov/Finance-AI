@@ -3,8 +3,9 @@ WORKDIR /app
 COPY src/connectors/browser/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt && \
     install -d -m 700 -o 10001 -g 10001 /app/drivers
+RUN install -d -m 700 -o 10001 -g 10001 /app/user-check
 COPY src/common/__init__.py /app/src/common/
-COPY src/common/wire/__init__.py src/common/wire/connector.py /app/src/common/wire/
+COPY src/common/wire/__init__.py src/common/wire/connector.py src/common/wire/user_issuer.py /app/src/common/wire/
 COPY src/connectors/__init__.py src/connectors/service.py src/connectors/drivers.py src/connectors/probe.py /app/src/connectors/
 COPY src/connectors/browser/*.py /app/src/connectors/browser/
 ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp

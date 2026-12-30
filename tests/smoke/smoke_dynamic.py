@@ -165,7 +165,7 @@ class RuntimeClient:
 
 _CORE_STATUS = """
 from pathlib import Path
-listeners = {17000, 17001, 17002, 17003, 17004}
+listeners = {17000, 17001, 17002, 17003, 17004, 17005, 17006}
 for entry in Path('/proc/net/tcp').read_text().splitlines()[1:]:
     fields = entry.split()
     address, port = fields[1].split(':')
