@@ -1059,7 +1059,7 @@ def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_bui
     calls = []
     services = {
         "root-ca", "document-storage-init", "caddy-app", "caddy-rag", "agent-runtime", "document-worker",
-        "user-server", "user-edge", "connector-api", "tavily-driver",
+        "user-signer", "user-server", "user-edge", "connector-api", "tavily-driver",
     }
     monkeypatch.setattr(deploy, "check_operator_keys", lambda _: calls.append(["keys"]))
 

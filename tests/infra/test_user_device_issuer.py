@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from src.pki.user_device_issuer import IssuanceError, IssuerServer, UserDeviceIssuer
+from src.pki.user_device_issuer import IssuanceError, IssuerServer, UserDeviceIssuer, main as issuer_main
 from src.user_server.identity import verify_device_certificate
 
 
@@ -152,6 +152,35 @@ def test_invalid_proof_does_not_issue(tmp_path: Path, case: str) -> None:
     assert not issuer.ca_key_path.exists()
 
 
+def test_ca_extensions_secret_preflight_and_wiped_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет расширения CA, проверку секрета до генерации CA и fail-closed status."""
+    bad_data = tmp_path / "bad-data"
+    bad_pub = tmp_path / "bad-pub"
+    monkeypatch.setenv("USER_SIGNER_SECRET", "short")
+    monkeypatch.setenv("USER_SIGNER_DATA", str(bad_data))
+    monkeypatch.setenv("USER_CA_PUBLIC_DIR", str(bad_pub))
+    with pytest.raises(IssuanceError, match="invalid_signer_secret"):
+        issuer_main()
+    assert not (bad_data / "user-ca.key").exists()
+    assert not (bad_data / "user-ca.crt").exists()
+    assert not (bad_pub / "ca.crt").exists()
+
+    data_dir = tmp_path / "data"
+    pub_dir = tmp_path / "pub"
+    issuer = UserDeviceIssuer(data_dir, pub_dir)
+    ca = issuer.ensure_ca()
+    eku = ca.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+    assert eku.critical is True
+    assert list(eku.value) == [ExtendedKeyUsageOID.CLIENT_AUTH]
+    assert ca.extensions.get_extension_for_class(x509.SubjectKeyIdentifier) is not None
+
+    issuer.database_path.unlink()
+    issuer.ca_cert_path.unlink()
+    issuer.ca_key_path.unlink()
+    with pytest.raises(IssuanceError, match="issuer_unavailable"):
+        issuer.status({"attempt_id": str(uuid4()), "csr_sha256": "a" * 64})
+
+
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux SO_PEERCRED")
 def test_signer_socket_requires_uid_and_bearer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Проверяет UID и отдельный Bearer при реальном обмене HTTP через UDS."""
@@ -171,16 +200,19 @@ def test_signer_socket_requires_uid_and_bearer(tmp_path: Path, monkeypatch: pyte
                     client.settimeout(5)
                     client.connect(str(path))
                     connection.sock = client
-                    connection.request(
-                        "POST",
-                        "/v1/issue",
-                        json.dumps(admission),
-                        {
-                            "Authorization": "Bearer " + credential,
-                            "X-Request-ID": str(uuid4()),
-                            "Content-Type": "application/json",
-                        },
-                    )
+                    try:
+                        connection.request(
+                            "POST",
+                            "/v1/issue",
+                            json.dumps(admission),
+                            {
+                                "Authorization": "Bearer " + credential,
+                                "X-Request-ID": str(uuid4()),
+                                "Content-Type": "application/json",
+                            },
+                        )
+                    except BrokenPipeError:
+                        assert expected == 403
                     response = connection.getresponse()
                     assert response.status == expected
                     assert token.encode() not in response.read()

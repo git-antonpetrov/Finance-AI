@@ -102,6 +102,8 @@
         request_header -X-Owner-ID
         request_header -X-Subject
         request_header -X-User-ID
+        request_header -X-Real-IP
+        request_header -X-Forwarded-For
         request_header -Authorization
         request_header -Cookie
         request_body {
@@ -111,6 +113,8 @@
             header Cache-Control "no-store"
             reverse_proxy user-edge:8080 {
                 header_up X-Proxy-Secret "{$PROXY_ENROLL_SECRET}"
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
                 transport http {
                     response_header_timeout 20s
                     read_timeout 20s
@@ -119,7 +123,15 @@
             }
         }
         handle @association {
-            reverse_proxy user-edge:8080
+            reverse_proxy user-edge:8080 {
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
+                transport http {
+                    response_header_timeout 20s
+                    read_timeout 20s
+                    write_timeout 20s
+                }
+            }
         }
         respond "Not Found" 404
     }
@@ -239,6 +251,26 @@ import mobile-{$USER_API_ENABLED:false}
             }
         }
     }
+}
+
+# Explicitly reject unmatched edge traffic so disabled mobile routes cannot
+# fall through to an implicit TLS policy or an empty 200 response.
+10.90.10.10:443 {
+    tls /etc/caddy/edge/caddy.crt /etc/caddy/edge/caddy.key {
+        protocols tls1.3
+        client_auth {
+            mode require_and_verify
+            trust_pool file {
+                pem_file /etc/caddy/certs/ca.crt
+                pem_file /etc/caddy/admin-device-renewal/ca.crt
+            }
+        }
+    }
+    abort
+}
+
+10.90.10.10:80 {
+    abort
 }
 
 # Локальный healthcheck отвечает внутри контейнера.

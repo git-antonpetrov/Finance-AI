@@ -162,6 +162,8 @@ class UserDeviceIssuer:
             .not_valid_after(moment + timedelta(days=3650))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
             .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .sign(key, hashes.SHA256())
         )
         with self.ca_key_path.open("xb") as stream:
@@ -299,7 +301,7 @@ class UserDeviceIssuer:
         _validate_attempt(request["attempt_id"])
         if not isinstance(request["csr_sha256"], str) or not SHA256_RE.fullmatch(request["csr_sha256"]):
             raise IssuanceError("invalid_csr")
-        if not self.database_path.exists() and not self.ca_cert_path.exists():
+        if not self.database_path.exists() and not self.ca_cert_path.exists() and not (self.public_dir / "ca.crt").exists():
             raise IssuanceError("not_found")
         with closing(self._journal()) as db:
             row = db.execute(
@@ -408,15 +410,20 @@ class _Handler(socketserver.StreamRequestHandler):
         self.wfile.write(header.encode() + payload)
 
 
+def _signer_authorization() -> bytes:
+    """Проверяет секрет внутреннего сокета до инициализации CA и запуска сервера."""
+    token = os.environ.get("USER_SIGNER_SECRET", "")
+    if not token.isascii() or not token.isprintable() or len(token) < 32 or len(set(token)) < 16:
+        raise IssuanceError("invalid_signer_secret")
+    return f"Bearer {token}".encode()
+
+
 class IssuerServer(socketserver.TCPServer):
     """Ограничивает UDS издателя одним UID и networkless процессом."""
 
     def __init__(self, path: Path, issuer: UserDeviceIssuer, allowed_uid: int = DEFAULT_UID) -> None:
         """Создаёт сервер сокета с фиксированным владельцем."""
-        token = os.environ.get("USER_SIGNER_SECRET", "")
-        if not token.isascii() or not token.isprintable() or len(token) < 32 or len(set(token)) < 16:
-            raise IssuanceError("invalid_signer_secret")
-        self.authorization = f"Bearer {token}".encode()
+        self.authorization = _signer_authorization()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.unlink(missing_ok=True)
         self.address_family = socket.AF_UNIX
@@ -429,6 +436,7 @@ class IssuerServer(socketserver.TCPServer):
 def main() -> int:
     """Запускает networkless UDS издатель."""
     os.umask(0o077)
+    _signer_authorization()
     issuer = UserDeviceIssuer(
         os.getenv("USER_SIGNER_DATA", "/var/lib/user-signer"), os.getenv("USER_CA_PUBLIC_DIR", "/export/user-ca")
     )
