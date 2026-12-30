@@ -15,12 +15,26 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from . import authority, entitlements, issuer, storage
+from .account import AccountService, ResourceMissing, StateConflict
 from .identity import IdentityError
 from .mobile import current_subject, router
 from .runtime_client import OWNER_ROUTES, RuntimeClient, RuntimeProtocolError, validate_request_id
-from .sessions import RegistrationConflict, SessionService
+from .sessions import (
+    ProofRequired,
+    RegistrationConflict,
+    RequestConflict,
+    SecretAlreadyIssued,
+    SessionExpired,
+    SessionService,
+)
 from .settings import Settings
 from .storage import Throttled, UserStore
+
+_NEW_IDENTITY_PREFIXES = (
+    "/user/v1/session/",
+    "/user/v1/account/",
+    "/user/v1/devices/revoke",
+)
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict:
@@ -90,6 +104,7 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
                 raise RuntimeError("unsupported user schema")
             application.state.user_store = UserStore(pool, config)
             application.state.sessions = SessionService(application.state.user_store)
+            application.state.account = AccountService(application.state.user_store, application.state.sessions)
             worker = asyncio.create_task(entitlements.recover(application.state.user_store, config))
             try:
                 async with issuer.listeners(application.state.user_store):
@@ -120,14 +135,33 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             return Response(status_code=413)
         except (ValueError, RecursionError):
             return Response(status_code=400)
+        path = request.scope["path"]
         try:
             response = await call_next(request)
+        except ProofRequired:
+            response = JSONResponse({"detail": "proof_required"}, status_code=403)
+        except SessionExpired:
+            response = JSONResponse({"detail": "expired"}, status_code=410)
+        except RequestConflict:
+            response = JSONResponse({"detail": "request_conflict"}, status_code=409)
+        except SecretAlreadyIssued:
+            response = JSONResponse({"detail": "secret_already_issued"}, status_code=409)
+        except StateConflict:
+            response = JSONResponse({"detail": "state_conflict"}, status_code=409)
+        except ResourceMissing:
+            response = JSONResponse({"detail": "not_found"}, status_code=404)
         except IdentityError:
-            response = JSONResponse({"detail": "authentication failed"}, status_code=401)
+            detail = "invalid_proof" if path.startswith(_NEW_IDENTITY_PREFIXES) else "authentication failed"
+            response = JSONResponse({"detail": detail}, status_code=401)
         except RegistrationConflict:
             response = JSONResponse({"detail": "registration conflict"}, status_code=409)
-        except Throttled:
-            response = JSONResponse({"detail": "too many attempts"}, status_code=429)
+        except Throttled as exc:
+            if path.startswith(_NEW_IDENTITY_PREFIXES):
+                retry = exc.args[0] if exc.args else 60
+                response = JSONResponse({"detail": "rate_limited"}, status_code=429)
+                response.headers["Retry-After"] = str(int(retry))
+            else:
+                response = JSONResponse({"detail": "too many attempts"}, status_code=429)
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, InvalidTag):
             response = JSONResponse({"detail": "service unavailable"}, status_code=503)
         response.headers["Cache-Control"] = "no-store"

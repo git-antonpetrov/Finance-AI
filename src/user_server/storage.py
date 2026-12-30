@@ -132,6 +132,15 @@ class UserStore:
         if attempts > 10:
             raise Throttled
 
+    async def record_challenge_failure(self, challenge_id: UUID) -> None:
+        """Увеличивает счётчик неудачных проверок challenge в отдельной транзакции."""
+        async with self.pool.acquire() as db, db.transaction():
+            await db.execute(
+                """UPDATE challenges SET attempts=attempts+1
+                   WHERE challenge_id=$1 AND consumed_at IS NULL AND cancelled_at IS NULL AND attempts<5""",
+                challenge_id,
+            )
+
 
 async def lock_owner(db: asyncpg.Connection, subject: UUID) -> None:
     """Сериализует проверки, смену тарифа, изменение полномочий и отзыв устройств владельца."""
