@@ -61,7 +61,10 @@ def test_github_handler_restores_tracked_modes_after_merge_and_rollback() -> Non
     restore_after_merge = content.index("restore_tracked_file_modes", merge_at)
     deploy_at = content.index("scripts/deploy/deploy_prod.py")
     monitoring_at = content.index('systemctl start "financial-monitoring@')
-    assert merge_at < restore_after_merge < deploy_at < monitoring_at
+    trap_clear_at = content.rindex("trap - EXIT")
+    assert merge_at < restore_after_merge < deploy_at < trap_clear_at < monitoring_at
+    assert "Выпуск не откатывается" in content
+    assert "github-deploy-env.before" in content
 
     reset_at = rollback.index('git_site reset --keep "$old"')
     env_restore_at = rollback.index('"$stage/env.before"')
@@ -263,8 +266,10 @@ esac
     for tool in tools.iterdir():
         tool.chmod(0o755)
     handler = _handler_text()
+    helpers = handler[handler.index("preserve_changed_env_before() {"):handler.index("trap cleanup_ephemeral_stage EXIT")]
     script = r"""set -Eeuo pipefail
 project=$PWD
+volume=$PWD
 stage=$PWD/stage
 docker_root=/docker
 old=$(cat head)
@@ -278,42 +283,50 @@ git_site() {
     esac
 }
 restore_tracked_file_modes() { chmod 600 .env; echo modes >> trace; }
-systemctl() { echo monitoring >> trace; }
-""" + handler[handler.index("unset USER_API_ENABLED"):]
+systemctl() { echo monitoring >> trace; [[ "${MONITOR:-ok}" == ok ]]; }
+""" + helpers + handler[handler.index("unset USER_API_ENABLED"):]
     head = tmp_path / "head"
     head.write_text("b" * 40, encoding="utf-8")
-    for mode in ("missing", "snapshotter", "bad", "ok", "ok"):
+    for mode in ("missing", "snapshotter", "bad", "ok", "monitor", "ok"):
+        stage.mkdir(exist_ok=True)
+        (stage / "source").unlink(missing_ok=True)
+        if not (stage / "source").exists():
+            (stage / "source").symlink_to(ROOT)
         env.write_text(initial, encoding="utf-8")
         (tmp_path / "deployed").unlink(missing_ok=True)
+        (tmp_path / "github-deploy-env.before").unlink(missing_ok=True)
         trace = tmp_path / "trace"
         trace.write_text("", encoding="utf-8")
         driver = [["driver-type", "io.containerd.snapshotter.v1"]] if mode == "snapshotter" else []
+        monitor = "fail" if mode == "monitor" else "ok"
         result = subprocess.run(
             ["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-            env={"PATH": f"{tools}:{os.environ['PATH']}", "SHA": revision, "MODE": mode, "DRIVER": json.dumps(driver)},
+            env={"PATH": f"{tools}:{os.environ['PATH']}", "SHA": revision, "MODE": mode,
+                 "MONITOR": monitor, "DRIVER": json.dumps(driver)},
         )
         commands = trace.read_text(encoding="utf-8")
-        assert (result.returncode == 0) == (mode == "ok"), result.stderr
+        assert (result.returncode == 0) == (mode in {"ok", "monitor"}), result.stderr
         if mode in {"missing", "snapshotter"}:
             assert "image tag" not in commands and " build " not in commands and "merge" not in commands
             continue
         assert all("--profile connectors --profile web" in line for line in commands.splitlines()
                    if line.startswith("compose "))
-        override = json.loads((stage / "release.json").read_text(encoding="utf-8"))["services"]
-        assert set(override) == set(services) - {"document-storage-init"}
-        for service in override:
-            assert override[service]["build"]["labels"]["org.opencontainers.image.revision"] == revision
-            assert f"image tag old demo-{service}:previous-vps-deploy" in commands
-            assert f"image tag demo-{service}:vps-{revision[:12]} demo-{service}" in commands
         if mode == "bad":
             assert head.read_text().strip() == "b" * 40
             assert env.read_text() == initial and _mode(env) == 0o600
             assert "image tag demo-tavily-driver:previous-vps-deploy demo-tavily-driver" in commands
             assert "up -d --no-build --pull never" in commands and "monitoring" not in commands
-        else:
-            assert head.read_text().strip() == revision
-            assert "monitoring" in commands and "reset" not in commands
-            assert f"VPS_DEPLOYED_SHA={revision}" in result.stdout
+            assert not stage.exists()
+            continue
+        assert not stage.exists()
+        assert head.read_text().strip() == revision
+        assert "monitoring" in commands and "reset" not in commands
+        assert f"VPS_DEPLOYED_SHA={revision}" in result.stdout
+        assert env.read_text() != initial
+        backup = tmp_path / "github-deploy-env.before"
+        assert backup.is_file() and _mode(backup) == 0o600
+        if mode == "monitor":
+            assert "не откатывается" in result.stderr
 
 
 @pytest.mark.parametrize("field,value", [

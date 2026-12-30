@@ -134,6 +134,28 @@ mapper=$(basename "$mount_source")
     exit 1
 }
 stage=$(mktemp -d "$volume/github-deploy.XXXXXXXX")
+# Удаляет только собственный эфемерный каталог выпуска. Изменённый env.before
+# сохраняет рядом с томом, если рабочий .env уже отличается от копии.
+preserve_changed_env_before() {
+    if [[ -f "$stage/env.before" && -f "$project/.env" ]] && ! cmp -s "$stage/env.before" "$project/.env"; then
+        local backup="$volume/github-deploy-env.before"
+        cp --preserve=mode,ownership -- "$stage/env.before" "$backup"
+        chmod 600 -- "$backup"
+        printf 'Сохранена копия .env: %s\n' "$backup"
+        return 0
+    fi
+    return 1
+}
+cleanup_ephemeral_stage() {
+    local status=$?
+    trap - EXIT
+    if [[ -n "${stage:-}" && -d "$stage" ]]; then
+        preserve_changed_env_before || true
+        rm -rf -- "$stage"
+    fi
+    exit "$status"
+}
+trap cleanup_ephemeral_stage EXIT
 mkdir "$stage/source"
 git_site archive "$revision" | (umask 022; tar -xf - -C "$stage/source")
 cp --preserve=mode,ownership -- .env "$stage/env.before"
@@ -234,6 +256,10 @@ rollback() {
     cp --preserve=mode,ownership -- "$stage/env.before" .env || exit 1
     restore_tracked_file_modes
     "${live[@]}" up -d --no-build --pull never
+    if [[ -n "${stage:-}" && -d "$stage" ]]; then
+        preserve_changed_env_before || true
+        rm -rf -- "$stage"
+    fi
     exit "$status"
 }
 
@@ -256,12 +282,15 @@ for service in "${services[@]}"; do
     test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$revision"
     printf 'Проверен образ %s: %s\n' "$service" "$revision"
 done
-systemctl start "financial-monitoring@${name}.service"
 test "$(git_site rev-parse HEAD)" = "$revision"
 test -z "$(git_site status --porcelain)"
 trap - EXIT
+if ! systemctl start "financial-monitoring@${name}.service"; then
+    echo 'Предупреждение: не удалось запустить службу мониторинга. Выпуск не откатывается.' >&2
+fi
 if cmp -s "$stage/env.before" .env; then
-    rm -- "$stage/env.before"
     echo 'Рабочий .env не изменился.'
 fi
+preserve_changed_env_before || true
+rm -rf -- "$stage"
 printf 'VPS_DEPLOYED_SHA=%s\n' "$revision"
