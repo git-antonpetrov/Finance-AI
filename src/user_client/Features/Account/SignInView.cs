@@ -28,9 +28,11 @@ internal sealed class SignInView : ScrollView
         {
             stack.Add(AccountChrome.Text("Сертификат устройства больше не действует. Восстанови доступ или подключи устройство заново.", 16, "Muted"));
             var recover = AccountChrome.Action("Восстановить доступ", true);
-            recover.Clicked += (_, _) =>
+            recover.Clicked += async (_, _) =>
             {
                 workspace.Purpose = "recover";
+                await workspace.Onboarding.PrepareAsync(default, true);
+                workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
                 workspace.Gate = WorkspaceGate.Recovery;
                 workspace.Notify();
             };
@@ -71,9 +73,14 @@ internal sealed class SignInView : ScrollView
             ("Восстановить доступ", "recover") })
         {
             var button = AccountChrome.Action(label);
-            button.Clicked += (_, _) =>
+            button.Clicked += async (_, _) =>
             {
                 workspace.Purpose = purpose;
+                if (purpose is "recover" or "add")
+                {
+                    await workspace.Onboarding.PrepareAsync(default, true);
+                    workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
+                }
                 workspace.Gate = purpose == "recover" ? WorkspaceGate.Recovery : WorkspaceGate.Onboarding;
                 workspace.Notify();
             };

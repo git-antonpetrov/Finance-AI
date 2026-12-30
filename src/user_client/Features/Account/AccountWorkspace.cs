@@ -33,6 +33,9 @@ public sealed class AccountWorkspace
     public AccountSnapshot? Profile { get; set; }
     public FactorSetup? Setup { get; set; }
     public BackupSet? Backup { get; set; }
+    public bool BackupAcknowledged { get; set; }
+    public string? GrantAction { get; set; }
+    public GrantBook Grants { get; } = new();
     public Guid? ContactChallenge { get; set; }
     public string Status { get; set; } = "Подключаем устройство…";
     public string? Error { get; set; }
@@ -54,9 +57,12 @@ public sealed class AccountWorkspace
     public void ClearSecrets()
     {
         Backup = null;
+        BackupAcknowledged = false;
         Setup = null;
         Challenge = null;
         Grant = null;
+        GrantAction = null;
+        Grants.Clear();
         ContactChallenge = null;
         Error = null;
     }

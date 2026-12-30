@@ -150,7 +150,7 @@ internal sealed class SettingsView : Grid
         var reauth = AccountChrome.Action("Подтвердить пароль", true);
         reauth.Clicked += async (_, _) => await ReauthAsync("/account/password");
         detail.Add(reauth);
-        if (workspace.Grant != null)
+        if (workspace.Grants.Matches("/account/password"))
         {
             detail.Add(nextPassword);
             var change = AccountChrome.Action("Сменить пароль", true);
@@ -158,7 +158,8 @@ internal sealed class SettingsView : Grid
             {
                 try
                 {
-                    await workspace.Account.ChangePasswordAsync(workspace.Grant.GrantId, nextPassword.Text ?? "", default);
+                    var grant = ConsumeGrant("/account/password");
+                    await workspace.Account.ChangePasswordAsync(grant.GrantId, nextPassword.Text ?? "", default);
                     ClearSecrets();
                     workspace.Profile = null;
                     workspace.Gate = WorkspaceGate.SignIn;
@@ -184,7 +185,8 @@ internal sealed class SettingsView : Grid
                 await EnsureGrantAsync("/account/contact/start");
                 if (workspace.Grant == null)
                     return;
-                var challenge = await workspace.Account.StartContactAsync(workspace.Grant.GrantId,
+                var grant = ConsumeGrant("/account/contact/start");
+                var challenge = await workspace.Account.StartContactAsync(grant.GrantId,
                     channel.SelectedItem?.ToString() ?? "email", contact.Text ?? "", default);
                 workspace.ContactChallenge = challenge.ChallengeId;
                 workspace.Error = null;
@@ -227,7 +229,8 @@ internal sealed class SettingsView : Grid
                     await EnsureGrantAsync("/account/factors/remove");
                     if (workspace.Grant == null)
                         return;
-                    await workspace.Account.RemoveFactorAsync(workspace.Grant.GrantId, factor.FactorId, default);
+                    var grant = ConsumeGrant("/account/factors/remove");
+                    await workspace.Account.RemoveFactorAsync(grant.GrantId, factor.FactorId, default);
                     await LoadAsync();
                 }
                 catch (Exception ex) { workspace.Fail(ex); Render(); }
@@ -268,7 +271,9 @@ internal sealed class SettingsView : Grid
                 await EnsureGrantAsync("/account/backup/rotate");
                 if (workspace.Grant == null)
                     return;
-                workspace.Backup = await workspace.Account.RotateBackupAsync(workspace.Grant.GrantId, default);
+                var grant = ConsumeGrant("/account/backup/rotate");
+                workspace.Backup = await workspace.Account.RotateBackupAsync(grant.GrantId, default);
+                workspace.BackupAcknowledged = false;
             }
             catch (Exception ex) { workspace.Fail(ex); }
             Render();
@@ -282,9 +287,20 @@ internal sealed class SettingsView : Grid
     private void RenderBackupCodes()
     {
         detail.Add(AccountChrome.Text("Сохрани коды отдельно. Автоматическое копирование отключено.", 16, "Muted"));
-        foreach (var item in workspace.Backup!.Codes)
-            detail.Add(AccountChrome.Text($"{item.Number}. {item.Code}", 16, "Ink"));
-        detail.Add(AccountChrome.Text($"Введи код номер {workspace.Backup.VerifyNumber}.", 16, "Muted"));
+        if (!workspace.BackupAcknowledged)
+        {
+            foreach (var item in workspace.Backup!.Codes)
+                detail.Add(AccountChrome.Text($"{item.Number}. {item.Code}", 16, "Ink"));
+            var saved = AccountChrome.Action("Я сохранил коды — перейти к проверке", true);
+            saved.Clicked += (_, _) =>
+            {
+                workspace.BackupAcknowledged = true;
+                Render();
+            };
+            detail.Add(saved);
+            return;
+        }
+        detail.Add(AccountChrome.Text($"Введи код номер {workspace.Backup!.VerifyNumber}.", 16, "Muted"));
         detail.Add(code);
         var confirm = AccountChrome.Action("Подтвердить сохранение", true);
         confirm.Clicked += async (_, _) =>
@@ -294,6 +310,7 @@ internal sealed class SettingsView : Grid
                 await workspace.Account.ConfirmBackupAsync(workspace.Backup.SetId, workspace.Backup.VerifyNumber,
                     code.Text ?? "", default);
                 workspace.Backup = null;
+                workspace.BackupAcknowledged = false;
                 await LoadAsync();
             }
             catch (Exception ex) { workspace.Fail(ex); Render(); }
@@ -338,12 +355,15 @@ internal sealed class SettingsView : Grid
                     await EnsureGrantAsync("/devices/revoke");
                     if (workspace.Grant == null)
                         return;
-                    await workspace.Account.RevokeDeviceAsync(workspace.Grant.GrantId, device.DeviceId, default);
+                    var grant = ConsumeGrant("/devices/revoke");
+                    await workspace.Account.RevokeDeviceAsync(grant.GrantId, device.DeviceId, default);
                     if (device.Current)
                     {
                         await workspace.Session.LockAsync(true);
-                        workspace.Gate = WorkspaceGate.Recovery;
                         workspace.Purpose = "recover";
+                        await workspace.Onboarding.PrepareAsync(default, true);
+                        workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
+                        workspace.Gate = WorkspaceGate.Recovery;
                     }
                     else
                         await LoadAsync();
@@ -418,7 +438,8 @@ internal sealed class SettingsView : Grid
             try
             {
                 workspace.Grant = await workspace.Account.VerifyReauthAsync(workspace.Challenge.ChallengeId,
-                    new JsonObject { ["kind"] = "totp", ["code"] = code.Text }, default);
+                    new JsonObject { ["kind"] = "totp", ["code"] = code.Text }, workspace.GrantAction ?? "", default);
+                workspace.Grants.Issue(workspace.Grant);
                 workspace.Challenge = null;
             }
             catch (Exception ex) { workspace.Fail(ex); }
@@ -434,7 +455,10 @@ internal sealed class SettingsView : Grid
             var (challenge, grant) = await workspace.Account.ReauthAsync(action, password.Text ?? "", default);
             password.Text = "";
             workspace.Challenge = challenge;
+            workspace.GrantAction = action;
             workspace.Grant = grant;
+            if (grant != null)
+                workspace.Grants.Issue(grant);
             workspace.Error = null;
         }
         catch (Exception ex) { workspace.Fail(ex); }
@@ -443,9 +467,20 @@ internal sealed class SettingsView : Grid
 
     private async Task EnsureGrantAsync(string action)
     {
-        if (workspace.Grant != null && workspace.Grant.ExpiresAt > DateTimeOffset.UtcNow)
+        if (workspace.Grants.Matches(action))
+        {
+            workspace.Grant = workspace.Grants.Current;
             return;
+        }
+        workspace.Grant = null;
         await ReauthAsync(action);
+    }
+
+    private AccessGrant ConsumeGrant(string action)
+    {
+        var grant = workspace.Grants.Consume(action);
+        workspace.Grant = null;
+        return grant;
     }
 
     private async Task StartFactorAsync(string method)
@@ -455,7 +490,8 @@ internal sealed class SettingsView : Grid
             await EnsureGrantAsync("/account/factors/start");
             if (workspace.Grant == null)
                 return;
-            workspace.Setup = await workspace.Account.StartFactorAsync(workspace.Grant.GrantId, method, default);
+            var grant = ConsumeGrant("/account/factors/start");
+            workspace.Setup = await workspace.Account.StartFactorAsync(grant.GrantId, method, default);
             if (method == "passkey" && workspace.Setup.Options is { } options)
             {
                 var credential = await workspace.Account.CreatePasskeyAsync(options, default);
@@ -482,7 +518,10 @@ internal sealed class SettingsView : Grid
         workspace.Setup = null;
         code.Text = "";
         if (result.TryGetProperty("set_id", out _))
+        {
             workspace.Backup = AccountParser.Backup(result);
+            workspace.BackupAcknowledged = false;
+        }
         else
             await LoadAsync();
         Render();
@@ -500,7 +539,15 @@ internal sealed class SettingsView : Grid
             workspace.Fail(ex);
             if (ex is AccountFault { Status: 401 })
             {
-                workspace.Gate = workspace.SignIn.CertificateRejected ? WorkspaceGate.Recovery : WorkspaceGate.SignIn;
+                if (workspace.SignIn.CertificateRejected)
+                {
+                    workspace.Purpose = "recover";
+                    await workspace.Onboarding.PrepareAsync(default, true);
+                    workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
+                    workspace.Gate = WorkspaceGate.Recovery;
+                }
+                else
+                    workspace.Gate = WorkspaceGate.SignIn;
                 workspace.Notify();
                 return;
             }
@@ -514,6 +561,9 @@ internal sealed class SettingsView : Grid
         nextPassword.Text = "";
         code.Text = "";
         workspace.Backup = null;
+        workspace.BackupAcknowledged = false;
         workspace.Setup = null;
+        workspace.Grant = null;
+        workspace.Grants.Clear();
     }
 }

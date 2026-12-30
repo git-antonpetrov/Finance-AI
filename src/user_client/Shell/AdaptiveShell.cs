@@ -91,8 +91,16 @@ internal sealed class AdaptiveShell : ContentPage
                     workspace.Profile = await workspace.Account.GetAsync(token);
                     workspace.Gate = WorkspaceGate.Ready;
                 }
+                else if (workspace.SignIn.CertificateRejected)
+                {
+                    workspace.Purpose = "recover";
+                    workspace.Attempt = await workspace.Onboarding.ResumeAsync(token);
+                    await workspace.Onboarding.PrepareAsync(token, true);
+                    workspace.Attempt = await workspace.Onboarding.ResumeAsync(token);
+                    workspace.Gate = WorkspaceGate.Recovery;
+                }
                 else
-                    workspace.Gate = workspace.SignIn.CertificateRejected ? WorkspaceGate.Recovery : WorkspaceGate.SignIn;
+                    workspace.Gate = WorkspaceGate.SignIn;
                 status.Text = "Устройство подключено. Для продолжения нужен вход.";
             }
             else
@@ -145,11 +153,7 @@ internal sealed class AdaptiveShell : ContentPage
         locked = false;
         activity.Dispose();
         activity = new();
-        frame.IsVisible = true;
-        curtain.IsVisible = false;
         workspace.Gate = WorkspaceGate.Locked;
-        curtain.IsVisible = true;
-        frame.IsVisible = false;
         ShowGate();
     }
 
@@ -165,6 +169,11 @@ internal sealed class AdaptiveShell : ContentPage
         {
             curtain.IsVisible = true;
             frame.IsVisible = false;
+        }
+        else
+        {
+            curtain.IsVisible = false;
+            frame.IsVisible = true;
         }
         if (workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Recovery)
             onboarding.Render();

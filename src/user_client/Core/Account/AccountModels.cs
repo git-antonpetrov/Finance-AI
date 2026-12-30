@@ -32,7 +32,7 @@ public sealed record AccountSnapshot(string Subject, string? Login, ContactRecor
 
 public sealed record SessionChallenge(Guid ChallengeId, string[] Methods, JsonElement? Options, DateTimeOffset ExpiresAt);
 
-public sealed record AccessGrant(Guid GrantId, DateTimeOffset ExpiresAt);
+public sealed record AccessGrant(Guid GrantId, DateTimeOffset ExpiresAt, string Action);
 
 public sealed record FactorSetup(Guid SetupId, string Method, DateTimeOffset ExpiresAt, string? Uri, JsonElement? Options);
 
@@ -67,8 +67,8 @@ public static class AccountParser
         json.TryGetProperty("options", out var options) ? options.Clone() : null,
         json.GetProperty("expires_at").GetDateTimeOffset());
 
-    public static AccessGrant Grant(JsonElement json) =>
-        new(json.GetProperty("grant_id").GetGuid(), json.GetProperty("expires_at").GetDateTimeOffset());
+    public static AccessGrant Grant(JsonElement json, string action) =>
+        new(json.GetProperty("grant_id").GetGuid(), json.GetProperty("expires_at").GetDateTimeOffset(), action);
 
     public static AccountSnapshot Account(JsonElement json) => new(
         json.GetProperty("subject").GetString()!,

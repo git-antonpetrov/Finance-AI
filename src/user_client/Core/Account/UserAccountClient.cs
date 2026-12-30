@@ -18,15 +18,16 @@ public sealed class UserAccountClient(SessionCoordinator session, EnrollmentClie
             new JsonObject { ["action"] = action, ["password"] = password }, cancellation);
         if (json.TryGetProperty("challenge_id", out _))
             return (AccountParser.Challenge(json), null);
-        return (null, AccountParser.Grant(json));
+        return (null, AccountParser.Grant(json, action));
     }
 
-    public Task<AccessGrant> VerifyReauthAsync(Guid challengeId, JsonObject proof, CancellationToken cancellation) =>
+    public Task<AccessGrant> VerifyReauthAsync(Guid challengeId, JsonObject proof, string action,
+        CancellationToken cancellation) =>
         CallAsync("/user/v1/account/verify", new JsonObject
         {
             ["challenge_id"] = challengeId.ToString(),
             ["proof"] = proof
-        }, json => AccountParser.Grant(json), cancellation);
+        }, json => AccountParser.Grant(json, action), cancellation);
 
     public async Task ChangePasswordAsync(Guid grantId, string newPassword, CancellationToken cancellation)
     {

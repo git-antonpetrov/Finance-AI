@@ -167,22 +167,29 @@ internal sealed class OnboardingView : ScrollView
         else
         {
             stack.Add(AccountChrome.Text("Сохрани резервные коды отдельно. Они показываются один раз и никуда не копируются автоматически.", 16, "Muted"));
-            if (workspace.Backup != null)
+            if (workspace.Backup != null && !workspace.BackupAcknowledged)
             {
                 foreach (var item in workspace.Backup.Codes)
                     stack.Add(AccountChrome.Text($"{item.Number}. {item.Code}", 16, "Ink"));
-                stack.Add(AccountChrome.Text($"Введи код номер {workspace.Backup.VerifyNumber}.", 16, "Muted"));
+                var saved = AccountChrome.Action("Я сохранил коды — перейти к проверке", true);
+                saved.Clicked += (_, _) =>
+                {
+                    workspace.BackupAcknowledged = true;
+                    Render();
+                };
+                stack.Add(saved);
             }
-            else
-                stack.Add(AccountChrome.Text("Список кодов недоступен. Перезапусти подготовку фактора.", 16, "Ink"));
-            stack.Add(code);
-            if (workspace.Backup != null)
+            else if (workspace.Backup != null)
             {
+                stack.Add(AccountChrome.Text($"Введи код номер {workspace.Backup.VerifyNumber}.", 16, "Muted"));
+                stack.Add(code);
                 var confirm = AccountChrome.Action("Подтвердить сохранение", true);
                 confirm.Clicked += async (_, _) => await Run(() => workspace.Onboarding.ConfirmBackupAsync(
                     workspace.Backup.SetId, workspace.Backup.VerifyNumber, code.Text ?? "", default));
                 stack.Add(confirm);
             }
+            else
+                stack.Add(AccountChrome.Text("Список кодов недоступен. Перезапусти подготовку фактора.", 16, "Ink"));
             var restart = AccountChrome.Action("Подготовить фактор заново");
             restart.Clicked += async (_, _) => await Run(() => workspace.Onboarding.RestartSetupAsync(default));
             stack.Add(restart);
@@ -201,7 +208,7 @@ internal sealed class OnboardingView : ScrollView
             stack.Add(agree);
             var complete = AccountChrome.Action("Завершить регистрацию", true);
             complete.Clicked += async (_, _) => await Run(() => workspace.Onboarding.CompleteAsync(
-                "first", password.Text, consent.IsToggled, workspace.Attempt?.ConsentVersion ?? "1", null, default));
+                "first", password.Text, consent.IsToggled, workspace.Attempt?.ConsentVersion, null, default));
             stack.Add(complete);
         }
         else if (purpose == "recover")
@@ -279,6 +286,7 @@ internal sealed class OnboardingView : ScrollView
         try
         {
             workspace.Attempt = await action();
+            workspace.BackupAcknowledged = false;
             if (workspace.Attempt.Phase == "backup_pending" &&
                 workspace.Attempt.Data.ValueKind == System.Text.Json.JsonValueKind.Object &&
                 workspace.Attempt.Data.TryGetProperty("codes", out _))
@@ -309,5 +317,6 @@ internal sealed class OnboardingView : ScrollView
         backup.Text = "";
         secret.Text = "";
         workspace.Backup = null;
+        workspace.BackupAcknowledged = false;
     }
 }

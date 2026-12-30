@@ -362,6 +362,120 @@ public class AccountTests
     }
 
     [Fact]
+    public void LockUnlockAndPasswordFallbackChangeGate()
+    {
+        Assert.Equal(UnlockDestination.Ready, GateFlow.AfterBiometric(true));
+        Assert.Equal(UnlockDestination.Locked, GateFlow.AfterBiometric(false));
+        Assert.Equal(UnlockDestination.SignIn, GateFlow.AfterPasswordFallback());
+    }
+
+    [Fact]
+    public async Task RevokedUnexpiredCertificateStartsReplacementRecovery()
+    {
+        var keys = new TestKeys();
+        var store = new MemoryStore();
+        var current = Issue(keys);
+        await store.WriteAsync("device", JsonSerializer.SerializeToUtf8Bytes(
+            new EnrollmentState(Guid.NewGuid(), "bound", Guid.NewGuid(), null, current, Guid.NewGuid())));
+        var leaf = Issue(keys);
+        Guid device = Guid.NewGuid();
+        using var enrollment = new EnrollmentClient(Hosts, keys, store,
+            new UserApi(new Stub(request => Reply(request, leaf, device)), Hosts.Enrollment, true));
+        Assert.Equal("bound", (await enrollment.PrepareAsync(default)).Phase);
+        var onboarding = new OnboardingCoordinator(enrollment);
+        var started = await onboarding.StartAsync("recover", "demo", "email", "demo@example.org", default);
+        Assert.Equal("contact", started.Phase);
+        Assert.Equal(1, keys.Created);
+        Assert.Equal("ready", (await onboarding.VerifyContactAsync("123456", default)).Phase);
+        Assert.Equal("bound", (await onboarding.CompleteAsync("recover", "new password 12", false, null, null, default)).Phase);
+    }
+
+    [Fact]
+    public async Task RenewalPromotionOpensPendingLeafBeforeCurrent()
+    {
+        var inner = new TestKeys();
+        var keys = new AliasKeys(inner);
+        var store = new MemoryStore();
+        var currentLeaf = Issue(inner);
+        var pendingLeaf = Issue(inner);
+        Guid currentAlias = Guid.NewGuid();
+        Guid pendingAlias = Guid.NewGuid();
+        Guid device = Guid.NewGuid();
+        await store.WriteAsync("device", JsonSerializer.SerializeToUtf8Bytes(
+            new EnrollmentState(currentAlias, "bound", Guid.NewGuid(), null, currentLeaf, device)));
+        await store.WriteAsync("enrollment", JsonSerializer.SerializeToUtf8Bytes(
+            new EnrollmentState(pendingAlias, "bound", Guid.NewGuid(), null, pendingLeaf, device)));
+        inner.Handler = request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/v1/session/start")
+                return Task.FromResult(Json(new { access_token = "access", refresh_token = "refresh", token_type = "bearer" }));
+            if (path == "/user/v1/account/get")
+                return Task.FromResult(Json(AccountPayload("owner", device)));
+            if (path == "/user/v1/profile")
+                return Task.FromResult(Json(new { subject = "owner" }));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        };
+        using var enrollment = new EnrollmentClient(Hosts, keys, store);
+        var session = new SessionCoordinator(store, new RequestJournal(store));
+        var signIn = new SignInCoordinator(enrollment, session, new UnavailablePasskeyBridge());
+        var result = await signIn.StartAsync("demo", "correct horse 12", default);
+        Assert.True(result.Completed);
+        Assert.Equal(pendingAlias, keys.Opened[0]);
+        Assert.Equal(pendingAlias, (await enrollment.PrepareAsync(default)).Alias);
+        Assert.Equal(currentAlias, inner.Deleted);
+    }
+
+    [Fact]
+    public void AccessGrantIsSingleUseAndActionBound()
+    {
+        var book = new GrantBook();
+        var grant = new AccessGrant(Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(5), "/account/password");
+        book.Issue(grant);
+        Assert.True(book.Matches("/account/password"));
+        Assert.False(book.Matches("/account/contact/start"));
+        Assert.Throws<InvalidOperationException>(() => book.Consume("/devices/revoke"));
+        Assert.Equal(grant.GrantId, book.Consume("/account/password").GrantId);
+        Assert.Null(book.Current);
+        Assert.Throws<InvalidOperationException>(() => book.Consume("/account/password"));
+    }
+
+    [Fact]
+    public async Task ConsentVersionSurvivesVerifyUntilComplete()
+    {
+        var keys = new TestKeys();
+        var store = new MemoryStore();
+        var leaf = Issue(keys);
+        Guid device = Guid.NewGuid();
+        string? completedVersion = null;
+        async Task<HttpResponseMessage> Send(HttpRequestMessage request)
+        {
+            var payload = JsonSerializer.Deserialize<JsonElement>(await request.Content!.ReadAsByteArrayAsync());
+            Guid attempt = payload.GetProperty("attempt_id").GetGuid();
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/enroll/v1/start")
+                return Json(new { attempt_id = attempt, state = "contact", expires_at = "2026-12-30T10:15:00Z",
+                    resend_at = "2026-12-30T10:01:00Z", consent_version = "consent-v2" }, HttpStatusCode.Accepted);
+            if (path == "/enroll/v1/verify")
+                return Json(new { attempt_id = attempt, state = "ready", expires_at = "2026-12-30T10:15:00Z", data = new { } });
+            completedVersion = payload.GetProperty("consent_version").GetString();
+            return Json(new
+            {
+                attempt_id = attempt, state = "bound", device_id = device, certificate = leaf.Certificate,
+                fingerprint = leaf.Fingerprint, not_after = leaf.NotAfter
+            });
+        }
+        using var enrollment = new EnrollmentClient(Hosts, keys, store, new UserApi(new Stub(Send), Hosts.Enrollment, true));
+        var onboarding = new OnboardingCoordinator(enrollment);
+        var started = await onboarding.StartAsync("register", "demo", "email", "demo@example.org", default);
+        Assert.Equal("consent-v2", started.ConsentVersion);
+        var ready = await onboarding.VerifyContactAsync("123456", default);
+        Assert.Equal("consent-v2", ready.ConsentVersion);
+        await onboarding.CompleteAsync("first", "correct horse 12", true, ready.ConsentVersion, null, default);
+        Assert.Equal("consent-v2", completedVersion);
+    }
+
+    [Fact]
     public async Task BiometricLockResumeAndPasswordFallback()
     {
         var store = new MemoryStore();
@@ -474,6 +588,17 @@ public class AccountTests
             directory = directory.Parent;
         }
         throw new FileNotFoundException("wire.json");
+    }
+
+    private sealed class AliasKeys(TestKeys inner) : IKeyStore
+    {
+        public List<Guid> Opened { get; } = [];
+        public IDeviceKey Open(Guid alias, bool create)
+        {
+            Opened.Add(alias);
+            return inner.Open(alias, create);
+        }
+        public void Delete(Guid alias) => inner.Delete(alias);
     }
 
     private sealed class FakeBiometric : IBiometricAuthenticator

@@ -1,6 +1,7 @@
 using Android.Hardware.Biometrics;
 using Android.OS;
 using FinanceAI.Core.Account;
+using System.Runtime.Versioning;
 using Application = Android.App.Application;
 
 namespace FinanceAI;
@@ -12,27 +13,57 @@ internal sealed class BiometricAuthenticator : IBiometricAuthenticator
     {
         if (!OperatingSystem.IsAndroidVersionAtLeast(29))
             return Task.FromResult(false);
-        var manager = Application.Context.GetSystemService(Android.Content.Context.BiometricService) as BiometricManager;
-        return Task.FromResult(manager != null && manager.CanAuthenticate() == BiometricCode.Success);
+        return Task.FromResult(CanAuthenticate());
     }
 
-    public Task<BiometricOutcome> UnlockAsync(string reason, CancellationToken cancellation)
+    [SupportedOSPlatform("android29.0")]
+    private static bool CanAuthenticate()
+    {
+        var manager = Application.Context.GetSystemService(Android.Content.Context.BiometricService) as BiometricManager;
+        if (manager == null)
+            return false;
+        BiometricCode status = OperatingSystem.IsAndroidVersionAtLeast(30)
+            ? manager.CanAuthenticate((int)BiometricManagerAuthenticators.BiometricStrong)
+            : manager.CanAuthenticate();
+        return status == BiometricCode.Success;
+    }
+
+    public async Task<BiometricOutcome> UnlockAsync(string reason, CancellationToken cancellation)
     {
         var activity = Platform.CurrentActivity;
         if (activity == null || !OperatingSystem.IsAndroidVersionAtLeast(28))
-            return Task.FromResult(BiometricOutcome.Unavailable);
-
-        var pending = new TaskCompletionSource<BiometricOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var registration = cancellation.Register(() => pending.TrySetCanceled(cancellation));
-        var builder = new BiometricPrompt.Builder(activity);
-        builder.SetTitle("Finance AI");
-        builder.SetSubtitle(reason);
-        builder.SetNegativeButton("Отмена", activity.MainExecutor!, new CancelListener(pending));
-        var prompt = builder.Build();
-        prompt.Authenticate(new CancellationSignal(), activity.MainExecutor!, new AuthCallback(pending));
-        return pending.Task;
+            return BiometricOutcome.Unavailable;
+        return await PromptAsync(activity, reason, cancellation);
     }
 
+    [SupportedOSPlatform("android28.0")]
+    private static async Task<BiometricOutcome> PromptAsync(Android.App.Activity activity, string reason,
+        CancellationToken cancellation)
+    {
+        var pending = new TaskCompletionSource<BiometricOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signal = new CancellationSignal();
+        var registration = cancellation.Register(() =>
+        {
+            signal.Cancel();
+            pending.TrySetCanceled(cancellation);
+        });
+        try
+        {
+            var builder = new BiometricPrompt.Builder(activity);
+            builder.SetTitle("Finance AI");
+            builder.SetSubtitle(reason);
+            builder.SetNegativeButton("Отмена", activity.MainExecutor!, new CancelListener(pending));
+            builder.Build()!.Authenticate(signal, activity.MainExecutor!, new AuthCallback(pending));
+            return await pending.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            registration.Dispose();
+            signal.Dispose();
+        }
+    }
+
+    [SupportedOSPlatform("android28.0")]
     private sealed class AuthCallback(TaskCompletionSource<BiometricOutcome> pending) : BiometricPrompt.AuthenticationCallback
     {
         public override void OnAuthenticationSucceeded(BiometricPrompt.AuthenticationResult? result) =>
@@ -45,6 +76,7 @@ internal sealed class BiometricAuthenticator : IBiometricAuthenticator
         public override void OnAuthenticationFailed() { }
     }
 
+    [SupportedOSPlatform("android28.0")]
     private sealed class CancelListener(TaskCompletionSource<BiometricOutcome> pending) : Java.Lang.Object, Android.Content.IDialogInterfaceOnClickListener
     {
         public void OnClick(Android.Content.IDialogInterface? dialog, int which) =>

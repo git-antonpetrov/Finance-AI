@@ -13,10 +13,10 @@ public sealed class SignInCoordinator(EnrollmentClient enrollment, SessionCoordi
     public async Task<UserApi> OpenDeviceAsync()
     {
         CertificateRejected = false;
-        try { return await enrollment.OpenAsync(false); }
+        try { return await enrollment.OpenAsync(true); }
         catch (Exception)
         {
-            try { return await enrollment.OpenAsync(true); }
+            try { return await enrollment.OpenAsync(false); }
             catch (Exception)
             {
                 CertificateRejected = true;

@@ -46,7 +46,8 @@ public sealed class OnboardingCoordinator(EnrollmentClient enrollment)
                 throw new ArgumentException("Invalid contact.");
         }
 
-        var state = await enrollment.PrepareAsync(cancellation);
+        bool replace = nextPurpose is "recover" or "add";
+        var state = await enrollment.PrepareAsync(cancellation, replace);
         if (state.Phase is not ("new" or "missing"))
             throw new InvalidOperationException("Check enrollment status first.");
 
@@ -159,7 +160,10 @@ public sealed class OnboardingCoordinator(EnrollmentClient enrollment)
             var json = await enrollment.StepAsync(step, fields, cancellation);
             if (json.TryGetProperty("state", out var state) && state.GetString() == "delivery_unknown")
                 throw new AccountFault(202, "delivery_unknown");
-            return snapshot = AccountParser.Enrollment(json, purpose);
+            var next = AccountParser.Enrollment(json, purpose);
+            if (next.ConsentVersion == null && snapshot?.ConsentVersion != null)
+                next = next with { ConsentVersion = snapshot.ConsentVersion };
+            return snapshot = next;
         }
         catch (AccountFault)
         {

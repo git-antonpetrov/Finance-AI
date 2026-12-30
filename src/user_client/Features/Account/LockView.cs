@@ -1,3 +1,5 @@
+using FinanceAI.Core.Account;
+
 namespace FinanceAI.Features.Account;
 
 /// <summary>Закрывает содержимое до локальной разблокировки или повторного входа.</summary>
@@ -17,7 +19,8 @@ internal sealed class LockView : Grid
         {
             await workspace.Lock.FallbackToPasswordAsync(workspace.Session);
             workspace.ClearSecrets();
-            workspace.Gate = WorkspaceGate.SignIn;
+            workspace.Gate = GateFlow.AfterPasswordFallback() == UnlockDestination.SignIn
+                ? WorkspaceGate.SignIn : WorkspaceGate.Locked;
             workspace.Notify();
         };
         Children.Add(new VerticalStackLayout
@@ -41,7 +44,8 @@ internal sealed class LockView : Grid
         status.Text = "Проверяем разблокировку…";
         try
         {
-            if (await workspace.Lock.UnlockAsync(workspace.Session, workspace.Enrollment, default))
+            bool unlocked = await workspace.Lock.UnlockAsync(workspace.Session, workspace.Enrollment, default);
+            if (GateFlow.AfterBiometric(unlocked) == UnlockDestination.Ready)
             {
                 workspace.Gate = WorkspaceGate.Ready;
                 workspace.Notify();
@@ -52,6 +56,9 @@ internal sealed class LockView : Grid
         catch (Exception)
         {
             status.Text = "Сертификат устройства недоступен. Войди заново или восстанови доступ.";
+            workspace.Purpose = "recover";
+            await workspace.Onboarding.PrepareAsync(default, true);
+            workspace.Attempt = await workspace.Onboarding.ResumeAsync(default);
             workspace.Gate = WorkspaceGate.Recovery;
             workspace.Notify();
         }
