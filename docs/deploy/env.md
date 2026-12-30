@@ -153,7 +153,7 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 | `REDIS_RAG_PASSWORD` | Отдельный пароль пользователя Redis `rag_api_app`. Скрипт `setup_env.py` создаёт его при первом запуске и обновлении существующей установки |
 | `REDIS_SSL` | Ходить в Redis по TLS |
 | `EMBEDDING_MODEL_NAME` | Модель эмбеддингов Vertex AI. В примере `vertex_ai/gemini-embedding-2` |
-| `CHROMA_AUTH_TOKEN` | Токен ChromaDB |
+| `CHROMA_AUTH_TOKEN` | Обязательный токен ChromaDB. Compose отклоняет пустое и отсутствующее значение для `rag-api`, `chromadb` и `vector-worker` |
 
 ---
 

@@ -103,8 +103,13 @@ jobs:
           DOCUMENT_MINIO_PASSWORD: ci-document-minio
           VECTOR_MINIO_PASSWORD: ci-vector-minio
           DATA_ENCRYPTION_KEY: ci-data-encryption-key
+          CHROMA_AUTH_TOKEN: ci-chroma-auth-token
         run: |
           docker compose --profile "*" config --quiet
+          if env -u CHROMA_AUTH_TOKEN docker compose --profile "*" config --quiet; then
+            echo "Compose must reject a missing CHROMA_AUTH_TOKEN" >&2
+            exit 1
+          fi
           docker build -t faa-user-server:local -f src/user_server/Dockerfile .
           docker build -t faa-user-edge:local -f src/user_edge/Dockerfile .
           docker build -t faa-root-ca-smoke:local -f src/pki/Dockerfile .

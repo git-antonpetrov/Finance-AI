@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -885,6 +886,38 @@ def test_docker_compose_cli_validates_without_physical_dotenv(tmp_path: Path) ->
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_compose_requires_chroma_auth_token() -> None:
+    """Требует непустой CHROMA_AUTH_TOKEN у rag-api, chromadb и vector-worker."""
+    root = Path(__file__).resolve().parents[2]
+    compose_text = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    required = "${CHROMA_AUTH_TOKEN:?CHROMA_AUTH_TOKEN is required}"
+    assert compose_text.count(required) == 3
+    assert "CHROMA_AUTH_TOKEN=${CHROMA_AUTH_TOKEN:-}" not in compose_text
+    services = yaml.safe_load(compose_text)["services"]
+    rag_env = dict(item.split("=", 1) for item in services["rag-api"]["environment"])
+    chroma_env = dict(item.split("=", 1) for item in services["chromadb"]["environment"])
+    vector_env = dict(item.split("=", 1) for item in services["vector-worker"]["environment"])
+    assert rag_env["CHROMA_AUTH_TOKEN"] == required
+    assert chroma_env["CHROMA_SERVER_AUTHN_CREDENTIALS"] == required
+    assert vector_env["CHROMA_AUTH_TOKEN"] == required
+
+    compose_cmd = _resolve_compose_command()
+    if compose_cmd is None:
+        pytest.skip("Docker Compose CLI недоступен в текущей тестовой среде")
+    env = os.environ.copy()
+    env.pop("CHROMA_AUTH_TOKEN", None)
+    result = subprocess.run(
+        [*compose_cmd, "--env-file", str(root / ".env.example"), "-f", str(root / "docker-compose.yml"),
+         "config", "--quiet"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**env, "CHROMA_AUTH_TOKEN": ""},
+    )
+    assert result.returncode != 0
 
 
 def test_app_server_and_vector_worker_hardening_and_minio_least_privilege() -> None:
