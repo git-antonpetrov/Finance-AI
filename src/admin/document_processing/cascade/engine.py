@@ -21,6 +21,8 @@ _CONSTRAINED_MEMORY_BYTES = 10 * 1024**3
 _UNLIMITED_CGROUP_V1_MEMORY = 1 << 60
 _MAX_AUTO_THREADS = 8
 _MAX_OVERRIDE_THREADS = 32
+_IMAGE_TOKENS = 4096
+_TEMPLATE_RESERVE = 512
 _SYSTEM = (
     "Ты восстанавливаешь текст одной страницы документа. "
     "Верни только текст этой страницы, без пояснений, без markdown и без перевода. "
@@ -146,13 +148,29 @@ def _is_memory_constrained() -> bool:
     return limit is not None and limit <= _CONSTRAINED_MEMORY_BYTES
 
 
-def _context_size(*, constrained: bool, deepseek: bool, thinking: bool) -> str:
+def _context_size(*, constrained: bool, deepseek: bool, thinking: bool) -> int:
     """Выбирает явный размер контекста для режима памяти, модели и рассуждения."""
     if deepseek:
-        return "4096" if constrained else "8192"
+        return 4096 if constrained else 8192
     if constrained:
-        return "8192" if thinking else "6144"
-    return "12288" if thinking else "8192"
+        return 14336 if thinking else 12288
+    return 20480 if thinking else 16384
+
+
+def _generation_limit(thinking: bool) -> int:
+    """Возвращает число токенов ответа с учётом режима рассуждения."""
+    return 4096 if thinking else 2048
+
+
+def _bounded_hints(paddle: str, deepseek: str, budget: int) -> tuple[str, str]:
+    """Делит бюджет байтов UTF-8 поровну и отдаёт остаток более длинной подсказке."""
+    first = (paddle or "—")[:budget].encode("utf-8")
+    second = (deepseek or "—")[:budget].encode("utf-8")
+    first_limit = max(budget // 2, budget - len(second))
+    first = first[:first_limit]
+    second = second[:budget - len(first)]
+    # Отбрасывает только неполный символ на границе среза.
+    return first.decode("utf-8", errors="ignore"), second.decode("utf-8", errors="ignore")
 
 
 def _clean(text: str) -> str:
@@ -176,6 +194,7 @@ def complete(
     mmproj: Path | None = None,
     thinking: bool = False,
     deepseek: bool = False,
+    constrained: bool | None = None,
     timeout: float = 600,
 ) -> str:
     """Возвращает детерминированный текст модели при нулевой температуре.
@@ -188,6 +207,7 @@ def complete(
         mmproj: Проектор зрительной модели.
         thinking: Включает расширенный лимит токенов для режима рассуждения.
         deepseek: Добавляет параметры шаблона DeepSeek-OCR-2.
+        constrained: Фиксирует режим памяти, выбранный при расчёте бюджета запроса.
         timeout: Предел ожидания CLI в секундах.
 
     Возвращает:
@@ -201,14 +221,15 @@ def complete(
         Запускает llama-mtmd-cli и читает только stdout. Журнал CLI остаётся в stderr.
     """
     with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", prefix="prompt-", suffix=".txt", delete=False
+        mode="w", encoding="utf-8", newline="\n", prefix="prompt-", suffix=".txt", delete=False
     ) as prompt_file:
         prompt_path = Path(prompt_file.name)
         with suppress(OSError):
             os.chmod(prompt_path, 0o600)
         prompt_file.write(prompt)
     try:
-        constrained = _is_memory_constrained()
+        if constrained is None:
+            constrained = _is_memory_constrained()
         command = [
             str(cli_path(models)),
             "-m",
@@ -218,17 +239,19 @@ def complete(
             "--temp",
             "0",
             "-n",
-            "4096" if thinking else "2048",
+            str(_generation_limit(thinking)),
             "-c",
-            _context_size(constrained=constrained, deepseek=deepseek, thinking=thinking),
+            str(_context_size(constrained=constrained, deepseek=deepseek, thinking=thinking)),
             "--no-warmup",
             "-t",
             str(_resolve_threads()),
         ]
-        if constrained:
+        if constrained or not deepseek:
             command.extend(["-b", "512", "-ub", "256"])
-            if not deepseek:
-                command.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"])
+        if not deepseek:
+            command.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"])
+            if image is not None:
+                command.extend(["--image-max-tokens", str(_IMAGE_TOKENS)])
         if image is not None:
             command.extend(["--image", str(image)])
         if mmproj is not None:
@@ -293,13 +316,17 @@ def qwen_page(
     spec: ModelSpec,
     timeout: float = 600,
 ) -> str:
-    """Собирает итоговый текст страницы выбранной моделью Qwen."""
+    """Собирает текст страницы, резервируя контекст под изображение, шаблон и ответ Qwen."""
+    constrained = _is_memory_constrained()
+    context = _context_size(constrained=constrained, deepseek=False, thinking=spec.thinking)
     mode = "/think" if spec.thinking else "/no_think"
-    prompt = (
-        f"{_SYSTEM}\n{mode}\n"
-        f"Текст PaddleOCR:\n{paddle or '—'}\n\n"
-        f"Текст DeepSeek-OCR-2:\n{deepseek or '—'}\n"
-    )
+    template = f"{_SYSTEM}\n{mode}\nТекст PaddleOCR:\n{{}}\n\nТекст DeepSeek-OCR-2:\n{{}}\n"
+    # Для байтового BPE число байтов UTF-8 ограничивает число токенов сверху.
+    budget = context - _generation_limit(spec.thinking) - _TEMPLATE_RESERVE
+    if image is not None:
+        budget -= _IMAGE_TOKENS
+    budget -= len(template.format("", "").encode("utf-8"))
+    prompt = template.format(*_bounded_hints(paddle, deepseek, budget))
     return complete(
         models,
         models / "qwen.gguf",
@@ -307,5 +334,6 @@ def qwen_page(
         image=image,
         mmproj=models / "qwen.mmproj.gguf",
         thinking=spec.thinking,
+        constrained=constrained,
         timeout=timeout,
     )

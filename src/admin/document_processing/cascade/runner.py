@@ -28,6 +28,10 @@ _OCR_PAGE_TYPES = frozenset(
 )
 
 
+class _StageFailure(ValueError):
+    """Отличает сбой запуска модели или процесса от ошибки распознавания страницы."""
+
+
 def paddle_pages(blocks: list[Block]) -> dict[int, str]:
     """Собирает сырой текст PaddleOCR по номеру страницы."""
     pages: dict[int, list[str]] = {}
@@ -217,6 +221,10 @@ def paddle_page(ocr: LocalOCR, image: Path, number: int, page: Page | None) -> s
     Возвращает:
         Текст PaddleOCR без маркеров рисунков. Пустая строка означает, что модель
         не нашла текста, но сам проход OCR выполнен.
+
+    Вызывает:
+        _StageFailure: Если проверка весов отклонила пакет при создании движка.
+        ValueError: Если движок не смог обработать страницу.
     """
     png, width, height = _page_png(image)
     region = BoundingBox(
@@ -225,7 +233,13 @@ def paddle_page(ocr: LocalOCR, image: Path, number: int, page: Page | None) -> s
         right=page.width if page is not None else width,
         bottom=page.height if page is not None else height,
     )
-    blocks = ocr.recognize(png, number, region, table=False)
+    try:
+        blocks = ocr.recognize(png, number, region, table=False)
+    except ValueError as exc:
+        if ocr.engine is None:
+            raise _StageFailure("Не удалось загрузить модели PaddleOCR") from exc
+        # Передаёт подклассы ValueError через границу процесса как ошибку страницы.
+        raise ValueError("PaddleOCR не смог обработать страницу") from exc
     return paddle_pages(blocks).get(number, "")
 
 
@@ -454,10 +468,14 @@ def _spawn_stage(stage: str, job: dict, directory: Path, *, timeout: float | Non
             raise TimeoutError(f"Превышено время ожидания стадии каскада ({stage})")
         if child.exitcode != 0 or not result_path.is_file():
             reason = error_path.read_text(encoding="utf-8")[:64] if error_path.is_file() else "сбой стадии"
-            raise ValueError(f"Не удалось выполнить стадию каскада ({reason})")
-        payload = json.loads(result_path.read_text(encoding="utf-8"))
+            error = ValueError if reason == "ValueError" else _StageFailure
+            raise error(f"Не удалось выполнить стадию каскада ({reason})")
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise _StageFailure("Не удалось прочитать результат стадии каскада") from exc
         if not isinstance(payload, dict) or "texts" not in payload:
-            raise ValueError("Стадия каскада вернула некорректный результат")
+            raise _StageFailure("Стадия каскада вернула некорректный результат")
         return payload
     finally:
         if child.is_alive():
@@ -544,6 +562,8 @@ def apply(
     и цифровые страницы без ``ocr_required`` пропускаются. Растр страницы
     готовится по одной странице и удаляется после её завершения. При передаче
     ``checkpoint_dir`` прогресс по страницам сохраняется после каждой страницы.
+    При ошибке распознавания PaddleOCR передаёт Qwen пустую подсказку
+    для этой страницы. Таймаут и сбой загрузки модели прерывают каскад.
     Итоговый текст страницы каскада — ответ Qwen. После успешного PDF
     ``pdf_validation`` становится ``completed``, блокирующие ``problem_areas``
     и ``retries`` снимаются.
@@ -591,14 +611,20 @@ def apply(
             }
             try:
                 mark("paddle")
-                paddle_result = _spawn_stage(
-                    "paddle",
-                    {"ocr_dir": str(ocr_directory), "timeout": timeout, "pages": [item], **extras},
-                    work,
-                )
-                paddle_text = _texts_by_page(paddle_result).get(number, "")
-                if paddle_result.get("models"):
-                    ocr_models = list(paddle_result.get("models") or [])
+                try:
+                    paddle_result = _spawn_stage(
+                        "paddle",
+                        {"ocr_dir": str(ocr_directory), "timeout": timeout, "pages": [item], **extras},
+                        work,
+                    )
+                except _StageFailure:
+                    raise
+                except ValueError:
+                    paddle_text = ""
+                else:
+                    paddle_text = _texts_by_page(paddle_result).get(number, "")
+                    if paddle_result.get("models"):
+                        ocr_models = list(paddle_result["models"])
                 mark("deepseek")
                 deepseek_result = _spawn_stage(
                     "deepseek",
