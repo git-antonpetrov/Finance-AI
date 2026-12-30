@@ -3,6 +3,7 @@
 from base64 import b64decode
 from dataclasses import dataclass, field
 from functools import cached_property
+import hmac
 import os
 from pathlib import Path
 import stat
@@ -49,6 +50,11 @@ class Settings:
             raise ValueError("invalid user state key")
         if not 0 < self.access_ttl_seconds < self.refresh_ttl_seconds:
             raise ValueError("invalid session lifetime")
+
+    @cached_property
+    def verifier_key(self) -> bytes:
+        """Выводит отдельный ключ для проверочных значений и индексов пользовательского сервера."""
+        return hmac.digest(self.state_key, b"user-service:v2:verifiers", "sha256")
 
     @property
     def root(self) -> x509.Certificate:

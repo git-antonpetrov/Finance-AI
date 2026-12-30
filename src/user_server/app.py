@@ -86,7 +86,7 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
         application.state.root = config.root
         pool = await storage.open_pool(config)
         try:
-            if await pool.fetchval("SELECT array_agg(version) FROM schema_migrations") != [1]:
+            if not await storage.supported_schema(pool):
                 raise RuntimeError("unsupported user schema")
             application.state.user_store = UserStore(pool, config)
             application.state.sessions = SessionService(application.state.user_store)
