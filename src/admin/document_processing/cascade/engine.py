@@ -25,7 +25,9 @@ _IMAGE_TOKENS = 4096
 _TEMPLATE_RESERVE = 512
 _SYSTEM = (
     "Ты восстанавливаешь текст одной страницы документа. "
-    "Верни только текст этой страницы, без пояснений, без markdown и без перевода. "
+    "Верни только текст этой страницы без пояснений, комментариев и перевода. "
+    "Сохрани структуру страницы. Используй Markdown только для структуры: таблицы (| ... |), заголовки (#) и списки. "
+    "Не оборачивай ответ в блок кода (```). Не используй HTML-теги, жирный шрифт (**...**) или курсив (*...*). "
     "Не добавляй сведений, которых нет на странице, и не строй домыслов. "
     "Если переданы предыдущие распознавания, используй их только как подсказку и сверь с изображением."
 )
@@ -174,7 +176,7 @@ def _bounded_hints(paddle: str, deepseek: str, budget: int) -> tuple[str, str]:
 
 
 def _clean(text: str) -> str:
-    """Оставляет только текст страницы без служебного вывода CLI и блока рассуждения."""
+    """Удаляет служебный вывод CLI, рассуждения и обрамление всей страницы блоком кода."""
     text = _THINK.sub("", text)
     lines = []
     for line in text.splitlines():
@@ -182,7 +184,16 @@ def _clean(text: str) -> str:
         if stripped.startswith(("llama_", "clip_", "mtmd", "main:", "load_", "print_info", "system_info")):
             continue
         lines.append(line.rstrip())
-    return "\n".join(lines).strip()
+    page = "\n".join(lines).strip()
+    rows = page.split("\n")
+    if (
+        len(rows) >= 2
+        and rows[0].lower() in {"```", "```markdown", "```text"}
+        and rows[-1].strip() == "```"
+        and not any(row.strip() == "```" for row in rows[1:-1])
+    ):
+        return "\n".join(rows[1:-1]).strip("\n")
+    return page
 
 
 def complete(

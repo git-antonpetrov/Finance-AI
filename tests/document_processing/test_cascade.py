@@ -507,7 +507,37 @@ def test_qwen_vl_model_receives_image(
     assert "paddle" in str(captured["prompt"])
     assert "deepseek" in str(captured["prompt"])
     assert mode in str(captured["prompt"])
-    assert "не строй домыслов" in str(captured["prompt"])
+    prompt = str(captured["prompt"])
+    assert prompt.startswith(engine._SYSTEM)
+    assert "Markdown только для структуры" in prompt
+    assert "таблицы (| ... |), заголовки (#) и списки" in prompt
+    assert "без пояснений, комментариев и перевода" in prompt
+    assert "Не добавляй сведений, которых нет на странице, и не строй домыслов" in prompt
+    assert "Не оборачивай ответ в блок кода (```)" in prompt
+    assert "Не используй HTML-теги, жирный шрифт (**...**) или курсив (*...*)" in prompt
+
+
+@pytest.mark.parametrize("language", ["markdown", "text", ""])
+def test_clean_unwraps_page_preserving_structure(language: str) -> None:
+    """Снимает внешнее обрамление после удаления рассуждений и сообщений CLI."""
+    page = "# Отчёт\n\n| Товар | Цена |\n| --- | --- |\n| Чай | 50 |\n\n- Чай\n  - Зелёный\n1. Итог"
+    output = f"llama_init: ok\n<think>Проверка</think>\n```{language}\n{page}\n```\nmain: done"
+    assert engine._clean(output) == page
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "Обычный текст страницы.",
+        "# Пример\n```text\nТекст\n```",
+        "```markdown\n# Незакрытый блок",
+        "```python\nprint(1)\n```",
+        "```\nПервый\n```\nТекст\n```\nВторой\n```",
+    ],
+)
+def test_clean_preserves_page_without_outer_wrapper(page: str) -> None:
+    """Сохраняет обычный текст и самостоятельные блоки кода на странице."""
+    assert engine._clean(page) == page
 
 
 def _pid_alive(pid: int) -> bool:
