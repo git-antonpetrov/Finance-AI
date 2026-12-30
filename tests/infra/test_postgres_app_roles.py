@@ -60,12 +60,15 @@ def test_migration_privileges_and_password_handling() -> None:
     assert "GRANT CONNECT ON DATABASE runtime_db TO runtime_app" in sql
     assert "REVOKE INSERT, UPDATE, DELETE ON security.schema_migrations FROM runtime_app" in sql
     assert "REVOKE UPDATE, DELETE ON security.sqlite_imports FROM runtime_app" in sql
+    assert ("REVOKE UPDATE, DELETE ON conversations.dialog_history,\n"
+        "    operations.unresolved_decisions, analytics.cards FROM runtime_app" in sql)
+    assert "GRANT UPDATE (payload) ON conversations.dialog_history TO runtime_app" in sql
     runtime = sql.split("\\connect runtime_db", 1)[1]
-    assert "version NOT IN (1, 2, 3, 4)" in runtime
+    assert "version NOT IN (1, 2, 3, 4, 5)" in runtime
     assert "count(*) <> coalesce(max(version), 0)" in runtime
     assert runtime.count("COMMIT;") == 1
     previous = runtime.index("BEGIN;")
-    files = ("001_initial.sql", "002_domains.sql", "003_core.sql", "004_entitlements.sql")
+    files = ("001_initial.sql", "002_domains.sql", "003_core.sql", "004_entitlements.sql", "005_dialog_history.sql")
     for version, filename in enumerate(files, 1):
         guard = runtime.index(f"WHERE version = {version}) AS apply_")
         migration = runtime.index(f"\\i /runtime-migrations/{filename}")
