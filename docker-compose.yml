@@ -68,8 +68,6 @@ services:
       - STRICT_SECURITY=true
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.fin-ai-agent.ru}
       - ADMIN_LOCAL_DOMAIN=${ADMIN_LOCAL_DOMAIN:-admin.fin-ai-agent.local}
-      - USER_DOMAIN=${USER_DOMAIN:-user.finance-ai.site}
-      - ENROLL_DOMAIN=${ENROLL_DOMAIN:-enroll.finance-ai.site}
     volumes:
       - root_ca_data:/data/ca
       - certs_data:/shared_certs
@@ -148,6 +146,7 @@ services:
       USER_SIGNER_DATA: /var/lib/user-signer
       USER_SIGNER_SOCKET: /run/user-signer/signer.sock
       USER_CA_PUBLIC_DIR: /export/user-ca
+      USER_SIGNER_SECRET: ${USER_SIGNER_SECRET:-}
       USER_SIGNER_ALLOWED_UID: "10001"
     volumes:
       - user_signer_data:/var/lib/user-signer
@@ -748,6 +747,9 @@ services:
     environment:
       USER_DB_PASSWORD: ${USER_DB_PASSWORD:-}
       USER_CA_FILE: /app/certs/ca.crt
+      USER_SIGNER_SECRET: ${USER_SIGNER_SECRET:-}
+      USER_SIGNER_SOCKET: /app/user-signer/signer.sock
+      USER_ENROLL_SOCKET: /app/user-enroll/enroll.sock
       USER_DEVICE_CA_FILE: /app/user-ca/ca.crt
       USER_STATE_KEY_FILE: /app/state/user.key
       USER_API_KEY_FILE: /app/keys/api.key
@@ -760,6 +762,7 @@ services:
       - user_server_keys:/app/keys:ro
       - user_state:/app/state:ro
       - user_mobile_socket:/app/user-mobile
+      - user_enroll_socket:/app/user-enroll
       - user_issue_socket:/app/user-issue
       - user_check_socket:/app/user-check
       - user_signer_socket:/app/user-signer:ro
@@ -791,11 +794,14 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
+      PROXY_ENROLL_SECRET: ${PROXY_ENROLL_SECRET:-}
+      USER_ENROLL_SOCKET: /app/user-enroll/enroll.sock
       PROXY_USER_SECRET: ${PROXY_USER_SECRET:-}
       USER_API_ENABLED: ${USER_API_ENABLED:-false}
       USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
     volumes:
       - user_mobile_socket:/app/user-mobile:ro
+      - user_enroll_socket:/app/user-enroll:ro
     networks: [user_net]
     restart: unless-stopped
     healthcheck:
@@ -821,6 +827,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     depends_on:
+      user-signer: {condition: service_healthy, required: false}
       root-ca:
         condition: service_completed_successfully
       app-server:
@@ -1384,6 +1391,7 @@ volumes:
   user_mobile_socket:
   user_issue_socket:
   user_check_socket:
+  user_enroll_socket:
   user_signer_data:
   user_signer_socket:
   user_ca_public:

@@ -447,8 +447,11 @@ def setup_vps(
         env_dict.get("ENROLL_DOMAIN", "enroll.finance-ai.site") or "enroll.finance-ai.site",
         env_name="ENROLL_DOMAIN", max_length=MAX_DNS_LENGTH,
     )
-    if len({env_dict["ADMIN_DOMAIN"], env_dict["USER_DOMAIN"], env_dict["ENROLL_DOMAIN"]}) != 3:
-        raise ValueError("ADMIN_DOMAIN, USER_DOMAIN и ENROLL_DOMAIN должны различаться")
+    admin_names = {env_dict["ADMIN_DOMAIN"], env_dict["ADMIN_LOCAL_DOMAIN"]}
+    if env_dict["USER_DOMAIN"] == env_dict["ENROLL_DOMAIN"] or admin_names.intersection(
+        {env_dict["USER_DOMAIN"], env_dict["ENROLL_DOMAIN"]}
+    ):
+        raise ValueError("USER_DOMAIN и ENROLL_DOMAIN должны различаться между собой и с административными доменами")
     parse_cors_allowed_origins_env(env_dict.get("CORS_ALLOWED_ORIGINS", ""))
 
     generated_info: dict[str, str] = {}
@@ -503,6 +506,7 @@ def setup_vps(
         "PROXY_APP_SECRET": ("change_this_proxy_app_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_RAG_SECRET": ("change_this_proxy_rag_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_USER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
+        "USER_SIGNER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
         "PROXY_ENROLL_SECRET": ("", lambda: secrets.token_urlsafe(32)),
         "USER_DB_PASSWORD": ("", lambda: secrets.token_hex(24)),
     }
@@ -543,11 +547,16 @@ def setup_vps(
 
     proxy_secrets = [
         env_dict[key]
-        for key in ("PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET", "PROXY_ENROLL_SECRET")
+        for key in (
+            "PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET", "PROXY_ENROLL_SECRET", "USER_SIGNER_SECRET",
+        )
         if env_dict[key]
     ]
     if len(set(proxy_secrets)) != len(proxy_secrets):
-        raise ValueError("Секреты Caddy должны различаться")
+        raise ValueError(
+            "PROXY_APP_SECRET, PROXY_RAG_SECRET, PROXY_USER_SECRET, PROXY_ENROLL_SECRET "
+            "и USER_SIGNER_SECRET должны различаться"
+        )
     # Пустое значение Compose заменяет на false.
     if (env_dict.get("USER_API_ENABLED") or "false") not in {"true", "false"}:
         raise ValueError("USER_API_ENABLED должен быть true или false")
