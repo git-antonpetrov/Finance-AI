@@ -7,7 +7,7 @@ from fastapi import Request, Response
 import httpx
 
 _MAX_RESPONSE = 4 * 1024 * 1024
-_USER_HEADERS = ("content-type", "authorization", "x-request-id", "x-device-proof", "x-real-ip")
+_USER_HEADERS = ("content-type", "authorization", "x-request-id", "x-device-proof")
 _ENROLL_HEADERS = ("content-type", "x-request-id", "x-device-proof", "x-real-ip")
 
 

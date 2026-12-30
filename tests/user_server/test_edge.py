@@ -64,7 +64,7 @@ def _settings(**overrides: object) -> EdgeSettings:
 
 
 def _install_upstream(monkeypatch: pytest.MonkeyPatch, captured: dict[str, object]) -> None:
-    """Подменяет Unix-сокет записью метода, пути, заголовков и точных байтов тела."""
+    """Подменяет Unix-сокет записью пути сокета, метода, заголовков и точных байтов тела."""
     def handler(request: httpx.Request) -> httpx.Response:
         """Сохраняет исходящий запрос шлюза и возвращает пустой JSON."""
         captured["method"] = request.method
@@ -78,7 +78,12 @@ def _install_upstream(monkeypatch: pytest.MonkeyPatch, captured: dict[str, objec
 
         return httpx.Response(200, headers={"content-type": "application/json"}, content=chunks())
 
-    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **options: httpx.MockTransport(handler))
+    def factory(**options: object) -> httpx.MockTransport:
+        """Запоминает путь Unix-сокета, выбранный шлюзом для этого запроса."""
+        captured["uds"] = options["uds"]
+        return httpx.MockTransport(handler)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", factory)
 
 
 def test_proxy_secret_fail_closed() -> None:
@@ -159,6 +164,7 @@ def test_k1_allowlist_accepts_frozen_routes(monkeypatch: pytest.MonkeyPatch) -> 
             response = client.request(method, path, headers=headers, content=b"{}")
             assert response.status_code == 200, path
             assert captured["path"] == path
+            assert captured["uds"] == "/app/user-mobile/mobile.sock"
         renew = {
             **headers,
             "X-Device-Proof": "proof-value",
@@ -171,10 +177,11 @@ def test_k1_allowlist_accepts_frozen_routes(monkeypatch: pytest.MonkeyPatch) -> 
         assert response.status_code == 200
         forwarded = captured["headers"]
         assert forwarded["x-device-proof"] == "proof-value"
-        assert forwarded["x-real-ip"] == "203.0.113.7"
+        assert "x-real-ip" not in forwarded
         assert forwarded["authorization"] == "Bearer token"
         assert forwarded["x-request-id"] == request_id
         assert "x-proxy-secret" not in forwarded
+        assert captured["uds"] == "/app/user-mobile/mobile.sock"
         assert client.post("/user/v1/devices/renew", headers=headers, content=b"{}").status_code == 400
         listed = client.post("/user/v1/dialogs/list", headers=headers, content=b"{}")
         assert listed.status_code == 200
@@ -198,6 +205,9 @@ def test_secret_to_route_isolation() -> None:
         with TestClient(create_edge_app(settings=weak), follow_redirects=False) as closed:
             equal_headers = {**headers_enroll, "X-Proxy-Secret": _USER_SECRET}
             assert closed.post("/enroll/v1/start", headers=equal_headers, content=b"{}").status_code == 403
+            equal_user = {**headers_user, "X-Request-ID": str(uuid4())}
+            assert closed.post("/user/v1/login", headers=equal_user, content=b"{}").status_code == 403
+            assert closed.post("/user/v1/account/get", headers=equal_user, content=b"{}").status_code == 403
             short = _settings(enroll_secret="weak-enroll-secret")
         with TestClient(create_edge_app(settings=short), follow_redirects=False) as closed:
             weak_headers = {**headers_enroll, "X-Proxy-Secret": "weak-enroll-secret"}
@@ -223,6 +233,7 @@ def test_enroll_forwards_raw_body(monkeypatch: pytest.MonkeyPatch) -> None:
         assert response.headers["cache-control"] == "no-store"
         assert captured["body"] == body
         assert captured["path"] == "/enroll/v1/complete"
+        assert captured["uds"] == "/app/user-enroll/enroll.sock"
         forwarded = captured["headers"]
         assert forwarded["x-real-ip"] == "198.51.100.4"
         assert forwarded["x-device-proof"] == "proof-value"
@@ -232,6 +243,10 @@ def test_enroll_forwards_raw_body(monkeypatch: pytest.MonkeyPatch) -> None:
         assert client.post("/enroll/v1/start", headers=denied, content=body).status_code == 400
         denied = {**headers, **_cert_header()}
         assert client.post("/enroll/v1/verify", headers=denied, content=body).status_code == 400
+        denied = {**headers, "X-Client-Cert-Subject": "CN=spoof"}
+        assert client.post("/enroll/v1/verify", headers=denied, content=body).status_code == 400
+        denied = {**headers, "X-Edge-Client-Subject": "OU=user_device"}
+        assert client.post("/enroll/v1/complete", headers=denied, content=body).status_code == 400
         spoofed = {**headers, "X-Owner-ID": "other"}
         assert client.post("/enroll/v1/recover", headers=spoofed, content=body).status_code == 400
 
@@ -277,6 +292,8 @@ def test_user_and_platform_ca_device_certificates(tmp_path, monkeypatch: pytest.
     platform_file.write_bytes(platform_root.public_bytes(serialization.Encoding.PEM))
     user_file.write_bytes(user_root.public_bytes(serialization.Encoding.PEM))
     trusted = load_trusted_issuers((str(platform_file), str(user_file)))
+    with pytest.raises(ValueError):
+        load_trusted_issuers((str(tmp_path / "missing-ca.crt"),))
     for leaf in (platform_leaf, user_leaf):
         der = leaf.public_bytes(serialization.Encoding.DER)
         header = {"X-Client-Cert-Der": b64encode(der).decode("ascii")}
@@ -320,6 +337,12 @@ def test_rejects_spoofed_headers_and_unknown_paths(monkeypatch: pytest.MonkeyPat
         assert client.post("/user/v1/account/get", headers={**headers, "X-Subject": "x"}, content=b"{}").status_code == 400
         assert client.post("/user/v1/account/get", headers={**headers, "X-User-ID": "x"}, content=b"{}").status_code == 400
         assert client.post("/user/v1/unknown", headers=headers, content=b"{}").status_code == 404
+        captured.clear()
+        spoofed_ip = client.post(
+            "/user/v1/account/get", headers={**headers, "X-Real-IP": "198.51.100.9"}, content=b"{}",
+        )
+        assert spoofed_ip.status_code == 200
+        assert "x-real-ip" not in captured["headers"]
         admin = {**headers, **_cert_header(_device_der(ou="admin_device"))}
         assert client.post("/user/v1/login", headers=admin, content=b"{}").status_code == 401
 

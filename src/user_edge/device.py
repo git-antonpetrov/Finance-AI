@@ -54,8 +54,11 @@ def load_trusted_issuers(paths: Sequence[str]) -> tuple[x509.Certificate, ...]:
     """
     issuers: list[x509.Certificate] = []
     for path in paths:
-        data = Path(path).read_bytes()
-        certificates = x509.load_pem_x509_certificates(data)
+        try:
+            data = Path(path).read_bytes()
+            certificates = x509.load_pem_x509_certificates(data)
+        except (OSError, ValueError) as exc:
+            raise ValueError("invalid trusted issuer") from exc
         if len(certificates) != 1:
             raise ValueError("invalid trusted issuer")
         issuers.append(certificates[0])

@@ -14,10 +14,7 @@ ASSOCIATION_PATHS = {
     "/.well-known/assetlinks.json": "assetlinks",
     "/.well-known/apple-app-site-association": "aasa",
 }
-_CLIENT_AUTH_HEADERS = (
-    "authorization", "cookie", "x-client-cert-der", "x-client-cert-pem", "x-client-cert-verify",
-    "x-client-cert-subject", "x-client-cert-issuer", "x-client-cert-serial", "x-client-cert-fingerprint",
-)
+_CLIENT_AUTH_HEADERS = ("authorization", "cookie", "x-edge-client-subject")
 
 
 def secret_is_strong(value: str) -> bool:
@@ -52,7 +49,9 @@ def validate_enroll_request(request: Request) -> None:
     path = request.scope["path"]
     if path not in ENROLL_PATHS or request.scope["query_string"] or request.scope.get("raw_path") != path.encode():
         raise ValueError
-    if any(name in request.headers for name in _CLIENT_AUTH_HEADERS):
+    if any(name in request.headers for name in _CLIENT_AUTH_HEADERS) or any(
+        name.startswith("x-client-cert-") for name in request.headers
+    ):
         raise ValueError
     request_id = _single_ascii(request, "x-request-id")
     if str(UUID(request_id)) != request_id or UUID(request_id).version != 4:
@@ -62,7 +61,10 @@ def validate_enroll_request(request: Request) -> None:
     if any(character.isspace() for character in real_ip) or "," in real_ip or len(real_ip) > 45:
         raise ValueError
     content_types = request.headers.getlist("content-type")
-    if len(content_types) != 1 or content_types[0].lower().split(";")[0].strip() != "application/json":
+    if (
+        len(content_types) != 1 or not content_types[0].isascii()
+        or content_types[0].lower().split(";")[0].strip() != "application/json"
+    ):
         raise ValueError
 
 

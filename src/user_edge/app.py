@@ -35,7 +35,7 @@ _FORBIDDEN = {
     "x-owner", "x-owner-id", "x-subject", "x-scope", "x-user-id", "x-client-id", "x-enclave-signature",
     "content-encoding", "x-http-method-override",
 }
-_OPTIONAL_HEADERS = ("authorization", "content-type", "x-request-id", "x-device-proof", "x-real-ip")
+_OPTIONAL_HEADERS = ("authorization", "content-type", "x-request-id", "x-device-proof")
 
 
 @dataclass(frozen=True)
@@ -139,7 +139,7 @@ def create_edge_app(*, settings: EdgeSettings | None = None) -> FastAPI:
             return Response(status_code=403)
         if not verify_edge_request(secret, config.caddy_secret):
             return Response(status_code=403)
-        if enroll_ready and verify_edge_request(secret, config.enroll_secret):
+        if verify_edge_request(secret, config.enroll_secret):
             return Response(status_code=403)
         try:
             der = extract_device_der(request.headers, trusted_issuers)
