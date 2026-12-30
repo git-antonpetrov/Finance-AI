@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using FinanceAI.Core.Account;
 
 namespace FinanceAI.Core.Transport;
 
@@ -107,7 +108,8 @@ public sealed class EnrollmentClient : IDisposable
                 id, body, null, cancellation, key);
             if (status && response.StatusCode == HttpStatusCode.NotFound && state.StartBody != null)
                 await SaveAsync(state with { Phase = "missing" });
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+                throw await AccountFault.FromAsync(response, cancellation);
             return await AcceptAsync(response, state, key, cancellation);
         }
         finally { gate.Release(); }
@@ -140,7 +142,8 @@ public sealed class EnrollmentClient : IDisposable
                 pending == null ? "/user/v1/devices/renew" : "/user/v1/devices/status",
                 pending == null ? state.StartId : Guid.NewGuid(), body, bearer, cancellation,
                 pending == null ? key : null);
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+                throw await AccountFault.FromAsync(response, cancellation);
             return await AcceptAsync(response, state, key, cancellation);
         }
         finally { gate.Release(); }
@@ -173,6 +176,9 @@ public sealed class EnrollmentClient : IDisposable
             await SaveAsync(state);
         return result;
     }
+
+    /// <summary>Возвращает сохранённую попытку или текущее устройство без создания нового ключа.</summary>
+    public async Task<EnrollmentState?> PeekAsync(bool pending) => await ReadAsync(pending ? Pending : Current);
 
     public async Task<UserApi> OpenAsync(bool candidate)
     {

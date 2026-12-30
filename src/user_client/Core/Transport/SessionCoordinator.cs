@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FinanceAI.Core.Account;
 
 namespace FinanceAI.Core.Transport;
 
@@ -30,20 +31,43 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
         await gate.WaitAsync();
         try
         {
-            await StopAsync(false);
+            await StopAsync(false, false);
             if (await journal.PendingAsync(subject) == null)
                 await journal.ClearAsync();
-            await SaveAsync(pair);
+            await SaveAsync(subject, pair);
             current = new Session(subject, api, pair);
         }
         finally { gate.Release(); }
     }
 
-    private Task SaveAsync(TokenPair pair)
+    private Task SaveAsync(string subject, TokenPair pair)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subject);
         ArgumentException.ThrowIfNullOrWhiteSpace(pair.Access);
         ArgumentException.ThrowIfNullOrWhiteSpace(pair.Refresh);
-        return store.WriteAsync("session", JsonSerializer.SerializeToUtf8Bytes(pair, TransportJson.Default.TokenPair));
+        return store.WriteAsync("session", JsonSerializer.SerializeToUtf8Bytes(
+            new SessionRecord(subject, pair.Access, pair.Refresh), AccountJson.Default.SessionRecord));
+    }
+
+    /// <summary>Восстанавливает сессию из защищённого хранилища после локальной разблокировки.</summary>
+    public async Task<bool> TryRestoreAsync(UserApi api, CancellationToken cancellation)
+    {
+        if (current != null)
+            return true;
+        if (await store.ReadAsync("session") is not { } data)
+        {
+            api.Dispose();
+            return false;
+        }
+        var record = JsonSerializer.Deserialize(data, AccountJson.Default.SessionRecord);
+        if (record == null)
+        {
+            api.Dispose();
+            return false;
+        }
+        await StartAsync(record.Subject, api, new TokenPair(record.Access, record.Refresh));
+        cancellation.ThrowIfCancellationRequested();
+        return true;
     }
 
     public async Task<T> RunAsync<T>(Func<UserApi, TokenPair, CancellationToken, Task<T>> action,
@@ -101,7 +125,7 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
             {
                 if (current != session)
                     throw new OperationCanceledException();
-                await SaveAsync(next);
+                await SaveAsync(session.Subject, next);
                 session.Previous = session.Tokens;
                 session.Tokens = next;
                 session.Refresh = null;
@@ -115,20 +139,24 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
             try
             {
                 if (current == session)
-                    await StopAsync(false);
+                    await StopAsync(true, false);
             }
             finally { gate.Release(); }
             throw;
         }
     }
 
-    private async Task StopAsync(bool clearJournal)
+    private async Task StopAsync(bool clearStore, bool clearJournal)
     {
         var session = current;
         current = null;
         session?.Lifetime.Cancel();
         session?.Api.Dispose();
-        try { await store.WriteAsync("session", null); }
+        try
+        {
+            if (clearStore)
+                await store.WriteAsync("session", null);
+        }
         finally
         {
             if (clearJournal)
@@ -136,10 +164,11 @@ public sealed class SessionCoordinator(IProtectedStore store, RequestJournal jou
         }
     }
 
+    /// <summary>Снимает сессию из памяти. При выходе также удаляет токены из хранилища.</summary>
     public async Task LockAsync(bool logout = false)
     {
         await gate.WaitAsync();
-        try { await StopAsync(logout); }
+        try { await StopAsync(logout, logout); }
         finally { gate.Release(); }
     }
 }

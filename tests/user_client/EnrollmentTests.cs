@@ -130,8 +130,9 @@ public class EnrollmentTests
         using var resumed = NewClient();
         Assert.Equal(attempt.Alias, (await resumed.PrepareAsync(default)).Alias);
         await Assert.ThrowsAsync<InvalidOperationException>(() => resumed.StepAsync("start", new(), default));
-        await Assert.ThrowsAsync<HttpRequestException>(() => resumed.StepAsync("recover",
+        var missing = await Assert.ThrowsAsync<FinanceAI.Core.Account.AccountFault>(() => resumed.StepAsync("recover",
             new() { ["action"] = "status" }, default));
+        Assert.Equal(404, missing.Status);
         await resumed.StepAsync("start", new(), default);
         Assert.Equal(1, keys.Created);
         Assert.Equal(2, calls.Count);

@@ -1,5 +1,7 @@
 using FinanceAI.Core;
+using FinanceAI.Core.Account;
 using FinanceAI.Core.Transport;
+using FinanceAI.Features.Account;
 using Microsoft.Maui.Controls.Shapes;
 using Path = Microsoft.Maui.Controls.Shapes.Path;
 
@@ -15,49 +17,55 @@ internal sealed class AdaptiveShell : ContentPage
         "M3,6 H9 M13,6 H21 M3,18 H13 M17,18 H21 M9,3 H13 V9 H9 Z M13,15 H17 V21 H13 Z"
     ];
 
-    private readonly EnrollmentClient enrollment;
-    private readonly SessionCoordinator session;
+    private readonly AccountWorkspace workspace;
     private readonly Grid frame = new();
     private readonly Grid content = new();
     private readonly Label status = Text("Подключаем устройство…", 16, "Muted");
     private readonly Button retry = ActionButton("Повторить проверку");
     private readonly ScrollView[] destinations;
     private readonly Grid curtain = new() { IsVisible = false };
-    private readonly VerticalStackLayout detail = new() { Spacing = 16 };
+    private readonly OnboardingView onboarding;
+    private readonly SignInView signIn;
+    private readonly SettingsView settings;
+    private readonly LockView lockedView;
     private NavigationLayout layout;
     private View? navigation;
-    private Button? opener;
     private int selected;
     private bool expanded;
     private bool locked;
     private Task cleanup = Task.CompletedTask;
     private CancellationTokenSource activity = new();
 
-    public AdaptiveShell(EnrollmentClient enrollment, SessionCoordinator session)
+    public AdaptiveShell(AccountWorkspace workspace)
     {
-        this.enrollment = enrollment;
-        this.session = session;
+        this.workspace = workspace;
+        onboarding = new(workspace);
+        signIn = new(workspace);
+        settings = new(workspace);
+        lockedView = new(workspace);
+        workspace.Changed += ShowGate;
         SafeAreaEdges = SafeAreaEdges.All;
         Theme(this, BackgroundColorProperty, "Surface");
         Theme(curtain, BackgroundColorProperty, "Surface");
-        curtain.Add(Text("Finance AI", 26, "Ink"));
-        detail.Padding = 24;
-        detail.MaximumWidthRequest = 440;
+        curtain.Add(lockedView);
         retry.IsVisible = false;
         retry.Clicked += async (_, _) => await PrepareAsync();
         destinations =
         [
             Pane("Чат", "Начни диалог с помощником", "Войди, чтобы открыть переписку и проверить статус операций."),
             Pane("Аналитика", "Отчёты по счетам", "Войди, чтобы увидеть доступные отчёты и выбрать период."),
-            Settings()
+            new ScrollView { Content = settings }
         ];
         foreach (var page in destinations)
             content.Add(page);
+        content.Add(onboarding);
+        content.Add(signIn);
         frame.Add(content);
         Content = new Grid { Children = { frame, curtain } };
         SizeChanged += (_, _) => ArrangeNavigation();
         Loaded += async (_, _) => await PrepareAsync();
         Select(0);
+        ShowGate();
     }
 
     private async Task PrepareAsync()
@@ -65,16 +73,34 @@ internal sealed class AdaptiveShell : ContentPage
         var token = activity.Token;
         retry.IsVisible = false;
         status.Text = "Подключаем устройство…";
+        workspace.Gate = WorkspaceGate.Preparing;
         try
         {
-            var state = await Task.Run(() => enrollment.PrepareAsync(token), token);
+            var state = await Task.Run(() => workspace.Enrollment.PrepareAsync(token), token);
             token.ThrowIfCancellationRequested();
-            status.Text = state.Phase switch
+            workspace.Attempt = await workspace.Onboarding.ResumeAsync(token);
+            if (workspace.Attempt.Phase is not ("bound" or "new" or "missing") && state.Phase != "bound")
             {
-                "bound" => "Устройство подключено. Для продолжения нужен вход.",
-                "new" => "Устройство готово к подключению.",
-                _ => "Подключение не завершено. Перед продолжением нужно проверить статус."
-            };
+                workspace.Gate = WorkspaceGate.Onboarding;
+                workspace.Status = "Подключение не завершено. Перед продолжением нужно проверить статус.";
+            }
+            else if (state.Phase == "bound" || workspace.Attempt.Phase == "bound")
+            {
+                if (await workspace.SignIn.RestoreAsync(token))
+                {
+                    workspace.Profile = await workspace.Account.GetAsync(token);
+                    workspace.Gate = WorkspaceGate.Ready;
+                }
+                else
+                    workspace.Gate = workspace.SignIn.CertificateRejected ? WorkspaceGate.Recovery : WorkspaceGate.SignIn;
+                status.Text = "Устройство подключено. Для продолжения нужен вход.";
+            }
+            else
+            {
+                workspace.Gate = WorkspaceGate.Onboarding;
+                workspace.Purpose ??= "register";
+                status.Text = "Устройство готово к подключению.";
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception)
@@ -83,7 +109,10 @@ internal sealed class AdaptiveShell : ContentPage
                 return;
             status.Text = "Не удалось подготовить устройство. Разблокируй его и повтори проверку.";
             retry.IsVisible = true;
+            workspace.Gate = WorkspaceGate.Onboarding;
         }
+        workspace.Notify();
+        ShowGate();
     }
 
     internal void Mask()
@@ -94,8 +123,9 @@ internal sealed class AdaptiveShell : ContentPage
         curtain.IsVisible = true;
         frame.IsVisible = false;
         activity.Cancel();
-        CloseDetail();
-        cleanup = session.LockAsync();
+        workspace.ClearSecrets();
+        cleanup = workspace.Lock.LockAsync(workspace.Session);
+        workspace.Gate = WorkspaceGate.Locked;
     }
 
     internal async void Resume()
@@ -117,7 +147,44 @@ internal sealed class AdaptiveShell : ContentPage
         activity = new();
         frame.IsVisible = true;
         curtain.IsVisible = false;
-        await PrepareAsync();
+        workspace.Gate = WorkspaceGate.Locked;
+        curtain.IsVisible = true;
+        frame.IsVisible = false;
+        ShowGate();
+    }
+
+    private void ShowGate()
+    {
+        bool ready = workspace.Gate == WorkspaceGate.Ready;
+        destinations[0].IsVisible = ready && selected == 0;
+        destinations[1].IsVisible = ready && selected == 1;
+        destinations[2].IsVisible = ready && selected == 2;
+        onboarding.IsVisible = workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Recovery or WorkspaceGate.Preparing;
+        signIn.IsVisible = workspace.Gate == WorkspaceGate.SignIn;
+        if (workspace.Gate == WorkspaceGate.Locked)
+        {
+            curtain.IsVisible = true;
+            frame.IsVisible = false;
+        }
+        if (workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Recovery)
+            onboarding.Render();
+        if (workspace.Gate == WorkspaceGate.SignIn)
+            signIn.Render();
+        if (workspace.Gate == WorkspaceGate.Ready)
+        {
+            settings.Render();
+            if (workspace.Profile == null)
+                _ = LoadProfileAsync();
+        }
+        if (navigation != null)
+            navigation.IsVisible = ready;
+    }
+
+    private async Task LoadProfileAsync()
+    {
+        try { workspace.Profile = await workspace.Account.GetAsync(activity.Token); }
+        catch (Exception) { }
+        settings.Render();
     }
 
     private ScrollView Pane(string title, string heading, string message)
@@ -130,53 +197,19 @@ internal sealed class AdaptiveShell : ContentPage
             stack.Add(status);
             stack.Add(retry);
         }
-        foreach (string label in new[] { "Создать аккаунт", "Войти", "Восстановить доступ" })
-        {
-            var button = ActionButton(label, label == "Создать аккаунт");
-            button.Clicked += (_, _) => ShowDetail(button);
-            stack.Add(button);
-        }
         return new ScrollView { Content = stack };
-    }
-
-    private void ShowDetail(Button button)
-    {
-        opener = button;
-        var back = ActionButton("Назад");
-        back.Clicked += (_, _) => CloseDetail();
-        detail.Clear();
-        detail.Add(back);
-        detail.Add(Text(button.Text, 26, "Ink"));
-        detail.Add(Text(button.Text switch
-        {
-            "Восстановить доступ" => "Понадобится подтверждённая почта или телефон. Если включена двухфакторная защита, подготовь второй фактор или резервный код.",
-            "Создать аккаунт" => "Для регистрации понадобятся почта или телефон, новый пароль и согласие на обработку данных.",
-            _ => "Для входа понадобятся логин и пароль. Если включена двухфакторная защита, подготовь второй фактор."
-        }, 16, "Muted"));
-        detail.Add(Text("В этой сборке подключение к сервису пока недоступно.", 16, "Ink"));
-        destinations[selected].IsVisible = false;
-        content.Add(new ScrollView { Content = detail });
-        back.Dispatcher.Dispatch(() => back.Focus());
-    }
-
-    private void CloseDetail()
-    {
-        if (opener == null)
-            return;
-        var scroll = (ScrollView)content.Children[^1];
-        scroll.Content = null;
-        content.Remove(scroll);
-        destinations[selected].IsVisible = true;
-        opener.Focus();
-        opener = null;
     }
 
     protected override bool OnBackButtonPressed()
     {
-        if (opener == null)
-            return base.OnBackButtonPressed();
-        CloseDetail();
-        return true;
+        if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && workspace.SettingsSection != "profile" &&
+            Width < 900)
+        {
+            workspace.SettingsSection = "profile";
+            settings.Render();
+            return true;
+        }
+        return base.OnBackButtonPressed();
     }
 
     private static VerticalStackLayout Column(string title)
@@ -191,41 +224,10 @@ internal sealed class AdaptiveShell : ContentPage
         };
     }
 
-    private static ScrollView Settings()
-    {
-        var stack = Column(Titles[2]);
-        stack.Add(Text("Оформление", 19, "Ink"));
-        var group = new VerticalStackLayout { Spacing = 4, Padding = 12 };
-        foreach (var (title, theme) in new[] { ("Как в системе", AppTheme.Unspecified),
-            ("Светлое", AppTheme.Light), ("Тёмное", AppTheme.Dark) })
-        {
-            var option = new RadioButton
-            {
-                Content = title, GroupName = "Theme", MinimumHeightRequest = 52,
-                IsChecked = Application.Current!.UserAppTheme == theme, FontSize = 16
-            };
-            Theme(option, RadioButton.TextColorProperty, "Ink");
-            option.CheckedChanged += (_, args) =>
-            {
-                if (!args.Value)
-                    return;
-                Preferences.Default.Set("theme", (int)theme);
-                Application.Current!.UserAppTheme = theme;
-            };
-            group.Add(option);
-        }
-        var panel = new Border { Content = group, StrokeThickness = 0, StrokeShape = new RoundRectangle { CornerRadius = 16 } };
-        Theme(panel, BackgroundColorProperty, "Panel");
-        stack.Add(panel);
-        return new ScrollView { Content = stack };
-    }
-
     private void Select(int index)
     {
-        CloseDetail();
         selected = index;
-        for (int i = 0; i < destinations.Length; i++)
-            destinations[i].IsVisible = i == index;
+        ShowGate();
         ArrangeNavigation(true);
     }
 
@@ -271,6 +273,7 @@ internal sealed class AdaptiveShell : ContentPage
         };
         Theme(panel, BackgroundColorProperty, "Panel");
         navigation = panel;
+        navigation.IsVisible = workspace.Gate == WorkspaceGate.Ready;
         frame.Add(panel, layout.Bottom ? 1 : 0, layout.Bottom ? 1 : 0);
     }
 

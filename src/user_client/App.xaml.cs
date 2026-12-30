@@ -1,23 +1,21 @@
-using FinanceAI.Core.Transport;
+using FinanceAI.Features.Account;
 
 namespace FinanceAI;
 
 public partial class App : Application
 {
-    private readonly EnrollmentClient enrollment;
-    private readonly SessionCoordinator session;
+    private readonly AccountWorkspace workspace;
 
-    public App(EnrollmentClient enrollment, SessionCoordinator session)
+    public App(AccountWorkspace workspace)
     {
         InitializeComponent();
-        this.enrollment = enrollment;
-        this.session = session;
+        this.workspace = workspace;
         UserAppTheme = (AppTheme)Preferences.Default.Get("theme", (int)AppTheme.Unspecified);
     }
 
     protected override Window CreateWindow(IActivationState? activationState)
     {
-        var shell = new AdaptiveShell(enrollment, session);
+        var shell = new AdaptiveShell(workspace);
         var window = new Window(shell) { Title = "Finance AI" };
         window.Deactivated += (_, _) => shell.Mask();
         window.Activated += (_, _) => shell.Resume();
