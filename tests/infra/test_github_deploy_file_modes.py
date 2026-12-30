@@ -68,7 +68,7 @@ def test_github_handler_restores_tracked_modes_after_merge_and_rollback() -> Non
     restore_at = rollback.index("restore_tracked_file_modes")
     compose_at = rollback.index('"${live[@]}" up -d --no-build --pull never')
     assert reset_at < env_restore_at < restore_at < compose_at
-    assert "restore_tracked_file_modes || true" in rollback
+    assert "restore_tracked_file_modes || true" not in rollback
 
 
 def _init_repo(repo: Path) -> None:
@@ -219,3 +219,120 @@ def test_restore_tracked_file_modes_after_umask_and_rollback(tmp_path: Path) -> 
     assert _mode(env_file) == 0o600
     assert _mode(secret) == 0o600
     assert _mode(data_key) == 0o400
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Проверяет обработчик Bash на Linux")
+def test_release_replay_and_rollback(tmp_path: Path) -> None:
+    """Имитирует выпуск с профилем, повтор, отказ проверки и отсутствие предыдущего образа."""
+    import json
+    import sys
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "source").symlink_to(ROOT)
+    tools = tmp_path / ".venv/bin"
+    tools.mkdir(parents=True)
+    env = tmp_path / ".env"
+    initial = "COMPOSE_PROFILES=connectors,web\nUSER_API_ENABLED=false\n"
+    revision = "a" * 40
+    services = ["root-ca", "document-storage-init", "document-worker", "agent-runtime",
+                "caddy-app", "caddy-rag", "connector-api", "tavily-driver"]
+    config = {"name": "demo", "services": {name: {"build": {}} for name in services}}
+    config["services"]["document-storage-init"] = {"image": "storage:test"}
+    config["services"]["caddy-app"]["environment"] = {"USER_API_ENABLED": "false"}
+    (tmp_path / "config").write_text(json.dumps(config), encoding="utf-8")
+    (tools / "python").write_text(
+        '#!/bin/bash\nif [[ "$1" == -I ]]; then exec "' + sys.executable + '" "$@"; fi\n'
+        'echo "$*" >> trace\necho changed > .env\ntouch deployed\n', encoding="utf-8")
+    (tools / "docker").write_text(r"""#!/bin/bash
+set -eu
+echo "$*" >> trace
+case "$*" in
+  info*) echo "{\"root\":\"/docker\",\"status\":$DRIVER}" ;;
+  "ps "*) printf "%s\n" document-worker agent-runtime caddy-app caddy-rag connector-api tavily-driver ;;
+  *"config --format json") cat config ;;
+  *"ps --all --quiet "*)
+      if [[ "$MODE" != missing || "${!#}" != tavily-driver ]]; then echo "${!#}"; fi ;;
+  "inspect "*) if [[ -e deployed ]]; then echo new; else echo old; fi ;;
+  "image inspect "*revision*) if [[ "$MODE" == bad ]]; then echo bad; else echo "$SHA"; fi ;;
+  "image inspect "*storage:test) echo old ;;
+  "image inspect "*) echo new ;;
+  *" up -d "*) grep -q '^COMPOSE_PROFILES=connectors,web$' .env ;;
+esac
+""", encoding="utf-8")
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    handler = _handler_text()
+    script = r"""set -Eeuo pipefail
+project=$PWD
+stage=$PWD/stage
+docker_root=/docker
+old=$(cat head)
+revision=$SHA
+cp .env "$stage/env.before"
+git_site() {
+    echo "$*" >> trace
+    case "$1" in
+        rev-parse) cat head ;;
+        merge|reset) echo "$3" > head ;;
+    esac
+}
+restore_tracked_file_modes() { chmod 600 .env; echo modes >> trace; }
+systemctl() { echo monitoring >> trace; }
+""" + handler[handler.index("unset USER_API_ENABLED"):]
+    head = tmp_path / "head"
+    head.write_text("b" * 40, encoding="utf-8")
+    for mode in ("missing", "snapshotter", "bad", "ok", "ok"):
+        env.write_text(initial, encoding="utf-8")
+        (tmp_path / "deployed").unlink(missing_ok=True)
+        trace = tmp_path / "trace"
+        trace.write_text("", encoding="utf-8")
+        driver = [["driver-type", "io.containerd.snapshotter.v1"]] if mode == "snapshotter" else []
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{tools}:{os.environ['PATH']}", "SHA": revision, "MODE": mode, "DRIVER": json.dumps(driver)},
+        )
+        commands = trace.read_text(encoding="utf-8")
+        assert (result.returncode == 0) == (mode == "ok"), result.stderr
+        if mode in {"missing", "snapshotter"}:
+            assert "image tag" not in commands and " build " not in commands and "merge" not in commands
+            continue
+        assert all("--profile connectors --profile web" in line for line in commands.splitlines()
+                   if line.startswith("compose "))
+        override = json.loads((stage / "release.json").read_text(encoding="utf-8"))["services"]
+        assert set(override) == set(services) - {"document-storage-init"}
+        for service in override:
+            assert override[service]["build"]["labels"]["org.opencontainers.image.revision"] == revision
+            assert f"image tag old demo-{service}:previous-vps-deploy" in commands
+            assert f"image tag demo-{service}:vps-{revision[:12]} demo-{service}" in commands
+        if mode == "bad":
+            assert head.read_text().strip() == "b" * 40
+            assert env.read_text() == initial and _mode(env) == 0o600
+            assert "image tag demo-tavily-driver:previous-vps-deploy demo-tavily-driver" in commands
+            assert "up -d --no-build --pull never" in commands and "monitoring" not in commands
+        else:
+            assert head.read_text().strip() == revision
+            assert "monitoring" in commands and "reset" not in commands
+            assert f"VPS_DEPLOYED_SHA={revision}" in result.stdout
+
+
+@pytest.mark.parametrize("field,value", [
+    ("event", "workflow_dispatch"), ("head_branch", "feature"), ("head_sha", "b" * 40),
+    ("status", "in_progress"), ("conclusion", "failure"),
+])
+def test_ci_gate_ignores_older_success(field: str, value: str) -> None:
+    """Проверяет отказ при неподходящем последнем запуске даже после прежнего успеха."""
+    import json
+    import sys
+
+    workflow = (ROOT / ".github/workflows/cd.yml").read_text(encoding="utf-8")
+    assert '-f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1' in workflow
+    assert ".workflow_runs[0]" in workflow and "any(.workflow_runs" not in workflow
+    code = _handler_text().split("python3 -c '", 1)[1].split("' \"$revision\"", 1)[0]
+    run = {"event": "push", "head_branch": "main", "head_sha": "a" * 40, "status": "completed", "conclusion": "success"}
+    for latest, accepted in [(run, True), ({**run, field: value}, False)]:
+        result = subprocess.run(
+            [sys.executable, "-c", code, run["head_sha"]], text=True, capture_output=True,
+            input=json.dumps({"workflow_runs": [latest, run]}), check=False,
+        )
+        assert (result.returncode == 0) == accepted

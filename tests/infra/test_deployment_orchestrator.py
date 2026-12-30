@@ -72,7 +72,6 @@ def test_deploy_vps_prod_bash_script_structure():
     assert "512" in program
     assert "--build" in program
     assert "--remove-orphans" in program
-    assert "caddy-ingress" in program
     assert "verify_host_private_key_modes" in program
     assert "ещё не создан" in program
     assert "encrypted_docker_volumes" not in program
@@ -740,16 +739,9 @@ def test_require_gcp_service_account_posix_uid_10001_rules(tmp_path, monkeypatch
 
 
 def test_critical_services_and_sync_rag_client_cert_sha256(tmp_path, monkeypatch):
-    """Проверяет наличие agent-runtime в CRITICAL_SERVICES и автосинхронизацию отпечатка RAG."""
+    """Проверяет отказ при неготовности и повторную синхронизацию отпечатка RAG."""
     import scripts.deploy.deploy_prod as deploy_mod
 
-    assert "agent-runtime" in deploy_mod.CRITICAL_SERVICES
-    assert deploy_mod.SERVICE_ALIASES["agent-runtime"] == "agent-runtime"
-    assert "caddy-app" in deploy_mod.CRITICAL_SERVICES
-    assert "caddy-rag" in deploy_mod.CRITICAL_SERVICES
-    assert "rag-api" in deploy_mod.CRITICAL_SERVICES
-    assert "vertex-egress" in deploy_mod.CRITICAL_SERVICES
-    assert deploy_mod.SERVICE_ALIASES["vertex-egress"] == "vertex-egress"
     assert not deploy_mod.deployment_succeeded(
         {"agent-runtime": "health:healthy", "vertex-egress": "health:unhealthy"}, edge_ok=True
     )
@@ -774,7 +766,7 @@ def test_critical_services_and_sync_rag_client_cert_sha256(tmp_path, monkeypatch
 
     assert resolved == new_sha
     assert restarted is True
-    assert commands == [["docker", "compose", "up", "-d", "--no-deps", "rag-api", "app-server"]]
+    assert commands == [["docker", "compose", "up", "-d", "--no-build", "--pull", "never", "--no-deps", "rag-api", "app-server"]]
     assert f"RAG_CLIENT_CERT_SHA256={new_sha}" in env_path.read_text(encoding="utf-8")
 
     resolved_again, restarted_again = deploy_mod.sync_rag_client_cert_sha256(
@@ -782,7 +774,7 @@ def test_critical_services_and_sync_rag_client_cert_sha256(tmp_path, monkeypatch
     )
     assert resolved_again == new_sha
     assert restarted_again is False
-    assert commands == [["docker", "compose", "up", "-d", "--no-deps", "rag-api", "app-server"]]
+    assert commands == [["docker", "compose", "up", "-d", "--no-build", "--pull", "never", "--no-deps", "rag-api", "app-server"]]
 
 
 def test_query_cryptsetup_status_tries_sbin_after_sudo_name_fails(monkeypatch):
@@ -1033,3 +1025,138 @@ def test_setup_vps_migrates_legacy_env_and_prunes_deprecated_keys(tmp_path: Path
     assert _env_value(migrated, "DOCUMENT_DB_PASSWORD") != "change_this_document_db_password"
     assert _env_value(migrated, "DOCUMENT_MINIO_PASSWORD") != "change_this_document_minio_password"
     assert _env_value(migrated, "REDIS_DOCUMENT_PASSWORD") != "change_this_redis_document_password"
+
+
+@pytest.mark.parametrize("settings", [
+    "COMPOSE_PROFILES=user", "COMPOSE_PROFILES=web", "COMPOSE_PROFILES=connectors,*",
+    "COMPOSE_PROFILES=other", "USER_API_ENABLED=yes", "USER_API_ENABLED=true\nUSER_API_ENABLED=false",
+])
+def test_release_rejects_invalid_profiles(tmp_path: Path, settings: str) -> None:
+    """Отклоняет несовместимые флаги и неявное подключение поставщиков."""
+    from scripts.deploy.deploy_prod import release_profiles
+
+    path = tmp_path / ".env"
+    path.write_text(settings, encoding="utf-8")
+    with pytest.raises(SystemExit):
+        release_profiles(path)
+
+
+@pytest.mark.parametrize("skip_build", [True, False])
+def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_build: bool) -> None:
+    """Проверяет единый состав команд от валидации до повторной проверки после перезапуска."""
+    import scripts.deploy.deploy_prod as deploy
+
+    monkeypatch.setattr(deploy, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("COMPOSE_PROFILES", "alfa")
+    monkeypatch.setenv("USER_API_ENABLED", "false")
+    (tmp_path / ".env").write_text("COMPOSE_PROFILES=web,connectors\nUSER_API_ENABLED=true\n", encoding="utf-8")
+    monkeypatch.setattr(deploy, "assert_docker_root_on_open_luks", lambda: "/test")
+    monkeypatch.setattr(deploy, "assert_project_on_mount", lambda *_: None)
+    monkeypatch.setattr(deploy, "setup_vps", lambda *_: {})
+    monkeypatch.setattr(deploy, "require_gcp_service_account", lambda *_: None)
+    monkeypatch.setattr(deploy, "find_docker_compose_cmd", lambda: ["docker", "compose"])
+    monkeypatch.setattr(deploy, "sync_rag_client_cert_sha256", lambda *_: ("", True))
+    calls = []
+    services = {
+        "root-ca", "document-storage-init", "caddy-app", "caddy-rag", "agent-runtime", "document-worker",
+        "user-server", "user-edge", "connector-api", "tavily-driver",
+    }
+    monkeypatch.setattr(deploy, "check_operator_keys", lambda _: calls.append(["keys"]))
+
+    def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        """Имитирует ответы Compose и проверку состояния по идентификатору."""
+        calls.append(cmd)
+        if "config" in cmd:
+            output = json.dumps({"services": dict.fromkeys(services, {"environment": {"USER_API_ENABLED": "true"}})})
+        elif "ps" in cmd:
+            output = "id-" + cmd[-1]
+        elif "inspect" in cmd:
+            output = "exited:0" if cmd[-1] in {"id-root-ca", "id-document-storage-init"} else "health:healthy"
+        else:
+            output = "OK"
+        return subprocess.CompletedProcess(cmd, 0, output)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    deploy.run_deployment(skip_build=skip_build)
+    prefix = [
+        "docker", "compose", "--env-file", str(tmp_path / ".env"), "-f", str(tmp_path / "docker-compose.yml"),
+        "--profile", "connectors", "--profile", "user", "--profile", "web",
+    ]
+    flags = ["--no-build", "--pull", "never"] if skip_build else ["--build"]
+    assert calls[:3] == [prefix + ["config", "--format", "json"], ["keys"],
+                         prefix + ["up", "-d", *flags, "--remove-orphans"]]
+    for service in services:
+        assert calls.count(prefix + ["ps", "--all", "--quiet", service]) == 2
+    assert [cmd[2] for cmd in calls if "exec" in cmd] == ["caddy-app", "caddy-rag"] * 2
+
+
+@pytest.mark.parametrize(("name", "status"), [
+    ("document-worker", "health:starting"), ("root-ca", "state:running"),
+    ("document-storage-init", "exited:1"), ("user-edge", ""), ("connector-api", "exited:0"),
+])
+def test_readiness_timeout(monkeypatch: pytest.MonkeyPatch, name: str, status: str) -> None:
+    """Проверяет отказ по таймауту для отсутствующего или неготового сервиса."""
+    import scripts.deploy.deploy_prod as deploy
+
+    from types import SimpleNamespace
+
+    times = iter([0, 1, 10])
+    monkeypatch.setattr(deploy, "time", SimpleNamespace(monotonic=lambda: next(times), sleep=lambda _: None))
+    monkeypatch.setattr(deploy, "collect_service_status", lambda *_: {name: status})
+    monkeypatch.setattr(deploy, "edge_health_ok", lambda _: True)
+    with pytest.raises(SystemExit, match=name):
+        deploy.wait_ready(["docker", "compose"], [name], 10)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Проверяет POSIX-права и символьные ссылки")
+def test_operator_volume_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет сырые и кодированные ключи, отсутствие тома, права и несовпадение пары."""
+    from base64 import b64encode
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    import scripts.deploy.deploy_prod as deploy
+
+    assert deploy.CONTAINER_UID == 10001
+    monkeypatch.setattr(deploy, "CONTAINER_UID", os.getuid())
+    volumes = {"user_server_keys": "/app/keys", "user_state": "/app/state"}
+    server = {"environment": {}, "volumes": []}
+    config = {"services": {"user-server": server}, "volumes": {}}
+    for source, target in volumes.items():
+        server["volumes"].append({"source": source, "type": "volume", "target": target, "read_only": True})
+        config["volumes"][source] = {"name": "demo_" + source}
+    monkeypatch.setattr(deploy, "command_output", lambda cmd: (0, str(tmp_path / cmd[-1])))
+    with pytest.raises(SystemExit):
+        deploy.check_operator_keys(config)
+    assert not list(tmp_path.iterdir())
+    keys = tmp_path / "demo_user_server_keys"
+    state = tmp_path / "demo_user_state"
+    keys.mkdir()
+    state.mkdir()
+    for name, filename in zip(deploy.PUBLIC_KEYS, ["api.key", "proof.key", None], strict=True):
+        key = Ed25519PrivateKey.generate()
+        server["environment"][name] = b64encode(key.public_key().public_bytes_raw()).decode()
+        if filename:
+            raw = key.private_bytes_raw()
+            (keys / filename).write_bytes(raw if filename == "api.key" else b64encode(raw))
+            (keys / filename).chmod(0o400)
+    path = state / "user.key"
+    path.write_bytes(bytes(range(32)))
+    path.chmod(0o400)
+    deploy.check_operator_keys(config)
+    path.chmod(0o600)
+    with pytest.raises(SystemExit):
+        deploy.check_operator_keys(config)
+    path.unlink()
+    path.symlink_to(keys / "api.key")
+    with pytest.raises(SystemExit):
+        deploy.check_operator_keys(config)
+    path.unlink()
+    path.write_bytes(b"short")
+    path.chmod(0o400)
+    with pytest.raises(SystemExit):
+        deploy.check_operator_keys(config)
+    path.unlink()
+    path.write_bytes(bytes(range(32)))
+    path.chmod(0o400)
+    server["environment"]["AGENT_RUNTIME_PROOF_KEY"] = b64encode(bytes(range(32))).decode()
+    with pytest.raises(SystemExit):
+        deploy.check_operator_keys(config)

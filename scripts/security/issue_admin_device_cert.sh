@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ "$#" != "1" || ! "$1" =~ ^[[:xdigit:]]{64}$ ]]; then
-    printf '%s\n' 'Использование: bash scripts/issue_admin_device_cert.sh SHA256 < device.req > device.cer' >&2
+    printf '%s\n' 'Использование: bash scripts/security/issue_admin_device_cert.sh SHA256 < device.req > device.cer' >&2
     exit 2
 fi
 

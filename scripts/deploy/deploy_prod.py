@@ -14,7 +14,10 @@ import stat
 import subprocess
 import sys
 import time
+from base64 import b64decode
 from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -269,7 +272,7 @@ def assert_docker_root_on_open_luks(docker_bin: str = "docker") -> str:
         accepted, reason = evaluate_luks_status(status_text)
         if not accepted:
             print(f"[-] LUKS {source} отклонён: {reason}. Запуск остановлен.")
-            print("    Подготовка хоста: sudo bash scripts/host_bootstrap.sh")
+            print("    Подготовка хоста: sudo bash scripts/deploy/bootstrap_host.sh")
             sys.exit(1)
         print(f"      Каталог Docker находится на LUKS-устройстве {source}.")
         return mount_target(docker_root)
@@ -295,7 +298,7 @@ def assert_docker_root_on_open_luks(docker_bin: str = "docker") -> str:
             "(код выхода "
             f"{status_code}). Запуск остановлен."
         )
-        print("    Если том закрыт, выполните: sudo bash scripts/unlock_volumes.sh")
+        print("    Если том закрыт, выполните: sudo bash scripts/deploy/unlock_volumes.sh")
     else:
         print(
             f"[-] Тома Docker ({docker_root} на {source}) не находятся на расшифрованном LUKS. "
@@ -336,7 +339,7 @@ def assert_project_on_mount(project: str, mount: str) -> None:
     project_mount = mount_target(project)
     if not mount or not project_mount:
         print("[-] findmnt не определил точку монтирования проекта или Docker. Запуск остановлен.")
-        print("    Подготовка хоста: sudo bash scripts/host_bootstrap.sh")
+        print("    Подготовка хоста: sudo bash scripts/deploy/bootstrap_host.sh")
         sys.exit(1)
     if Path(project_mount).resolve() != Path(mount).resolve():
         print(
@@ -344,7 +347,7 @@ def assert_project_on_mount(project: str, mount: str) -> None:
             f"а данные Docker — на {mount}."
         )
         print("    Клон, .env и data/ должны лежать на открытом LUKS-томе.")
-        print("    Подготовка хоста: sudo bash scripts/host_bootstrap.sh")
+        print("    Подготовка хоста: sudo bash scripts/deploy/bootstrap_host.sh")
         sys.exit(1)
 
 
@@ -455,6 +458,100 @@ def require_gcp_service_account(project: Path) -> None:
             sys.exit(1)
 
 
+PROVIDERS = {"web", "tinvest", "tbank", "sber", "alfa", "vtb"}
+ONE_SHOTS = {"root-ca", "document-storage-init"}
+PUBLIC_KEYS = ("AGENT_RUNTIME_ISSUER_KEY", "AGENT_RUNTIME_PROOF_KEY", "AGENT_RUNTIME_CONNECTOR_KEY")
+
+
+def release_profiles(env_path: Path) -> list[str]:
+    """Выбирает профили только по явным настройкам проекта и отклоняет противоречия."""
+    settings: dict[str, str] = {}
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.strip().partition("=")
+            key = key.strip().removeprefix("export ").strip()
+            if key not in {"COMPOSE_PROFILES", "USER_API_ENABLED"}:
+                continue
+            if not sep or key in settings or line.strip().startswith("export "):
+                sys.exit(f"Некорректная или повторная настройка {key} в .env")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            settings[key] = value
+    enabled = settings.get("USER_API_ENABLED", "false")
+    raw = settings.get("COMPOSE_PROFILES", "")
+    profiles = {item.strip() for item in raw.split(",")} if raw else set()
+    if profiles - PROVIDERS - {"user", "tools", "connectors"}:
+        sys.exit("Недопустимый профиль в COMPOSE_PROFILES")
+    if profiles & PROVIDERS and "connectors" not in profiles:
+        sys.exit("Профиль поставщика требует connectors")
+    if enabled == "true":
+        profiles.add("user")
+    elif enabled != "false" or "user" in profiles:
+        sys.exit("Проверьте USER_API_ENABLED и профиль user")
+    return sorted(profiles)
+
+
+def _operator_key(directory: Path, filename: str) -> bytes:
+    """Открывает обычный файл только для чтения и проверяет права на открытом дескрипторе."""
+    fd = os.open(directory / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != CONTAINER_UID or stat.S_IMODE(info.st_mode) != 0o400:
+            raise ValueError("Недопустимые права ключа")
+        raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("Слишком большой файл ключа")
+        key = raw if len(raw) == 32 else b64decode(raw.strip(), validate=True)
+        if len(key) != 32:
+            raise ValueError("Неверная длина ключа")
+        return key
+
+
+def check_operator_keys(config: dict) -> None:
+    """Сверяет ключи на локальном Docker-хосте без создания томов и вывода содержимого."""
+    try:
+        server = config["services"]["user-server"]
+        paths = {}
+        for source, target in (("user_server_keys", "/app/keys"), ("user_state", "/app/state")):
+            mounts = [mount for mount in server["volumes"] if mount["target"] == target]
+            mount, = mounts
+            if mount["type"] != "volume" or mount["source"] != source or not mount["read_only"]:
+                raise ValueError("Неверное подключение тома")
+            name = config["volumes"][source]["name"]
+            code, output = command_output(["docker", "volume", "inspect", "--format", "{{.Mountpoint}}", name])
+            directory = Path(output.strip())
+            if code or not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
+                raise ValueError("Том недоступен")
+            paths[source] = directory
+        state = _operator_key(paths["user_state"], "user.key")
+        public = [b64decode(server["environment"][key], validate=True) for key in PUBLIC_KEYS]
+        if len(set(state)) < 2 or len(set(public)) != 3 or any(len(key) != 32 for key in public):
+            raise ValueError("Неверные ключи")
+        for filename, expected in zip(("api.key", "proof.key"), public[:2], strict=True):
+            private = Ed25519PrivateKey.from_private_bytes(_operator_key(paths["user_server_keys"], filename))
+            if private.public_key().public_bytes_raw() != expected:
+                raise ValueError("Несовпадение ключа")
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit("Проверьте доступ к томам user_server_keys и user_state, права и пары ключей оператора.")
+
+
+def release_services(config: dict, profiles: list[str]) -> list[str]:
+    """Проверяет состав разрешённой модели Compose до запуска контейнеров."""
+    services = set(config["services"])
+    required = ONE_SHOTS | {"document-worker", "caddy-app", "caddy-rag", "agent-runtime"}
+    user = {"user-server", "user-edge"}
+    if not required <= services or services & user != (user if "user" in profiles else set()):
+        sys.exit("Состав сервисов Compose не соответствует профилям выпуска")
+    expected = "true" if "user" in profiles else "false"
+    for name in ("postgres-db", "caddy-app", "user-edge"):
+        if name in services and config["services"][name]["environment"]["USER_API_ENABLED"] != expected:
+            sys.exit("Значение USER_API_ENABLED в Compose не соответствует профилям выпуска")
+    if "user" in profiles:
+        check_operator_keys(config)
+    return sorted(services)
+
+
 def container_is_ready(raw_status: str) -> bool:
     """Сообщает, можно ли считать контейнер готовым.
 
@@ -487,39 +584,19 @@ def deployment_succeeded(service_status: dict[str, str], edge_ok: bool) -> bool:
     """
     if not edge_ok:
         return False
-    return all(container_is_ready(status) for status in service_status.values())
+    return bool(service_status) and all(service_ready(name, status) for name, status in service_status.items())
 
 
-INSPECT_FORMAT = "{{if .State.Health}}health:{{.State.Health.Status}}{{else}}state:{{.State.Status}}{{end}}"
-CRITICAL_SERVICES = (
-    "financial-postgres",
-    "redis-server",
-    "minio-server",
-    "chromadb-server",
-    "admin-device-renewal",
-    "app-server",
-    "rag-api",
-    "vector-worker",
-    "caddy-app",
-    "caddy-rag",
-    "vertex-egress",
-    "agent-runtime",
+def service_ready(name: str, status: str) -> bool:
+    """Принимает одноразовую задачу только после успешного завершения."""
+    return status == "exited:0" if name in ONE_SHOTS else container_is_ready(status)
+
+
+INSPECT_FORMAT = (
+    '{{if eq .State.Status "exited"}}exited:{{.State.ExitCode}}'
+    '{{else if and (eq .State.Status "running") .State.Health}}health:{{.State.Health.Status}}'
+    '{{else}}state:{{.State.Status}}{{end}}'
 )
-SERVICE_ALIASES = {
-    "financial-postgres": "postgres-db",
-    "redis-server": "redis",
-    "minio-server": "minio",
-    "chromadb-server": "chromadb",
-    "admin-device-renewal": "admin-device-renewal",
-    "app-server": "app-server",
-    "rag-api": "rag-api",
-    "vector-worker": "vector-worker",
-    "caddy-app": "caddy-app",
-    "caddy-rag": "caddy-rag",
-    "caddy-ingress": "caddy-app",
-    "vertex-egress": "vertex-egress",
-    "agent-runtime": "agent-runtime",
-}
 
 
 def inspect_status(docker_bin: str, name: str) -> str:
@@ -552,13 +629,14 @@ def edge_health_ok(docker_bin: str) -> bool:
     Возвращает:
         True, если процесс внутри контейнера ответил OK.
     """
-    completed = subprocess.run(
-        [docker_bin, "exec", "caddy-app", "wget", "-qO-", "http://127.0.0.1/health"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return completed.returncode == 0 and "OK" in completed.stdout
+    for edge in ("caddy-app", "caddy-rag"):
+        completed = subprocess.run(
+            [docker_bin, "exec", edge, "wget", "-qO-", "http://127.0.0.1/health"],
+            capture_output=True, text=True, check=False,
+        )
+        if completed.returncode or completed.stdout.strip() != "OK":
+            return False
+    return True
 
 
 def read_env_value(env_path: Path, key: str, default: str) -> str:
@@ -661,7 +739,7 @@ def sync_rag_client_cert_sha256(
     if previous_sha:
         print("    Обнаружено изменение отпечатка; пересоздаются rag-api и app-server для обновления окружения...")
         recreated = subprocess.run(
-            compose_cmd + ["up", "-d", "--no-deps", "rag-api", "app-server"],
+            compose_cmd + ["up", "-d", "--no-build", "--pull", "never", "--no-deps", "rag-api", "app-server"],
             cwd=str(project),
             check=False,
         )
@@ -672,34 +750,30 @@ def sync_rag_client_cert_sha256(
     return actual_sha, False
 
 
-def collect_service_status(docker_bin: str, compose_cmd: list[str]) -> dict[str, str]:
-    """Собирает состояние обязательных контейнеров.
-
-    Аргументы:
-        docker_bin: Исполняемый файл Docker.
-        compose_cmd: Команда Docker Compose, которой ищутся идентификаторы.
-
-    Возвращает:
-        Словарь из имени контейнера и строки inspect.
-    """
-    report: dict[str, str] = {}
-    for service in CRITICAL_SERVICES:
-        status = inspect_status(docker_bin, service)
-        if not container_is_ready(status):
-            alias = SERVICE_ALIASES.get(service, "")
-            if alias:
-                completed = subprocess.run(
-                    compose_cmd + ["ps", "-q", alias],
-                    capture_output=True,
-                    text=True,
-                    cwd=str(PROJECT_ROOT),
-                    check=False,
-                )
-                container_id = completed.stdout.strip()
-                if container_id:
-                    status = inspect_status(docker_bin, container_id)
-        report[service] = status
+def collect_service_status(docker_bin: str, compose_cmd: list[str], services: list[str]) -> dict[str, str]:
+    """Ищет контейнеры текущего проекта, включая завершившиеся задачи."""
+    report = {}
+    for service in services:
+        result = subprocess.run(
+            compose_cmd + ["ps", "--all", "--quiet", service],
+            capture_output=True, text=True, cwd=str(PROJECT_ROOT), check=False,
+        )
+        ids = result.stdout.split()
+        report[service] = inspect_status(docker_bin, ids[0]) if not result.returncode and len(ids) == 1 else ""
     return report
+
+
+def wait_ready(compose_cmd: list[str], services: list[str], timeout: int) -> None:
+    """Ждёт готовности всех сервисов и обоих шлюзов не дольше заданного числа секунд между опросами."""
+    deadline = time.monotonic() + timeout
+    pending = services
+    while time.monotonic() < deadline:
+        report = collect_service_status("docker", compose_cmd, services)
+        if deployment_succeeded(report, edge_health_ok("docker")):
+            return
+        pending = [name for name, status in report.items() if not service_ready(name, status)]
+        time.sleep(3)
+    sys.exit(f"Сервисы не стали готовы за {timeout} с: {', '.join(pending) or 'граница Caddy'}.")
 
 
 def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: int = 180) -> None:
@@ -733,6 +807,9 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
         print("\n[1/4] Режим --no-docker: проверка LUKS пропущена.")
 
     print("\n[2/4] Секреты окружения и устаревшие хостовые ключи...")
+    profiles = release_profiles(PROJECT_ROOT / ".env")
+    for key in ("COMPOSE_PROFILES", "USER_API_ENABLED", *PUBLIC_KEYS):
+        os.environ.pop(key, None)
     remove_legacy_host_certs(PROJECT_ROOT)
     sec_info = setup_vps(str(PROJECT_ROOT))
     print(f"      Инициализировано параметров: {len(sec_info)}")
@@ -745,19 +822,21 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
     compose_cmd = find_docker_compose_cmd()
     if not compose_cmd:
         print("[-] Docker Compose не найден.")
-        print("    Подготовка хоста: sudo bash scripts/host_bootstrap.sh")
+        print("    Подготовка хоста: sudo bash scripts/deploy/bootstrap_host.sh")
         sys.exit(1)
     docker_bin = "docker"
 
-    validation = subprocess.run(compose_cmd + ["config", "-q"], cwd=str(PROJECT_ROOT), check=False)
-    if validation.returncode != 0:
-        print("[-] docker compose config не принял конфигурацию.")
-        sys.exit(1)
-    print("      Конфигурация docker-compose.yml принята.")
-
+    compose_cmd.extend(["--env-file", str(PROJECT_ROOT / ".env"), "-f", str(PROJECT_ROOT / "docker-compose.yml")])
+    for profile in profiles:
+        compose_cmd.extend(["--profile", profile])
+    validation = subprocess.run(
+        compose_cmd + ["config", "--format", "json"], cwd=str(PROJECT_ROOT), capture_output=True, check=False,
+    )
+    if validation.returncode:
+        sys.exit("Docker Compose не принял конфигурацию.")
+    services = release_services(json.loads(validation.stdout), profiles)
     up_cmd = compose_cmd + ["up", "-d"]
-    if not skip_build:
-        up_cmd.append("--build")
+    up_cmd.extend(["--no-build", "--pull", "never"] if skip_build else ["--build"])
     up_cmd.append("--remove-orphans")
     print(f"      Выполнение команды: {' '.join(up_cmd)}")
     started = subprocess.run(up_cmd, cwd=str(PROJECT_ROOT), check=False)
@@ -766,41 +845,10 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
         sys.exit(1)
 
     print("\n[4/4] Ожидание healthcheck и ответа Caddy /health внутри контейнера...")
-    deadline = time.monotonic() + timeout
-    report = {service: "" for service in CRITICAL_SERVICES}
-    edge_ok = False
-    while time.monotonic() < deadline:
-        report = collect_service_status(docker_bin, compose_cmd)
-        edge_ok = edge_health_ok(docker_bin)
-        ready = sum(1 for status in report.values() if container_is_ready(status))
-        if deployment_succeeded(report, edge_ok):
-            break
-        print(f"      Готово сервисов: {ready}/{len(CRITICAL_SERVICES)}, граница Caddy: {edge_ok}", end="\r")
-        time.sleep(3)
-    print()
-
-    if not deployment_succeeded(report, edge_ok):
-        pending = [name for name, status in report.items() if not container_is_ready(status)]
-        print(f"[-] Сервисы не стали готовы за {timeout} с: {', '.join(pending) or 'граница Caddy'}.")
-        print(f"    Журнал: {' '.join(compose_cmd)} logs")
-        sys.exit(1)
-
+    wait_ready(compose_cmd, services, timeout)
     _, admin_restarted = sync_rag_client_cert_sha256(PROJECT_ROOT, docker_bin, compose_cmd)
     if admin_restarted:
-        restarted_deadline = time.monotonic() + timeout
-        while time.monotonic() < restarted_deadline:
-            report = collect_service_status(docker_bin, compose_cmd)
-            edge_ok = edge_health_ok(docker_bin)
-            if deployment_succeeded(report, edge_ok):
-                break
-            time.sleep(3)
-        if not deployment_succeeded(report, edge_ok):
-            pending = [name for name, status in report.items() if not container_is_ready(status)]
-            print(
-                f"[-] Сервисы не восстановили готовность после обновления RAG_CLIENT_CERT_SHA256: "
-                f"{', '.join(pending) or 'граница Caddy'}."
-            )
-            sys.exit(1)
+        wait_ready(compose_cmd, services, timeout)
 
     domain = read_env_value(PROJECT_ROOT / ".env", "ADMIN_DOMAIN", "admin.fin-ai-agent.ru")
     print("\n" + "=" * 78)
@@ -809,9 +857,9 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
     print(f"  • Вход администратора:          https://{domain}")
     print("  • Сертификаты PKI:              тома Docker certs_data и root_ca_data")
     print("  • Секреты:                      .env и data/ на открытом LUKS-томе, в git не входят")
-    print("  • Двухфакторная аутентификация: .venv/bin/python scripts/setup_2fa.py")
+    print("  • Двухфакторная аутентификация: .venv/bin/python scripts/security/setup_2fa.py")
     print(f"  • Журнал:                       {' '.join(compose_cmd)} logs -f app-server caddy-app caddy-rag")
-    print("  • После перезагрузки сервера:   sudo bash scripts/unlock_volumes.sh")
+    print("  • После перезагрузки сервера:   sudo bash scripts/deploy/unlock_volumes.sh")
     print("=" * 78)
 
 
