@@ -13,13 +13,14 @@ internal sealed class ResourcePlot : Control
 
     static ResourcePlot() => AffectsRender<ResourcePlot>(DataContextProperty, BoundsProperty);
 
-    /// <summary>Включает фокус и клавиатурный перебор замеров истории.</summary>
+    /// <summary>Подписывает перерисовку темы и фокуса; клавиатурный фокус получают только графики истории.</summary>
     public ResourcePlot()
     {
-        Focusable = true;
         ActualThemeVariantChanged += (_, _) => InvalidateVisual();
         GotFocus += (_, _) => InvalidateVisual();
         LostFocus += (_, _) => InvalidateVisual();
+        DataContextChanged += (_, _) => Focusable = DataContext is ChartPair;
+        Focusable = DataContext is ChartPair;
     }
 
     /// <summary>Рисует сегменты или парные столбцы с областью наведения на полную высоту графика.</summary>

@@ -797,6 +797,8 @@ public sealed class MonitoringTests
             window.UpdateLayout();
             var resources = Assert.IsType<ResourceChartsViewModel>(model.Report);
             Assert.Contains("0 –", resources.Groups[0].ScaleCaption);
+            Assert.All(view.GetVisualDescendants().OfType<ResourcePlot>().Where(item => item.DataContext is UsageMeter),
+                meter => Assert.False(meter.Focusable));
             var plot = view.GetVisualDescendants().OfType<ResourcePlot>().First(item => item.Bounds.Height >= 80);
             Assert.True(plot.Focusable);
             Assert.True(plot.Focus());

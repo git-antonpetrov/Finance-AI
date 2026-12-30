@@ -94,6 +94,10 @@
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         <Setter Property="BorderThickness" Value="2"/>
     </Style>
+    <Style Selector="Button.accent:focus /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="BorderBrush" Value="{DynamicResource Ink}"/>
+        <Setter Property="BorderThickness" Value="2"/>
+    </Style>
     <Style Selector="TextBox, ComboBox">
         <Setter Property="Background" Value="{DynamicResource Surface}"/>
         <Setter Property="CornerRadius" Value="5"/>

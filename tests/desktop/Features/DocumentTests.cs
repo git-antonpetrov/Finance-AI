@@ -2060,6 +2060,36 @@ public sealed class DocumentTests
         }
     }
 
+    /// <summary>Проверяет, что шаблон StationSlider рисует рамку фокуса по BorderBrush и BorderThickness.</summary>
+    [Fact]
+    public Task StationSliderTemplateRendersFocusBorder() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        using var api = new LocalApi(12456, "test-secret", () => true, new ResourceHandler());
+        using var model = new ProcessingSettingsViewModel(false, api, () => { });
+        var view = new ProcessingSettingsView { DataContext = model };
+        var window = new Window { Width = 1100, Height = 860, Content = view };
+        try
+        {
+            window.Show();
+            await model.RefreshAsync();
+            window.UpdateLayout();
+            var slider = view.FindControl<Slider>("FilesSlider")!;
+            var ring = slider.GetVisualDescendants().OfType<Border>()
+                .Single(border => border.CornerRadius == new CornerRadius(4));
+            Assert.Equal(slider.BorderBrush, ring.BorderBrush);
+            Assert.Equal(slider.BorderThickness, ring.BorderThickness);
+
+            Assert.True(slider.Focus());
+            window.UpdateLayout();
+            Assert.True(window.TryFindResource("AccentBrush", window.ActualThemeVariant, out object? accentObj));
+            Assert.Equal(2, slider.BorderThickness.Left);
+            Assert.Equal(2, ring.BorderThickness.Left);
+            Assert.Equal(Assert.IsAssignableFrom<ISolidColorBrush>(accentObj).Color,
+                Assert.IsAssignableFrom<ISolidColorBrush>(ring.BorderBrush).Color);
+        }
+        finally { window.Close(); }
+    });
+
     /// <summary>Проверяет контраст FailureBrush в обеих темах на трёх поверхностях.</summary>
     [Fact]
     public Task FailureBrushMeetsContrastOnBothThemes() => AvaloniaHeadlessFixture.RunAsync(() =>
