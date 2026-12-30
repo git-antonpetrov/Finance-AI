@@ -160,7 +160,8 @@ def test_request_limits_and_approval_shape(issuer: Ed25519PrivateKey) -> None:
             assert client.post(path, content=body, headers=_signed(issuer, path, "operations:decide", body)).status_code == 422
 
 
-def test_worker_failure_stops_http_server(issuer: Ed25519PrivateKey) -> None:
+@pytest.mark.parametrize("target", ["job_tasks", "dialog_history"])
+def test_worker_failure_stops_http_server(issuer: Ed25519PrivateKey, target: str) -> None:
     """Сбой финальной записи прерывает сервер, а при старте задача требует сверки без повтора."""
     app = service._create_app()
     server = service.RuntimeServer(uvicorn.Config(app, log_config=None))
@@ -175,9 +176,13 @@ def test_worker_failure_stops_http_server(issuer: Ed25519PrivateKey) -> None:
                 CREATE FUNCTION refuse_update() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN RAISE EXCEPTION 'test storage failure'; END;
                 $$;
-                CREATE TRIGGER refuse_result BEFORE UPDATE ON job_tasks FOR EACH ROW
-                WHEN (NEW.status = 'succeeded') EXECUTE FUNCTION refuse_update()
             """)
+            if target == "job_tasks":
+                db.execute("""CREATE TRIGGER refuse_result BEFORE UPDATE ON job_tasks FOR EACH ROW
+                              WHEN (NEW.status = 'succeeded') EXECUTE FUNCTION refuse_update()""")
+            else:
+                db.execute("""CREATE TRIGGER refuse_result BEFORE INSERT ON dialog_history FOR EACH ROW
+                              WHEN (NEW.kind = 'result') EXECUTE FUNCTION refuse_update()""")
             receipt = client.post(path, headers=_signed(issuer, path, "messages:send", body), content=body)
             assert receipt.status_code == 202
             deadline = time.monotonic() + 40
@@ -186,12 +191,14 @@ def test_worker_failure_stops_http_server(issuer: Ed25519PrivateKey) -> None:
                 time.sleep(0.05)
             assert asyncio.run(server.on_tick(1))
             assert client.get("/health").status_code == 503
-            db.execute("DROP TRIGGER refuse_result ON job_tasks")
+            db.execute(f"DROP TRIGGER refuse_result ON {target}")
     with TestClient(service._create_app()) as client:
         task = f"/v1/tasks/{receipt.json()['task_id']}"
         recovered = client.get(task, headers=_signed(issuer, task, "tasks:read")).json()
         assert recovered["status"] == "interrupted"
         assert recovered["error"] == "reconciliation_required"
+        item, = client.app.state.jobs.history_page("alice", "history", thread=thread, limit=10, cursor=None)["items"]
+        assert item["text"] == "hello" and item["status"] == "interrupted"
 
 
 def _result(client: TestClient, issuer: Ed25519PrivateKey, task_id: str) -> dict:
@@ -226,6 +233,10 @@ def test_service_supervisor_and_owner(issuer: Ed25519PrivateKey) -> None:
         result = _result(client, issuer, sent.json()["task_id"])
         assert result["model_text"] == "Учебный ответ."
         assert result["thread_id"] == thread
+        history = client.app.state.jobs.history_page("alice", "history", thread=thread, limit=2, cursor=None)
+        answer, question = history["items"]
+        assert answer["text"] == result["model_text"] + "\n\n" + result["message"]
+        assert question["text"] == "hello"
         retry = client.post(path, headers=_signed(issuer, path, "messages:send", body, request_id=request_id), content=body)
         assert retry.json()["task_id"] == sent.json()["task_id"]
         assert "result" not in retry.json()
@@ -448,6 +459,11 @@ def test_signed_memory_scopes(issuer: Ed25519PrivateKey) -> None:
 def test_signed_state_missing_schema(issuer: Ed25519PrivateKey) -> None:
     """Закрывает доступ к операциям при отсутствии нужной версии схемы."""
     with TestClient(service._create_app()) as client, closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
+        db.execute("DELETE FROM schema_migrations WHERE version = 5")
+        path = "/v1/decisions/unresolved"
+        body = b'{"limit":10,"cursor":null}'
+        response = client.post(path, headers=_signed(issuer, path, "decisions:read", body), content=body)
+        assert response.status_code == 503 and response.json() == {"detail": "unavailable"}
         db.execute("DELETE FROM schema_migrations WHERE version >= 4")
         _post_state(client, issuer, "schedules/list", {}, 503)
         _post_state(client, issuer, "schedules/cancel", {"task_id": str(uuid4())}, 503)

@@ -352,9 +352,9 @@ class Jobs:
 
     def history_page(self, client_id: str, route: str, **params: Any) -> dict:
         """Читает страницу на отдельном соединении с единым срезом журнала."""
-        with closing(postgres.open_postgres(self._path)) as db, db:
-            if not db.dialog_history_available:
-                raise JobError(404, "disabled")
+        if not self._threads:
+            raise JobError(404, "disabled")
+        with closing(postgres.open_postgres(self._path, require_dialog_history=True)) as db, db:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             store = DialogHistoryStore(db, self._state_cipher, client_id)
             return store.page(route, self._digest("owner", client_id), **params)
@@ -501,7 +501,8 @@ class Jobs:
                 )
                 if updated.rowcount == 1:
                     if db.dialog_history_available:
-                        DialogHistoryStore(db, self._state_cipher, client_id).reconcile(task_id)
+                        history = DialogHistoryStore(db, self._state_cipher, client_id)
+                        history.reconcile(self._digest("owner", client_id), task_id)
                     Activity(db, self._state_cipher, client_id).terminal(task_id, "cancelled", None)
             return self.get(client_id, task_id)
 
@@ -605,7 +606,8 @@ class Jobs:
                         job_context.task_id, "interrupted", "lease_expired"
                     )
                     if self._db.dialog_history_available:
-                        DialogHistoryStore(self._db, self._state_cipher, job_context.owner).reconcile(row["task_id"])
+                        history = DialogHistoryStore(self._db, self._state_cipher, job_context.owner)
+                        history.reconcile(row["owner"], row["task_id"])
                     self._total.record("interrupted", duration)
                     return False
                 updated = self._db.execute(
@@ -617,7 +619,7 @@ class Jobs:
                     return False
                 if self._db.dialog_history_available:
                     history = DialogHistoryStore(self._db, self._state_cipher, job_context.owner)
-                    history.reconcile(row["task_id"])
+                    history.reconcile(row["owner"], row["task_id"])
                     if isinstance(parsed_payload, dict) and parsed_payload.get("message"):
                         history.append(row["thread_id"], row["task_id"], row["request_id"], "result", parsed_payload)
                 has_reservation = (

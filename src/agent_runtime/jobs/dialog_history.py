@@ -151,14 +151,14 @@ class DialogHistoryStore:
         decision.update(state="submitted", request_id=request_id, task_id=task_id)
         self._save(decision)
 
-    def reconcile(self, task_id: str | None = None) -> None:
+    def reconcile(self, owner: bytes, task_id: str | None = None) -> None:
         """Снимает неопределённость только по подтверждённому состоянию той же редакции."""
         rows = self.db.execute(
             """SELECT d.decision_id, d.payload, j.status FROM unresolved_decisions d
-               LEFT JOIN job_tasks j ON j.task_id=d.task_id AND j.thread_id=d.thread_id
+               LEFT JOIN job_tasks j ON j.task_id=d.task_id AND j.thread_id=d.thread_id AND j.owner=%s
                WHERE d.client_id=%s AND d.status IN ('open','submitted','unknown')"""
             + (" AND d.task_id=%s" if task_id else "") + " ORDER BY d.decision_id FOR UPDATE OF d",
-            (self.client_id, task_id) if task_id else (self.client_id,),
+            (owner, self.client_id, task_id) if task_id else (owner, self.client_id),
         ).fetchall()
         for key, encrypted, job_status in rows:
             decision = self._open("unresolved_decisions", key, encrypted)
@@ -184,6 +184,8 @@ class DialogHistoryStore:
         """Фиксирует сообщение и связанные данные без копирования служебного ответа."""
         key = str(uuid4())
         text = _text(payload.get("message"))
+        if kind == "result" and (reply := _text(payload.get("model_text"))):
+            text = f"{reply}\n\n{text}" if text and text != reply else reply
         if kind == "submission" and payload.get("approved") is not None:
             text = "Подтверждаю" if payload["approved"] else "Отклоняю"
         encrypted = self._seal("dialog_history", f"{thread}:{task}:{kind}:{key}", {"text": text})
@@ -315,7 +317,7 @@ class DialogHistoryStore:
         if token and token["scope"] != scope:
             raise HistoryError(404, "not_found")
         if route in ("unresolved", "history"):
-            self.reconcile()
+            self.reconcile(owner)
         query, args = self._query(route, owner, thread, filters)
         snapshot = self.db.execute(
             f"SELECT count(*),max(position),bit_xor(hashtextextended(position,0)) FROM ({query}) AS entries", args,
@@ -342,4 +344,3 @@ class DialogHistoryStore:
                     items.append(item)
                 offset += 1
         return dict(items=items, next_cursor=None)
-

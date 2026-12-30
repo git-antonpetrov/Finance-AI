@@ -224,7 +224,18 @@ def test_signed_plan(issuer: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch)
         path = f"{_DIALOGS}/{thread}/messages"
         body = json.dumps({"message": _MESSAGE}).encode()
         receipt = client.post(path, headers=_signed(issuer, path, "messages:send", body), content=body)
-        _check_mixed(_result(client, issuer, receipt.json()["task_id"]))
+        result = _result(client, issuer, receipt.json()["task_id"])
+        _check_mixed(result)
+        report, = [
+            item["evidence"] for item in result["plan_data"]["results"]
+            if item["agent"] == "analytics" and item["status"] == "verified"
+        ]
+        jobs = client.app.state.jobs
+        card, = jobs.history_page("alice", "analytics", limit=5, cursor=None, currency="RUB",
+                                  from_at=None, to_at=None)["items"]
+        message = jobs.history_page("alice", "history", thread=thread, limit=1, cursor=None)["items"][0]
+        assert message["cards"] == [card]
+        assert card["report"]["totals_by_currency"] == report["totals_by_currency"]
 
 
 @pytest.mark.usefixtures("issuer")
@@ -449,6 +460,8 @@ def test_signed_observation_resume(
         assert draft["status"] == "awaiting_confirmation", draft
         assert draft["confirmation"]["arguments"] == _PAYMENT
         assert log.read_text().splitlines() == ["test.bank"]
+        decision, = client.app.state.jobs.history_page("alice", "unresolved", limit=1, cursor=None)["items"]
+        assert decision["state"] == "open" and decision["terms"]["fee"] == "0.00"
     refs = {key: draft["confirmation"][key] for key in ("operation_id", "draft_hash")}
     with TestClient(service._create_app()) as client:
         path = f"{_DIALOGS}/{thread}/decisions"
@@ -466,6 +479,12 @@ def test_signed_observation_resume(
         assert client.post(path, headers=headers, content=body).json()["task_id"] == receipt.json()["task_id"]
         headers = _signed(issuer, path, "operations:decide", body)
         assert client.post(path, headers=headers, content=body).status_code == 409
+        jobs = client.app.state.jobs
+        assert jobs.history_page("alice", "unresolved", limit=10, cursor=None)["items"] == []
+        items = jobs.history_page("alice", "history", thread=thread, limit=10, cursor=None)["items"]
+        resolved, = [item["decision"] for item in items if item["decision"]]
+        assert resolved["state"] == "resolved" and resolved["request_id"] == request_id
+        assert resolved["outcome"]["status"] == ("succeeded" if approved else "rejected")
     expected = ["test.bank", "test.payment", "test.invest"] if approved else ["test.bank"]
     assert log.read_text().splitlines() == expected
 
