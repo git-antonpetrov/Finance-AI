@@ -163,6 +163,73 @@ def test_visual_page_uses_qwen_answer(tmp_path: Path, monkeypatch: pytest.Monkey
     assert header.warnings == ()
 
 
+def test_paddle_error_is_local_to_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Передаёт Qwen пустую подсказку только для страницы с ошибкой PaddleOCR."""
+    source = tmp_path / "scan.tiff"
+    _patch_visual(monkeypatch, source)
+    monkeypatch.setattr(runner, "render_pages", lambda *_: {1: source, 2: source})
+
+    def spawn(stage: str, job: dict, directory: Path) -> dict:
+        """Отклоняет первую страницу только на стадии PaddleOCR."""
+        page = job["pages"][0]
+        assert page["image"] == str(source)
+        if stage == "paddle" and page["number"] == 1:
+            raise ValueError("Слишком много контуров")
+        return _run_stage_here(stage, job, directory)
+
+    monkeypatch.setattr(runner, "_spawn_stage", spawn)
+    report = Result(stages=(Stage(name="extraction", status="completed"),))
+    _, blocks, result = apply(source, _header(actual_format="tiff"), [], report, tmp_path, ocr_dir=tmp_path)
+    assert [block.raw_text for block in blocks] == ["итог::deepseek", "итог:paddle:deepseek"]
+    assert [(stage.name, stage.status) for stage in result.stages[-3:]] == [
+        ("paddle", "completed"),
+        ("deepseek", "completed"),
+        ("qwen", "completed"),
+    ]
+
+
+@pytest.mark.parametrize("stage, error", [("paddle", TimeoutError), ("deepseek", ValueError), ("qwen", ValueError)])
+def test_fatal_stage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, error: type[Exception]
+) -> None:
+    """Прерывает каскад по таймауту PaddleOCR или при ошибке следующей модели."""
+    source = tmp_path / "scan.png"
+    _patch_visual(monkeypatch, source)
+
+    def spawn(name: str, job: dict, directory: Path) -> dict:
+        """Имитирует отказ выбранной стадии."""
+        if name == stage:
+            raise error(name)
+        return _run_stage_here(name, job, directory)
+
+    monkeypatch.setattr(runner, "_spawn_stage", spawn)
+    report = Result(stages=(Stage(name="extraction", status="completed"),))
+    with pytest.raises(error, match=stage):
+        apply(source, _header(), [], report, tmp_path, ocr_dir=tmp_path)
+
+
+def test_paddle_missing_weights_abort_cascade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отклоняет пустой каталог весов даже при наличии следующих стадий."""
+    from PIL import Image
+
+    source = tmp_path / "scan.png"
+    Image.new("RGB", (32, 32), "white").save(source)
+    spawn = runner._spawn_stage
+    captured = _patch_visual(monkeypatch, source)
+
+    def run(stage: str, job: dict, directory: Path) -> dict:
+        """Запускает настоящий дочерний процесс только для PaddleOCR."""
+        if stage == "paddle":
+            return spawn(stage, job, directory)
+        return _run_stage_here(stage, job, directory)
+
+    monkeypatch.setattr(runner, "_spawn_stage", run)
+    report = Result(stages=(Stage(name="extraction", status="completed"),))
+    with pytest.raises(ValueError, match="FileNotFoundError"):
+        apply(source, _header(), [], report, tmp_path, ocr_dir=tmp_path)
+    assert not captured
+
+
 def test_digital_page_skips_cascade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Сохраняет нативный текст цифрового PDF и не вызывает PaddleOCR."""
     source = tmp_path / "act.pdf"
@@ -806,6 +873,33 @@ def test_memory_limit_bytes_parses_cgroup_v2_and_v1(tmp_path: Path, monkeypatch:
     assert engine._memory_limit_bytes() is None
 
 
+@pytest.mark.parametrize("constrained", [False, True])
+@pytest.mark.parametrize("name", list(QWEN_MODELS))
+@pytest.mark.parametrize("paddle", ["", "АБВ🙂\n" * 5000], ids=["empty", "dense"])
+def test_qwen_prompt_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, constrained: bool, name: str, paddle: str
+) -> None:
+    """Проверяет фактические байты запроса при длинных строках и повторении ответа DeepSeek."""
+
+    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        """Сверяет запрос с лимитами контекста, изображения и ответа в команде."""
+        prompt = Path(command[command.index("-f") + 1]).read_bytes()
+        context = int(command[command.index("-c") + 1])
+        output = int(command[command.index("-n") + 1])
+        assert command[command.index("--image-max-tokens") + 1] == "4096"
+        assert context - 4096 - output - 520 <= len(prompt) <= context - 4096 - output - 512
+        decoded = prompt.decode("utf-8")
+        assert decoded.startswith(engine._SYSTEM)
+        assert ("Текст PaddleOCR:\nАБВ🙂" if paddle else "Текст PaddleOCR:\n—") in decoded
+        assert "Текст DeepSeek-OCR-2:\n循环" in decoded
+        return SimpleNamespace(returncode=0, stdout="Итог")
+
+    monkeypatch.setattr(engine, "_is_memory_constrained", lambda: constrained)
+    monkeypatch.setattr(engine, "cli_path", lambda _: tmp_path / "llama-mtmd-cli")
+    monkeypatch.setattr(engine.subprocess, "run", run)
+    assert qwen_page(tmp_path, tmp_path / "scan.png", paddle, "循环" * 5000, QWEN_MODELS[name]) == "Итог"
+
+
 def _capture_complete_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, thinking: bool = False, deepseek: bool = False
 ) -> list[str]:
@@ -826,15 +920,15 @@ def _capture_complete_command(
 @pytest.mark.parametrize(
     ("thinking", "deepseek", "expected_ctx"),
     [
-        (False, False, "8192"),
-        (True, False, "12288"),
+        (False, False, "16384"),
+        (True, False, "20480"),
         (False, True, "8192"),
     ],
 )
 def test_complete_command_unconstrained_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, thinking: bool, deepseek: bool, expected_ctx: str
 ) -> None:
-    """При лимите выше 10 GiB задаёт явный -c и -t по ядрам без флагов сжатия памяти."""
+    """При лимите выше 10 GiB ограничивает батчи и сжимает кэш только для Qwen."""
     _patch_cgroup_paths(monkeypatch, tmp_path)
     monkeypatch.delenv("FAA_LLAMA_THREADS", raising=False)
     monkeypatch.setattr(engine.os, "cpu_count", lambda: 6)
@@ -845,17 +939,23 @@ def test_complete_command_unconstrained_memory(
     cmd = _capture_complete_command(tmp_path, monkeypatch, thinking=thinking, deepseek=deepseek)
     assert cmd[cmd.index("-c") + 1] == expected_ctx
     assert cmd[cmd.index("-t") + 1] == "6"
-    for flag in ("-b", "-ub", "-fa", "-ctk", "-ctv"):
-        assert flag not in cmd
     if deepseek:
         assert cmd[cmd.index("--flash-attn") + 1] == "off"
+        for flag in ("-b", "-ub", "-fa", "-ctk", "-ctv", "--image-max-tokens"):
+            assert flag not in cmd
+    else:
+        assert cmd[cmd.index("-b") + 1] == "512"
+        assert cmd[cmd.index("-ub") + 1] == "256"
+        assert cmd[cmd.index("-fa") + 1] == "on"
+        assert cmd[cmd.index("-ctk") + 1] == "q8_0"
+        assert cmd[cmd.index("-ctv") + 1] == "q8_0"
 
 
 @pytest.mark.parametrize(
     ("thinking", "deepseek", "expected_ctx"),
     [
-        (False, False, "6144"),
-        (True, False, "8192"),
+        (False, False, "12288"),
+        (True, False, "14336"),
         (False, True, "4096"),
     ],
 )

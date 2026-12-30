@@ -85,7 +85,11 @@ class LocalOCR:
         return self.recognize(png, number, region, table=False)
 
     def recognize(self, png: bytes, number: int, region: BoundingBox, *, table: bool) -> list[Block]:
-        """Восстанавливает координаты строк после преобразования изображения и поворота."""
+        """Восстанавливает строки и их координаты после преобразования изображения.
+
+        При ошибке сетки сохраняет строки автоматической разметки. Для явно
+        запрошенной таблицы передаёт ValueError обработчику области PDF.
+        """
         import cv2
         import numpy as np
         from .lines import orient, read_lines, restore
@@ -154,7 +158,12 @@ class LocalOCR:
             grids = [box for box, label, score in layout if label == "table" and score >= 0.5]
         for box in grids:
             members = [line for line in lines if _inside(line.box, box)]
-            structure, text, selected = _table(self.engine, image, box, members)
+            try:
+                structure, text, selected = _table(self.engine, image, box, members)
+            except ValueError:
+                if table:
+                    raise
+                continue
             readings = [reading(line) for line in selected]
             bounds = [project(box), *(r.bounding_box for r in readings)]
             enclosing = BoundingBox(

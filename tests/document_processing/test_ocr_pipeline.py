@@ -63,6 +63,25 @@ def test_grid(tmp_path: Path):
     assert block.readings[0].preparation.dpi == 144
 
 
+def test_invalid_grid_preserves_lines_only_for_layout(tmp_path: Path) -> None:
+    """Сохраняет строки при ошибке разметки и отклоняет явный запрос той же сетки."""
+
+    def invalid_grid(image: object) -> list[tuple[int, int, int, int]]:
+        """Имитирует ошибку разбора ячеек."""
+        raise ValueError("Неоднозначная граница ячеек")
+
+    ocr = LocalOCR(tmp_path)
+    ocr.engine = _Grid()
+    ocr.engine.layout = lambda image: [((0, 0, 200, 200), "table", 0.99)]
+    ocr.engine.table = invalid_grid
+    area = BoundingBox(left=0, top=0, right=200, bottom=200)
+    blocks = ocr(_png(), 1, area)
+    assert [block.raw_text for block in blocks] == ["Альфа", "Бета", "Гамма", "Дельта"]
+    assert all(block.block_type == "text" and block.table is None for block in blocks)
+    with pytest.raises(ValueError, match="Неоднозначная граница"):
+        ocr.recognize(_png(), 1, area, table=True)
+
+
 def test_caption(tmp_path: Path):
     """Уточняет маркер по подписи, сохраняет исходный текст и координаты."""
     ocr = LocalOCR(tmp_path)
