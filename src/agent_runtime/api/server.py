@@ -18,7 +18,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
-from ..agents.supervisor.execution import execute, install_privacy_log_filter, validate_configuration
+from ..agents.supervisor.execution import (
+    execute,
+    install_privacy_log_filter,
+    resolve_rag_search,
+    validate_configuration,
+)
 from ..agents.supervisor.policy import EvidenceSource, Leg, Operation
 from ..jobs.events import ProviderSignal, publish
 from ..jobs.proactive import DelegatedDispatch
@@ -448,7 +453,7 @@ async def _authorize(request: Request, scope: str, *, payload: bool = False) -> 
 
 def _report(jobs: Jobs) -> None:
     """Перечитывает клиентские сертификаты после возможного обновления."""
-    client = RagReportingClient.from_env()
+    client = resolve_rag_search(RagReportingClient.from_env)
     if client is not None:
         client.report(jobs.metrics())
 

@@ -348,6 +348,9 @@ class _Broker:
         token.write_bytes(b"fixture")
         token.chmod(0o400)
         self.snapshot = verify_catalog(path.read_bytes(), "mcp", key)
+        self._key = key
+        self._catalog_path = path
+        self._tokens_path = directory
         self.calls = []
         self.lost = set()
         self.hang = False
@@ -358,6 +361,16 @@ class _Broker:
         }
         self.client = TestClient(create_app(
             key, path, directory, ssl.create_default_context(), transport=httpx.MockTransport(self.handle),
+        ))
+
+    def restart(self) -> None:
+        """Перезапускает приложение драйвера, очищая только его память о заявках."""
+        self.client = TestClient(create_app(
+            self._key,
+            self._catalog_path,
+            self._tokens_path,
+            ssl.create_default_context(),
+            transport=httpx.MockTransport(self.handle),
         ))
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
@@ -433,6 +446,17 @@ def test_order_reconciliation(tmp_path: Path, lost: bool) -> None:
     assert broker.calls == [
         (_POST, {"accountId": "broker", "mode": 7, "orderId": "ticket"}), (_STATE, lookup), (_STATE, lookup),
     ]
+
+
+def test_process_restart_rejects_unbound_cancel(tmp_path: Path) -> None:
+    """После перезапуска не разрешает отмену заявки без восстановленной привязки."""
+    broker = _Broker(tmp_path)
+    assert broker.send().status == "pending"
+    broker.restart()
+
+    assert broker.send("cancel").status == "uncertain"
+    assert broker.send("get_status").status == "uncertain"
+    assert broker.calls == [(_POST, {"accountId": "broker", "mode": 7, "orderId": "ticket"})]
 
 
 def test_cancel_pending_only(tmp_path: Path) -> None:
