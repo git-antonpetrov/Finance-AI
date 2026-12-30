@@ -416,7 +416,7 @@ def test_activity_strategies_quota_and_entitlement_summary(issuer) -> None:
         assert bob.entitlement_summary() is None
 
         with db:
-            db.execute("DELETE FROM schema_migrations WHERE version = 4")
+            db.execute("DELETE FROM schema_migrations WHERE version >= 4")
     with closing(postgres.open_postgres(state_path)) as db:
         degraded = Activity(db, cipher, "alice")
         assert degraded.free_quota() is None

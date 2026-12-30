@@ -41,7 +41,7 @@ def test_unfinished_journal_prevents_start(suffix, monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "change",
     [
-        "INSERT INTO schema_migrations VALUES (5)",
+        "INSERT INTO schema_migrations VALUES (6)",
         "DELETE FROM schema_migrations WHERE version=2",
         "DELETE FROM schema_migrations WHERE version=3",
     ],
@@ -59,6 +59,12 @@ def test_core_requires_migration_marker() -> None:
     with closing(postgres.open_postgres(require_core=True)) as db:
         assert db.core_available
         assert db.entitlements_available
+        assert db.dialog_history_available
+        db.execute("DELETE FROM schema_migrations WHERE version=5")
+    with pytest.raises(postgres.OperationalError, match="5"):
+        postgres.open_postgres(require_dialog_history=True)
+    with closing(postgres.open_postgres(require_entitlements=True)) as db:
+        assert not db.dialog_history_available
         db.execute("DELETE FROM schema_migrations WHERE version=4")
     with closing(postgres.open_postgres(require_core=True)) as db:
         assert db.core_available and not db.entitlements_available

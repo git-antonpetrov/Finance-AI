@@ -448,7 +448,7 @@ def test_signed_memory_scopes(issuer: Ed25519PrivateKey) -> None:
 def test_signed_state_missing_schema(issuer: Ed25519PrivateKey) -> None:
     """Закрывает доступ к операциям при отсутствии нужной версии схемы."""
     with TestClient(service._create_app()) as client, closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
-        db.execute("DELETE FROM schema_migrations WHERE version = 4")
+        db.execute("DELETE FROM schema_migrations WHERE version >= 4")
         _post_state(client, issuer, "schedules/list", {}, 503)
         _post_state(client, issuer, "schedules/cancel", {"task_id": str(uuid4())}, 503)
         _post_state(client, issuer, "events/ingest", _SIGNAL, 503)
@@ -804,7 +804,7 @@ def test_signed_activity_list_and_isolation(issuer: Ed25519PrivateKey) -> None:
         assert client.post(path, content=oversized, headers=_signed(issuer, path, scope, oversized)).status_code == 413
 
         with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:
-            db.execute("DELETE FROM schema_migrations WHERE version = 4")
+            db.execute("DELETE FROM schema_migrations WHERE version >= 4")
         degraded = _post_state(client, issuer, "activity/list", {})
         assert degraded["quota"] is None and degraded["entitlements"] is None
         with closing(pg_support.connect(os.environ["TEST_RUNTIME_STATE"])) as db:

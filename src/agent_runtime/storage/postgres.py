@@ -182,7 +182,7 @@ def open_postgres(
     require_entitlements: bool = False,
     require_dialog_history: bool = False,
 ) -> Connection:
-    """Поддерживает непрерывные схемы 1–5 и открывает функции по маркеру версии."""
+    """Поддерживает непрерывные схемы 2–5 и открывает функции по маркеру версии."""
     db = Connection(_connect(state))
     try:
         versions = tuple(row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version"))

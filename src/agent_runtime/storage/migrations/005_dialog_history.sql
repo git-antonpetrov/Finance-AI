@@ -1,4 +1,5 @@
 CREATE TABLE conversations.dialog_history (
+    message_id TEXT NOT NULL UNIQUE,
     sequence_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     client_id TEXT NOT NULL CHECK (client_id ~ '[^[:space:]]'),
     thread_id TEXT NOT NULL,
@@ -16,7 +17,11 @@ CREATE TABLE operations.unresolved_decisions (
     client_id TEXT NOT NULL CHECK (client_id ~ '[^[:space:]]'),
     decision_id TEXT NOT NULL CHECK (decision_id ~ '[^[:space:]]'),
     thread_id TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'unresolved' CHECK (status IN ('unresolved', 'resolved')),
+    status TEXT NOT NULL CHECK (status IN ('open', 'submitted', 'unknown', 'resolved', 'expired', 'superseded')),
+    task_id TEXT,
+    revision TEXT NOT NULL,
+    UNIQUE (client_id, thread_id, revision),
+    UNIQUE (client_id, task_id),
     payload security.encrypted_payload NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (client_id, decision_id)
@@ -26,9 +31,11 @@ CREATE INDEX unresolved_decisions_owner ON operations.unresolved_decisions (clie
 CREATE TABLE analytics.cards (
     client_id TEXT NOT NULL CHECK (client_id ~ '[^[:space:]]'),
     card_id TEXT NOT NULL CHECK (card_id ~ '[^[:space:]]'),
-    thread_id TEXT,
+    thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
     payload security.encrypted_payload NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (client_id, card_id)
 );
+CREATE INDEX analytics_cards_message ON analytics.cards (client_id, message_id);
 CREATE INDEX analytics_cards_owner_time ON analytics.cards (client_id, created_at DESC);
