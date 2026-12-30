@@ -15,10 +15,16 @@ public class UserApiTests
     {
         Assert.Throws<ArgumentException>(() => new Endpoints(new("http://enroll.invalid"), new("https://user.invalid")));
         Assert.Throws<ArgumentException>(() => new Endpoints(new("https://user.invalid"), new("https://user.invalid")));
-        using var api = Client(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)));
+        int dispatched = 0;
+        using var api = Client(_ =>
+        {
+            dispatched++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TemporaryRedirect));
+        });
         foreach (string route in new[] { "/enroll/v1/start", "/user/v1/../admin", "//other", "/user/v1/refresh" })
             await Assert.ThrowsAnyAsync<Exception>(() => api.SendAsync(HttpMethod.Post, route, Guid.NewGuid(),
                 [], "synthetic", default));
+        Assert.Equal(0, dispatched);
         await Assert.ThrowsAsync<HttpRequestException>(() => api.SendAsync(HttpMethod.Get, "/user/v1/profile",
             Guid.NewGuid(), null, "synthetic", default));
     }

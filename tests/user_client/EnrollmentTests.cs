@@ -48,6 +48,38 @@ internal sealed class TestKeys : IDeviceKey, IKeyStore
 
 public class EnrollmentTests
 {
+#if WINDOWS_CNG
+    [Fact]
+    public void ReopenedWindowsKeySignsAndBindsWithoutExport()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        Guid alias = Guid.NewGuid();
+        var provider = new DeviceIdentity();
+        using var first = provider.Open(alias, true);
+        try
+        {
+            var request = CertificateRequest.LoadSigningRequest(
+                Base64Url.DecodeFromChars(DeviceSignature.CreateCsr(first)), HashAlgorithmName.SHA256);
+            using var ca = RSA.Create(2048);
+            using var cert = request.Create(new X500DistinguishedName("CN=Test"),
+                X509SignatureGenerator.CreateForRSA(ca, RSASignaturePadding.Pkcs1),
+                DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1), [1]);
+            using var key = provider.Open(alias, false);
+            Assert.Equal(first.PublicKeyInfo, key.PublicKeyInfo);
+            using var handler = Assert.IsAssignableFrom<HttpClientHandler>(key.Bind(cert.RawData));
+            Assert.False(handler.AllowAutoRedirect);
+            Assert.False(handler.UseCookies);
+            var bound = Assert.IsType<X509Certificate2>(Assert.Single(handler.ClientCertificates.Cast<X509Certificate>()));
+            using var rsa = bound.GetRSAPrivateKey()!;
+            Assert.ThrowsAny<CryptographicException>(() => rsa.ExportParameters(true));
+            Assert.Equal(first.Sign([42]), rsa.SignData([42], HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        }
+        finally { provider.Delete(alias); }
+        Assert.ThrowsAny<CryptographicException>(() => provider.Open(alias, false));
+    }
+#endif
+
     private static readonly Endpoints Hosts = new(new("https://enroll.invalid"), new("https://user.invalid"));
 
     [Fact]
