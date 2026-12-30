@@ -25,7 +25,6 @@ MINIO_SECURE = os.getenv("MINIO_SECURE", "true" if _strict_sec else "false").low
 # ChromaDB
 CHROMA_HOST = os.getenv("CHROMA_HOST", "chromadb")
 CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8000"))
-CHROMA_AUTH_TOKEN = os.getenv("CHROMA_AUTH_TOKEN", "")
 
 # Google Vertex AI
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL_NAME", "vertex_ai/gemini-embedding-2")
@@ -42,12 +41,28 @@ def _open_minio() -> Minio:
     )
 
 
+def _live_chroma_auth_token() -> str:
+    """Читает токен Chroma из текущего окружения процесса.
+
+    Возвращает:
+        Непустое значение `CHROMA_AUTH_TOKEN` без краевых пробелов.
+
+    Вызывает:
+        RuntimeError: Переменная отсутствует, пуста или состоит из пробелов.
+    """
+    token = os.environ.get("CHROMA_AUTH_TOKEN")
+    if token is None or not token.strip():
+        raise RuntimeError("Не настроен доступ к векторному индексу.")
+    return token.strip()
+
+
 def get_chroma_client():
     """Возвращает или инициализирует клиент ChromaDB."""
     global chroma_client
     if chroma_client is not None:
         return chroma_client
 
+    token = _live_chroma_auth_token()
     if hasattr(chromadb, "auth") and hasattr(chromadb.auth, "token_authn"):
         auth_provider = "chromadb.auth.token_authn.TokenAuthClientProvider"
     else:
@@ -59,7 +74,7 @@ def get_chroma_client():
             port=CHROMA_PORT,
             settings=chromadb.config.Settings(
                 chroma_client_auth_provider=auth_provider,
-                chroma_client_auth_credentials=CHROMA_AUTH_TOKEN,
+                chroma_client_auth_credentials=token,
                 chroma_auth_token_transport_header="Authorization",
             ),
         )

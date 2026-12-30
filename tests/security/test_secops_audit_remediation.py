@@ -364,3 +364,40 @@ def test_mtls_middleware_disables_public_docs_and_openapi_when_strict_security(m
     assert _strict_security_enabled() is False
     assert client.get("/docs").status_code == status.HTTP_200_OK
     assert client.get("/openapi.json").status_code == status.HTTP_200_OK
+
+
+@pytest.mark.parametrize("token", [None, "", "   ", "\t"])
+def test_vector_worker_rejects_missing_or_blank_chroma_token(monkeypatch: pytest.MonkeyPatch, token: str | None) -> None:
+    """Читает живое окружение и не создаёт клиент Chroma без пригодного токена."""
+    from src.admin.servers.rag.workers.vectors import worker
+
+    created = []
+    monkeypatch.setattr(worker, "chroma_client", None)
+    monkeypatch.setattr(worker.chromadb, "HttpClient", lambda **kwargs: created.append(kwargs) or object())
+    if token is None:
+        monkeypatch.delenv("CHROMA_AUTH_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("CHROMA_AUTH_TOKEN", token)
+    with pytest.raises(RuntimeError, match="Не настроен доступ к векторному индексу"):
+        worker.get_chroma_client()
+    assert created == []
+    assert worker.chroma_client is None
+
+
+def test_vector_worker_reads_live_chroma_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Передаёт клиенту токен, заданный после импорта модуля."""
+    from src.admin.servers.rag.workers.vectors import worker
+
+    captured = {}
+
+    def fake_client(**kwargs):
+        """Запоминает учётные данные вместо сетевого клиента."""
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(worker, "chroma_client", None)
+    monkeypatch.setattr(worker.chromadb, "HttpClient", fake_client)
+    monkeypatch.setenv("CHROMA_AUTH_TOKEN", " live-chroma-token ")
+    worker.get_chroma_client()
+    settings = captured["settings"]
+    assert settings.chroma_client_auth_credentials == "live-chroma-token"
