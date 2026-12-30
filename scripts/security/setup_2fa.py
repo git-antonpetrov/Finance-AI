@@ -120,6 +120,56 @@ def assert_qr_html_path(path: Path, project_root: Path) -> None:
             sys.exit(1)
 
 
+def _write_private_text(path: str, text: str) -> None:
+    """Записывает секрет в файл с режимом 0600 до первого байта содержимого.
+
+    Для нового файла создаёт его сразу с закрытым режимом. Для существующего
+    сначала выставляет 0600, сохраняет владельца и только затем заменяет
+    содержимое. На Windows повторяет chmod 0600, если система его принимает.
+
+    Аргументы:
+        path: Путь к файлу секрета.
+        text: Текст, который нельзя оставлять в файле с широкими правами.
+
+    Побочные эффекты:
+        Создаёт или перезаписывает файл. Не меняет владельца существующего файла.
+    """
+    data = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fd = os.open(path, flags)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            else:
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+            os.ftruncate(fd, 0)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        else:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def save_html_qr(uri: str, secret: str, output_path: str = "admin_2fa_qr.html"):
     """Создает автономный HTML-файл с векторным SVG QR-кодом для открытия в браузере."""
     svg_data = generate_qr_svg(uri)
@@ -222,13 +272,16 @@ def save_html_qr(uri: str, secret: str, output_path: str = "admin_2fa_qr.html"):
     </div>
 </body>
 </html>"""
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(html_content)
+    _write_private_text(output_path, html_content)
     return output_path
 
 
 def update_env_file(secret: str, env_path: str = ".env"):
-    """Обновляет или добавляет ADMIN_TOTP_SECRET и REQUIRE_2FA в файл .env."""
+    """Обновляет или добавляет ADMIN_TOTP_SECRET и REQUIRE_2FA в файл .env.
+
+    Сохраняет прочие строки существующего файла и выставляет POSIX-режим 0600
+    до записи секрета.
+    """
     lines = []
     found_secret = False
     found_require = False
@@ -252,8 +305,7 @@ def update_env_file(secret: str, env_path: str = ".env"):
     if not found_require:
         new_lines.append("REQUIRE_2FA=true\n")
 
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+    _write_private_text(env_path, "".join(new_lines))
     print(f"[+] Файл {env_path} успешно обновлен (ADMIN_TOTP_SECRET, REQUIRE_2FA=true)")
 
 
@@ -325,10 +377,6 @@ def main():
             html_path = Path(project_root) / html_path
         assert_qr_html_path(html_path, Path(project_root))
         html_file = save_html_qr(uri, secret, str(html_path))
-        try:
-            os.chmod(html_file, 0o600)
-        except OSError:
-            pass
         print("\n4. Создан HTML-файл с QR-кодом для открытия в браузере:")
         print(f"   --> {html_file}")
     else:
