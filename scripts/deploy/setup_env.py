@@ -30,6 +30,7 @@ from src.common.security.domain_validation import (  # noqa: E402
     MAX_DNS_LENGTH,
     parse_cors_allowed_origins_env,
     resolve_admin_domain,
+    validate_dns_domain,
 )
 
 _REPEATED_HEX_BLOCK = "0123456789abcdef"
@@ -438,6 +439,16 @@ def setup_vps(
         "ADMIN_LOCAL_DOMAIN", DEFAULT_ADMIN_LOCAL_DOMAIN, max_length=MAX_DNS_LENGTH,
         raw_value=env_dict.get("ADMIN_LOCAL_DOMAIN", ""),
     )
+    env_dict["USER_DOMAIN"] = validate_dns_domain(
+        env_dict.get("USER_DOMAIN", "user.finance-ai.site") or "user.finance-ai.site",
+        env_name="USER_DOMAIN", max_length=MAX_DNS_LENGTH,
+    )
+    env_dict["ENROLL_DOMAIN"] = validate_dns_domain(
+        env_dict.get("ENROLL_DOMAIN", "enroll.finance-ai.site") or "enroll.finance-ai.site",
+        env_name="ENROLL_DOMAIN", max_length=MAX_DNS_LENGTH,
+    )
+    if len({env_dict["ADMIN_DOMAIN"], env_dict["USER_DOMAIN"], env_dict["ENROLL_DOMAIN"]}) != 3:
+        raise ValueError("ADMIN_DOMAIN, USER_DOMAIN и ENROLL_DOMAIN должны различаться")
     parse_cors_allowed_origins_env(env_dict.get("CORS_ALLOWED_ORIGINS", ""))
 
     generated_info: dict[str, str] = {}
@@ -492,6 +503,7 @@ def setup_vps(
         "PROXY_APP_SECRET": ("change_this_proxy_app_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_RAG_SECRET": ("change_this_proxy_rag_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_USER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
+        "PROXY_ENROLL_SECRET": ("", lambda: secrets.token_urlsafe(32)),
         "USER_DB_PASSWORD": ("", lambda: secrets.token_hex(24)),
     }
 
@@ -530,10 +542,12 @@ def setup_vps(
         raise ValueError("Каждой учётной записи Redis необходим отдельный пароль")
 
     proxy_secrets = [
-        env_dict[key] for key in ("PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET") if env_dict[key]
+        env_dict[key]
+        for key in ("PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET", "PROXY_ENROLL_SECRET")
+        if env_dict[key]
     ]
     if len(set(proxy_secrets)) != len(proxy_secrets):
-        raise ValueError("PROXY_APP_SECRET, PROXY_RAG_SECRET и PROXY_USER_SECRET должны различаться")
+        raise ValueError("Секреты Caddy должны различаться")
     # Пустое значение Compose заменяет на false.
     if (env_dict.get("USER_API_ENABLED") or "false") not in {"true", "false"}:
         raise ValueError("USER_API_ENABLED должен быть true или false")

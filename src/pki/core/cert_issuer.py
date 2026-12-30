@@ -19,6 +19,25 @@ ADMIN_DEVICE_VALIDITY_DAYS = 90
 USER_DEVICE_VALIDITY_DAYS = 90
 
 
+def user_device_subject() -> x509.Name:
+    """Возвращает фиксированный профиль субъекта пользовательского устройства."""
+    return x509.Name([
+        x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Platform"),
+        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "user_device"),
+        x509.NameAttribute(NameOID.COMMON_NAME, f"user-{uuid4()}"),
+    ])
+
+
+def user_device_key_usage() -> x509.KeyUsage:
+    """Разрешает пользовательскому сертификату только digitalSignature."""
+    return x509.KeyUsage(
+        digital_signature=True, content_commitment=False, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=False,
+        crl_sign=False, encipher_only=False, decipher_only=False,
+    )
+
+
 def admin_device_subject(*, legacy: bool = False) -> x509.Name:
     """Возвращает профиль станции для выпуска или проверки уже выданного сертификата."""
     organization = "Financial AI Agent Platform" if legacy else "Finance AI Platform"
@@ -236,12 +255,7 @@ class CertificateIssuer:
     ) -> x509.Certificate:
         """Выдаёт клиентский сертификат с новым идентификатором без переноса полей из CSR."""
         ca = self.ca_engine.get_ca_cert()
-        subject = x509.Name([
-            x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Finance AI Platform"),
-            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "user_device"),
-            x509.NameAttribute(NameOID.COMMON_NAME, f"user-{uuid4()}"),
-        ])
+        subject = user_device_subject()
         return (
             x509.CertificateBuilder()
             .subject_name(subject)
@@ -251,7 +265,7 @@ class CertificateIssuer:
             .not_valid_before(now)
             .not_valid_after(min(ca.not_valid_after_utc, now + datetime.timedelta(days=USER_DEVICE_VALIDITY_DAYS)))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(admin_device_key_usage(), critical=True)
+            .add_extension(user_device_key_usage(), critical=True)
             .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca.public_key()), critical=False)

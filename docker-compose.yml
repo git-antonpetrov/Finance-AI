@@ -68,6 +68,8 @@ services:
       - STRICT_SECURITY=true
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.fin-ai-agent.ru}
       - ADMIN_LOCAL_DOMAIN=${ADMIN_LOCAL_DOMAIN:-admin.fin-ai-agent.local}
+      - USER_DOMAIN=${USER_DOMAIN:-user.finance-ai.site}
+      - ENROLL_DOMAIN=${ENROLL_DOMAIN:-enroll.finance-ai.site}
     volumes:
       - root_ca_data:/data/ca
       - certs_data:/shared_certs
@@ -129,6 +131,38 @@ services:
     mem_limit: 128m
     cpus: 0.5
     pids_limit: 25
+
+  user-signer:
+    profiles: ["user"]
+    build:
+      context: .
+      dockerfile: src/pki/Dockerfile
+    container_name: user-signer
+    entrypoint: ["python", "user_device_issuer.py"]
+    user: "10001:10001"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      USER_SIGNER_DATA: /var/lib/user-signer
+      USER_SIGNER_SOCKET: /run/user-signer/signer.sock
+      USER_CA_PUBLIC_DIR: /export/user-ca
+      USER_SIGNER_ALLOWED_UID: "10001"
+    volumes:
+      - user_signer_data:/var/lib/user-signer
+      - user_signer_socket:/run/user-signer
+      - user_ca_public:/export/user-ca
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/user-signer/signer.sock'); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
 
   postgres-db:
     image: postgres:15-alpine
@@ -703,6 +737,7 @@ services:
     container_name: user-server
     depends_on:
       root-ca: {condition: service_completed_successfully}
+      user-signer: {condition: service_healthy}
       postgres-db: {condition: service_healthy}
       agent-runtime: {condition: service_healthy}
     user: "10001:10001"
@@ -713,6 +748,7 @@ services:
     environment:
       USER_DB_PASSWORD: ${USER_DB_PASSWORD:-}
       USER_CA_FILE: /app/certs/ca.crt
+      USER_DEVICE_CA_FILE: /app/user-ca/ca.crt
       USER_STATE_KEY_FILE: /app/state/user.key
       USER_API_KEY_FILE: /app/keys/api.key
       USER_PROOF_KEY_FILE: /app/keys/proof.key
@@ -726,8 +762,10 @@ services:
       - user_mobile_socket:/app/user-mobile
       - user_issue_socket:/app/user-issue
       - user_check_socket:/app/user-check
+      - user_signer_socket:/app/user-signer:ro
       - agent_runtime_socket:/app/run:ro
       - ca_public:/app/certs:ro
+      - user_ca_public:/app/user-ca:ro
     networks: [user_pg_net]
     restart: unless-stopped
     healthcheck:
@@ -794,12 +832,16 @@ services:
       - CADDY_CLIENT_AUTH_MODE=require_and_verify
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.fin-ai-agent.ru}
       - ADMIN_LOCAL_DOMAIN=${ADMIN_LOCAL_DOMAIN:-admin.fin-ai-agent.local}
+      - USER_DOMAIN=${USER_DOMAIN:-user.finance-ai.site}
+      - ENROLL_DOMAIN=${ENROLL_DOMAIN:-enroll.finance-ai.site}
       - PROXY_APP_SECRET=${PROXY_APP_SECRET:?PROXY_APP_SECRET is required}
       - USER_API_ENABLED=${USER_API_ENABLED:-false}
       - PROXY_USER_SECRET=${PROXY_USER_SECRET:-}
+      - PROXY_ENROLL_SECRET=${PROXY_ENROLL_SECRET:-}
     volumes:
       - ./src/infra/caddy/Caddyfile.app:/etc/caddy/Caddyfile:ro
       - ca_public:/etc/caddy/certs:ro
+      - user_ca_public:/etc/caddy/user-ca:ro
       - edge_certs:/etc/caddy/edge:ro
       - admin_device_renewal_ca:/etc/caddy/admin-device-renewal:ro
       - caddy_data:/data
@@ -1342,3 +1384,6 @@ volumes:
   user_mobile_socket:
   user_issue_socket:
   user_check_socket:
+  user_signer_data:
+  user_signer_socket:
+  user_ca_public:
