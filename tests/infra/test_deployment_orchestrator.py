@@ -963,6 +963,9 @@ def test_setup_vps_accepts_user_api_flag_and_generates_secrets(tmp_path: Path, f
     content = path.read_text(encoding="utf-8")
     assert _env_value(content, "USER_API_ENABLED") == flag
     assert len(_env_value(content, "PROXY_USER_SECRET")) >= 32 and len(_env_value(content, "USER_DB_PASSWORD")) == 48
+    delivery = _env_value(content, "USER_DELIVERY_SECRET")
+    signer = _env_value(content, "USER_SIGNER_SECRET")
+    assert len(delivery) >= 32 and delivery != signer and delivery != _env_value(content, "PROXY_USER_SECRET")
 
 
 @pytest.mark.parametrize("other", ["REDIS_PASSWORD", "REDIS_DOCUMENT_PASSWORD"])
@@ -1059,7 +1062,7 @@ def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_bui
     calls = []
     services = {
         "root-ca", "document-storage-init", "caddy-app", "caddy-rag", "agent-runtime", "document-worker",
-        "user-signer", "user-server", "user-edge", "connector-api", "tavily-driver",
+        "user-signer", "user-delivery", "user-server", "user-edge", "connector-api", "tavily-driver",
     }
     monkeypatch.setattr(deploy, "check_operator_keys", lambda _: calls.append(["keys"]))
 

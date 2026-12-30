@@ -507,6 +507,7 @@ def setup_vps(
         "PROXY_RAG_SECRET": ("change_this_proxy_rag_secret", lambda: secrets.token_urlsafe(32)),
         "PROXY_USER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
         "USER_SIGNER_SECRET": ("", lambda: secrets.token_urlsafe(32)),
+        "USER_DELIVERY_SECRET": ("", lambda: secrets.token_urlsafe(32)),
         "PROXY_ENROLL_SECRET": ("", lambda: secrets.token_urlsafe(32)),
         "USER_DB_PASSWORD": ("", lambda: secrets.token_hex(24)),
     }
@@ -548,14 +549,15 @@ def setup_vps(
     proxy_secrets = [
         env_dict[key]
         for key in (
-            "PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET", "PROXY_ENROLL_SECRET", "USER_SIGNER_SECRET",
+            "PROXY_APP_SECRET", "PROXY_RAG_SECRET", "PROXY_USER_SECRET", "PROXY_ENROLL_SECRET",
+            "USER_SIGNER_SECRET", "USER_DELIVERY_SECRET",
         )
         if env_dict[key]
     ]
     if len(set(proxy_secrets)) != len(proxy_secrets):
         raise ValueError(
-            "PROXY_APP_SECRET, PROXY_RAG_SECRET, PROXY_USER_SECRET, PROXY_ENROLL_SECRET "
-            "и USER_SIGNER_SECRET должны различаться"
+            "PROXY_APP_SECRET, PROXY_RAG_SECRET, PROXY_USER_SECRET, PROXY_ENROLL_SECRET, "
+            "USER_SIGNER_SECRET и USER_DELIVERY_SECRET должны различаться"
         )
     # Пустое значение Compose заменяет на false.
     if (env_dict.get("USER_API_ENABLED") or "false") not in {"true", "false"}:
