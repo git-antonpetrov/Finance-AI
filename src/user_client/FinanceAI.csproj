@@ -22,6 +22,26 @@
     <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</SupportedOSPlatformVersion>
     <TargetPlatformMinVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</TargetPlatformMinVersion>
   </PropertyGroup>
+  <!-- Локальная и PR-сборка остаются без секретов издателя. Свойства -p: из sign-clients.yml перекрывают эти значения. -->
+  <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
+    <AndroidKeyStore Condition="'$(AndroidKeyStore)' == ''">false</AndroidKeyStore>
+    <!-- Сохраняет APK, который проверяет ручной workflow после publish. -->
+    <AndroidPackageFormat Condition="'$(AndroidPackageFormat)' == ''">apk</AndroidPackageFormat>
+    <AndroidPackageFormats Condition="'$(AndroidPackageFormats)' == ''">$(AndroidPackageFormat)</AndroidPackageFormats>
+  </PropertyGroup>
+  <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios' or $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">
+    <EnableCodeSigning Condition="'$(EnableCodeSigning)' == '' and '$(CodesignKey)' == ''">false</EnableCodeSigning>
+    <EnableCodeSigning Condition="'$(EnableCodeSigning)' == '' and '$(CodesignKey)' != ''">true</EnableCodeSigning>
+  </PropertyGroup>
+  <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">
+    <CodesignEntitlements Condition="'$(CodesignEntitlements)' == '' and '$(EnableCodeSigning)' == 'true'">Platforms/MacCatalyst/Entitlements.plist</CodesignEntitlements>
+    <UseHardenedRuntime Condition="'$(UseHardenedRuntime)' == '' and '$(EnableCodeSigning)' == 'true'">true</UseHardenedRuntime>
+  </PropertyGroup>
+  <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
+    <AppxPackageSigningEnabled Condition="'$(AppxPackageSigningEnabled)' == ''">false</AppxPackageSigningEnabled>
+    <EnableCodeSigning Condition="'$(EnableCodeSigning)' == '' and '$(PackageCertificateKeyFile)' == '' and '$(PackageCertificateThumbprint)' == ''">false</EnableCodeSigning>
+    <EnableCodeSigning Condition="'$(EnableCodeSigning)' == '' and ('$(PackageCertificateKeyFile)' != '' or '$(PackageCertificateThumbprint)' != '')">true</EnableCodeSigning>
+  </PropertyGroup>
   <ItemGroup>
     <MauiIcon Include="Resources/AppIcon/appicon.svg" Color="#286230" />
     <MauiSplashScreen Include="Resources/Splash/splash.svg" Color="#286230" BaseSize="128,128" />

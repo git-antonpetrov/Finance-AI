@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import ModuleType
 from typing import Any
+import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
@@ -17,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "sign-clients.yml"
 PLATFORM_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "client-platforms.yml"
 CI_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+USER_CLIENT_PROJECT = ROOT / "src" / "user_client" / "FinanceAI.csproj"
 VERIFY_SCRIPT = ROOT / "scripts" / "workstation" / "verify_client_signatures.py"
 SIGNING_TARGETS = (
     "admin-windows",
@@ -541,3 +544,144 @@ def test_preflight_rejects_placeholder_certificate_and_notary_values(
     """Проверяет fail-closed отказ на шаблонные сертификаты, профили и notary-переменные."""
     with pytest.raises(verify.SigningError):
         verify.preflight(target, environ, trusted=True)
+
+
+MSBUILD_PROPERTY_PATTERN = re.compile(r"-p:([A-Za-z][A-Za-z0-9_]*)=")
+SECRET_ASSIGNMENT_PROPERTIES = (
+    "AndroidSigningKeyStore",
+    "AndroidSigningKeyAlias",
+    "AndroidSigningStorePass",
+    "AndroidSigningKeyPass",
+    "CodesignKey",
+    "CodesignProvision",
+    "CodesignKeychain",
+    "PackageCertificateKeyFile",
+    "PackageCertificatePassword",
+    "PackageCertificateThumbprint",
+    "PackageCertificateKeyFilePassword",
+)
+HARDCODED_SECRET_MARKERS = (
+    ".keystore",
+    ".jks",
+    ".pfx",
+    ".p12",
+    ".mobileprovision",
+    ".provisionprofile",
+    "store-secret",
+    "key-secret",
+    "apple-secret",
+    "windows-secret",
+)
+
+
+def _project_property_nodes() -> list[ET.Element]:
+    """Возвращает узлы свойств FinanceAI.csproj без пространств имён."""
+    tree = ET.parse(USER_CLIENT_PROJECT)
+    return [node for node in tree.findall(".//PropertyGroup/*") if isinstance(node.tag, str)]
+
+
+def _project_property_map() -> dict[str, list[tuple[str, str]]]:
+    """Собирает значения и условия свойств MAUI-проекта."""
+    collected: dict[str, list[tuple[str, str]]] = {}
+    for node in _project_property_nodes():
+        collected.setdefault(node.tag, []).append(((node.text or "").strip(), node.attrib.get("Condition", "")))
+    return collected
+
+
+def _workflow_msbuild_properties(job_name: str) -> set[str]:
+    """Извлекает имена свойств MSBuild, которые workflow передаёт через -p:."""
+    commands = _run_commands(_jobs(_load_workflow(WORKFLOW_PATH))[job_name])
+    return set(MSBUILD_PROPERTY_PATTERN.findall(commands))
+
+
+def test_user_client_csproj_has_no_hardcoded_signing_secrets() -> None:
+    """Проверяет, что FinanceAI.csproj не содержит хранилища, пароли и удостоверения издателя."""
+    raw = USER_CLIENT_PROJECT.read_text(encoding="utf-8")
+    lowered = raw.lower()
+    for marker in HARDCODED_SECRET_MARKERS:
+        assert marker not in lowered
+    properties = _project_property_map()
+    for name in SECRET_ASSIGNMENT_PROPERTIES:
+        assert name not in properties
+    assert "AndroidSigning" not in raw
+    assert "<PackageCertificate" not in raw
+
+
+def test_user_client_csproj_keeps_unsigned_ci_defaults() -> None:
+    """Проверяет неподписанные значения по умолчанию для локальной сборки и PR CI."""
+    properties = _project_property_map()
+    android_keystore = properties["AndroidKeyStore"]
+    assert android_keystore
+    assert all(value.lower() == "false" for value, _condition in android_keystore)
+    assert any("AndroidKeyStore" in condition and "== ''" in condition for _value, condition in android_keystore)
+
+    package_format = properties["AndroidPackageFormat"]
+    assert any(value.lower() == "apk" for value, _condition in package_format)
+    package_formats = properties["AndroidPackageFormats"]
+    assert any("AndroidPackageFormat" in value or value.lower() == "apk" for value, _condition in package_formats)
+
+    ready_to_run = properties["PublishReadyToRun"]
+    assert any(value.lower() == "false" and "net11.0-android" in condition for value, condition in ready_to_run)
+
+    windows_package = properties["WindowsPackageType"]
+    assert any(value == "None" for value, _condition in windows_package)
+    appx_signing = properties["AppxPackageSigningEnabled"]
+    assert all(value.lower() == "false" for value, _condition in appx_signing)
+
+    enable_signing = properties["EnableCodeSigning"]
+    assert any(value.lower() == "false" and "CodesignKey" in condition for value, condition in enable_signing)
+    assert any(value.lower() == "true" and "CodesignKey" in condition for value, condition in enable_signing)
+
+    ci_raw = CI_PATH.read_text(encoding="utf-8")
+    for token in (
+        "AndroidKeyStore=true",
+        "AndroidSigningKeyStore",
+        "AndroidSigningStorePass",
+        "CodesignKey",
+        "CodesignProvision",
+        "EnableCodeSigning=true",
+        "PackageCertificate",
+        "AppxPackageSigningEnabled=true",
+    ):
+        assert token not in ci_raw
+
+
+def test_user_client_csproj_accepts_sign_clients_msbuild_properties() -> None:
+    """Проверяет совместимость свойств проекта с -p: ручного workflow доверенной подписи."""
+    properties = _project_property_map()
+    android_props = _workflow_msbuild_properties("sign-user-android")
+    ios_props = _workflow_msbuild_properties("sign-user-ios")
+    catalyst_props = _workflow_msbuild_properties("sign-user-maccatalyst")
+    windows_commands = _run_commands(_jobs(_load_workflow(WORKFLOW_PATH))["sign-user-windows"])
+
+    assert {
+        "AndroidKeyStore",
+        "AndroidSigningKeyStore",
+        "AndroidSigningKeyAlias",
+        "AndroidSigningStorePass",
+        "AndroidSigningKeyPass",
+    } <= android_props
+    assert {"CodesignKey", "CodesignProvision"} <= ios_props
+    assert {"CodesignKey", "CodesignProvision"} <= catalyst_props
+    assert "dotnet publish src/user_client/FinanceAI.csproj" in windows_commands
+
+    # Значение false по умолчанию не блокирует -p:AndroidKeyStore=true из workflow.
+    assert any(value.lower() == "false" for value, _condition in properties["AndroidKeyStore"])
+    assert "AndroidSigningKeyStore" not in properties
+    assert "CodesignKey" not in properties
+    assert "CodesignProvision" not in properties
+
+    entitlements = properties["CodesignEntitlements"]
+    assert any(
+        value.replace("\\", "/") == "Platforms/MacCatalyst/Entitlements.plist" and "EnableCodeSigning" in condition
+        for value, condition in entitlements
+    )
+    hardened = properties["UseHardenedRuntime"]
+    assert any(value.lower() == "true" and "EnableCodeSigning" in condition for value, condition in hardened)
+    assert (ROOT / "src" / "user_client" / "Platforms" / "MacCatalyst" / "Entitlements.plist").is_file()
+
+    # Windows сохраняет unpackaged-путь CI и допускает packaged-свойства только с CLI.
+    assert any(value == "None" for value, _condition in properties["WindowsPackageType"])
+    assert "PackageCertificateKeyFile" not in properties
+    enable_signing = properties["EnableCodeSigning"]
+    assert any("PackageCertificateKeyFile" in condition for _value, condition in enable_signing)
