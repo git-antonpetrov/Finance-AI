@@ -134,32 +134,94 @@ mapper=$(basename "$mount_source")
     exit 1
 }
 stage=$(mktemp -d "$volume/github-deploy.XXXXXXXX")
-# Удаляет только собственный эфемерный каталог выпуска. Изменённый env.before
-# сохраняет рядом с томом, если рабочий .env уже отличается от копии.
-preserve_changed_env_before() {
-    if [[ -f "$stage/env.before" && -f "$project/.env" ]] && ! cmp -s "$stage/env.before" "$project/.env"; then
-        local backup="$volume/github-deploy-env.before"
-        cp --preserve=mode,ownership -- "$stage/env.before" "$backup"
-        chmod 600 -- "$backup"
-        printf 'Сохранена копия .env: %s\n' "$backup"
+# Сохраняет исходный .env в закрытый файл каталога выпуска. Частичную копию
+# не оставляет: пишет во временный файл, сверяет с оригиналом и только затем
+# переименовывает.
+install_env_before() {
+    local partial
+    partial=$(mktemp "$stage/env.before.part.XXXXXXXX")
+    if ! cp --preserve=mode,ownership -- "$project/.env" "$partial"; then
+        rm -f -- "$partial"
+        echo 'Не удалось сохранить исходный .env.' >&2
+        return 1
+    fi
+    if ! cmp -s -- "$project/.env" "$partial"; then
+        rm -f -- "$partial"
+        echo 'Копия исходного .env не совпала с оригиналом.' >&2
+        return 1
+    fi
+    chmod 600 -- "$partial"
+    mv -f -- "$partial" "$stage/env.before"
+}
+
+# Возвращает успех, если исходный env.before нужно оставить: рабочий .env
+# изменился, исчез или сверка невозможна.
+env_before_must_keep() {
+    if [[ -z "${stage:-}" || ! -f "$stage/env.before" || -L "$stage/env.before" ]]; then
+        return 1
+    fi
+    if [[ ! -f "$project/.env" || -L "$project/.env" ]]; then
         return 0
     fi
-    return 1
+    if cmp -s -- "$stage/env.before" "$project/.env"; then
+        return 1
+    fi
+    return 0
 }
+
+# Удаляет эфемерные файлы каталога выпуска и не трогает env.before.
+discard_ephemeral_stage_contents() {
+    local entry base
+    for entry in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
+        if [[ ! -e "$entry" && ! -L "$entry" ]]; then
+            continue
+        fi
+        base=$(basename -- "$entry")
+        if [[ "$base" == "env.before" ]]; then
+            continue
+        fi
+        rm -rf -- "$entry"
+    done
+}
+
+# Освобождает каталог выпуска. Исходный env.before остаётся в уникальном
+# закрытом каталоге, если копия ещё нужна. Весь каталог удаляется только
+# когда рабочий .env совпадает с сохранённым оригиналом.
+release_deploy_stage() {
+    if [[ -z "${stage:-}" || ! -d "$stage" ]]; then
+        return 0
+    fi
+    if env_before_must_keep; then
+        if ! chmod 600 -- "$stage/env.before"; then
+            echo 'Не удалось ограничить режим сохранённой копии .env.' >&2
+            return 1
+        fi
+        if ! chmod 700 -- "$stage"; then
+            echo 'Не удалось ограничить режим каталога выпуска.' >&2
+            return 1
+        fi
+        discard_ephemeral_stage_contents
+        printf 'Сохранена исходная копия .env: %s\n' "$stage/env.before"
+        return 0
+    fi
+    rm -rf -- "$stage"
+}
+
 cleanup_ephemeral_stage() {
     local status=$?
     trap - EXIT
-    if [[ -n "${stage:-}" && -d "$stage" ]]; then
-        preserve_changed_env_before || true
-        rm -rf -- "$stage"
+    if ! release_deploy_stage; then
+        echo 'Не удалось безопасно освободить каталог выпуска.' >&2
+        if ((status == 0)); then
+            status=1
+        fi
     fi
     exit "$status"
 }
 trap cleanup_ephemeral_stage EXIT
 mkdir "$stage/source"
 git_site archive "$revision" | (umask 022; tar -xf - -C "$stage/source")
-cp --preserve=mode,ownership -- .env "$stage/env.before"
-chmod 600 "$stage/env.before"
+install_env_before
 
 # Проверяет тип хранилища и выбирает профили по правилам проверенной ревизии.
 unset USER_API_ENABLED AGENT_RUNTIME_ISSUER_KEY AGENT_RUNTIME_PROOF_KEY AGENT_RUNTIME_CONNECTOR_KEY
@@ -256,10 +318,7 @@ rollback() {
     cp --preserve=mode,ownership -- "$stage/env.before" .env || exit 1
     restore_tracked_file_modes
     "${live[@]}" up -d --no-build --pull never
-    if [[ -n "${stage:-}" && -d "$stage" ]]; then
-        preserve_changed_env_before || true
-        rm -rf -- "$stage"
-    fi
+    release_deploy_stage
     exit "$status"
 }
 
@@ -291,6 +350,5 @@ fi
 if cmp -s "$stage/env.before" .env; then
     echo 'Рабочий .env не изменился.'
 fi
-preserve_changed_env_before || true
-rm -rf -- "$stage"
+release_deploy_stage
 printf 'VPS_DEPLOYED_SHA=%s\n' "$revision"
