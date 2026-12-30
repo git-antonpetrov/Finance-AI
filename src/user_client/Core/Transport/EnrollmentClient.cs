@@ -1,0 +1,141 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace FinanceAI.Core.Transport;
+
+public interface IProtectedStore
+{
+    Task<byte[]?> ReadAsync(string name);
+    Task WriteAsync(string name, byte[]? data);
+}
+
+public interface IKeyStore
+{
+    IDeviceKey Open(Guid alias, bool create);
+    void Delete(Guid alias);
+}
+
+public sealed record EnrollmentState(Guid Alias, string Phase, Guid StartId, byte[]? StartBody,
+    DeviceLeaf? Leaf = null, Guid? DeviceId = null);
+
+public sealed class EnrollmentClient(Endpoints endpoints, IKeyStore keys, IProtectedStore store) : IDisposable
+{
+    private const string Pending = "enrollment";
+    private const string Current = "device";
+    private readonly UserApi bootstrap = UserApi.Bootstrap(endpoints);
+    private readonly SemaphoreSlim gate = new(1);
+
+    private async Task<EnrollmentState?> ReadAsync(string slot) =>
+        await store.ReadAsync(slot) is { } data ? JsonSerializer.Deserialize<EnrollmentState>(data) : null;
+
+    private Task SaveAsync(EnrollmentState state) =>
+        store.WriteAsync(Pending, JsonSerializer.SerializeToUtf8Bytes(state));
+
+    public async Task<EnrollmentState> PrepareAsync(CancellationToken cancellation, bool replace = false)
+    {
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            if (await ReadAsync(Pending) is { } pending)
+                return pending;
+            if (!replace && await ReadAsync(Current) is { } current && current.Leaf?.NotAfter > DateTimeOffset.UtcNow)
+                return current;
+            var state = new EnrollmentState(Guid.NewGuid(), "new", Guid.NewGuid(), null);
+            using var key = keys.Open(state.Alias, true);
+            DeviceSignature.CreateCsr(key);
+            await SaveAsync(state);
+            return state;
+        }
+        finally { gate.Release(); }
+    }
+
+    // После обрыва разрешён только status. Повтор start требует подтверждённого 404.
+    public async Task<JsonElement> StepAsync(string step, JsonObject fields, CancellationToken cancellation)
+    {
+        await gate.WaitAsync(cancellation);
+        try
+        {
+            var state = await ReadAsync(Pending) ?? throw new InvalidOperationException();
+            using var key = keys.Open(state.Alias, false);
+            var payload = (JsonObject)fields.DeepClone();
+            payload["attempt_id"] = state.Alias.ToString();
+            bool status = step == "recover" && fields["action"]?.GetValue<string>() == "status";
+            if (state.Phase == "uncertain" && !status || state.Phase == "bound")
+                throw new InvalidOperationException("Check enrollment status first.");
+
+            Guid id = Guid.NewGuid();
+            byte[] body;
+            if (step == "start")
+            {
+                if (state.Phase is not ("new" or "missing"))
+                    throw new InvalidOperationException();
+                payload["csr"] = DeviceSignature.CreateCsr(key);
+                id = state.StartId;
+                body = state.StartBody ?? JsonSerializer.SerializeToUtf8Bytes(payload);
+                state = state with { StartBody = body };
+            }
+            else
+            {
+                if (step is not ("verify" or "complete" or "recover") || state.Phase == "new")
+                    throw new InvalidOperationException();
+                body = JsonSerializer.SerializeToUtf8Bytes(payload);
+            }
+            await SaveAsync(state with { Phase = "uncertain" });
+            using var response = await bootstrap.SendAsync(HttpMethod.Post, "/enroll/v1/" + step,
+                id, body, null, cancellation, key);
+            if (status && response.StatusCode == HttpStatusCode.NotFound && state.StartBody != null)
+                await SaveAsync(state with { Phase = "missing" });
+            response.EnsureSuccessStatusCode();
+            var result = JsonSerializer.Deserialize<JsonElement>(await response.Content.ReadAsByteArrayAsync(cancellation));
+            if (result.GetProperty("attempt_id").GetGuid() != state.Alias)
+                throw new InvalidDataException();
+            string phase = result.GetProperty("state").GetString() ?? throw new InvalidDataException();
+            state = state with { Phase = phase, StartBody = null };
+            if (phase == "bound")
+            {
+                var leaf = new DeviceLeaf(result.GetProperty("certificate").GetString()!,
+                    result.GetProperty("fingerprint").GetString()!, result.GetProperty("not_after").GetDateTimeOffset());
+                using var check = UserApi.Connect(endpoints, key, leaf);
+                state = state with { Leaf = leaf, DeviceId = result.GetProperty("device_id").GetGuid() };
+            }
+            if (phase == "cancelled")
+            {
+                await store.WriteAsync(Pending, null);
+                keys.Delete(state.Alias);
+            }
+            else
+                await SaveAsync(state);
+            return result;
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task<UserApi> OpenAsync(bool candidate)
+    {
+        var state = await ReadAsync(candidate ? Pending : Current);
+        if (state?.Leaf == null || state.Phase != "bound")
+            throw new InvalidOperationException("A bound device is required.");
+        using var key = keys.Open(state.Alias, false);
+        return UserApi.Connect(endpoints, key, state.Leaf);
+    }
+
+    public async Task PromoteAfterLoginAsync(Guid alias)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            var next = await ReadAsync(Pending);
+            if (next?.Leaf == null || next.Alias != alias)
+                throw new InvalidOperationException();
+            var old = await ReadAsync(Current);
+            await store.WriteAsync(Current, JsonSerializer.SerializeToUtf8Bytes(next));
+            await store.WriteAsync(Pending, null);
+            if (old != null && old.Alias != alias)
+                keys.Delete(old.Alias);
+        }
+        finally { gate.Release(); }
+    }
+
+    public void Dispose() => bootstrap.Dispose();
+}
