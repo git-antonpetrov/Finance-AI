@@ -39,7 +39,7 @@ public sealed class UserApi : IDisposable
     private readonly HttpClient client;
     private readonly bool enrollment;
 
-    private UserApi(HttpMessageHandler handler, Uri origin, bool enrollment)
+    internal UserApi(HttpMessageHandler handler, Uri origin, bool enrollment)
     {
         this.enrollment = enrollment;
         client = new(handler)

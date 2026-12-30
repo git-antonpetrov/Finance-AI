@@ -19,11 +19,25 @@ public interface IKeyStore
 public sealed record EnrollmentState(Guid Alias, string Phase, Guid StartId, byte[]? StartBody,
     DeviceLeaf? Leaf = null, Guid? DeviceId = null);
 
-public sealed class EnrollmentClient(Endpoints endpoints, IKeyStore keys, IProtectedStore store) : IDisposable
+public sealed class EnrollmentClient : IDisposable
 {
     private const string Pending = "enrollment";
     private const string Current = "device";
-    private readonly UserApi bootstrap = UserApi.Bootstrap(endpoints);
+    private readonly UserApi bootstrap;
+    private readonly Endpoints endpoints;
+    private readonly IKeyStore keys;
+    private readonly IProtectedStore store;
+
+    public EnrollmentClient(Endpoints endpoints, IKeyStore keys, IProtectedStore store)
+        : this(endpoints, keys, store, UserApi.Bootstrap(endpoints)) { }
+
+    internal EnrollmentClient(Endpoints endpoints, IKeyStore keys, IProtectedStore store, UserApi bootstrap)
+    {
+        this.endpoints = endpoints;
+        this.keys = keys;
+        this.store = store;
+        this.bootstrap = bootstrap;
+    }
     private readonly SemaphoreSlim gate = new(1);
 
     private async Task<EnrollmentState?> ReadAsync(string slot) =>
