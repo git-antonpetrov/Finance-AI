@@ -237,7 +237,13 @@ async def interact(lease: BrowserLease, request: dict | None) -> tuple[dict, dic
 
 
 def _payment(item: dict, preview: str, origin: str) -> tuple[str, dict[str, str]]:
-    """Сверяет тип перевода и полный набор видимых полей стандартной формы банка."""
+    """Сверяет тип перевода и полный набор видимых полей стандартной формы банка.
+
+    Каноническое действие `transfer_third_party` сопоставляется только с HTML-метками
+    и адресом формы `transfer`. Действие `transfer_self` отклоняется: провод не несёт
+    проверяемого подтверждения перевода себе. Поля формы не используются, чтобы
+    угадать тип операции.
+    """
     intent = json.loads(preview)
     action = intent["action"]
     form = item.get("payment")
@@ -245,10 +251,13 @@ def _payment(item: dict, preview: str, origin: str) -> tuple[str, dict[str, str]
         "transfer": {"transfer now", "send", "перевести", "отправить"},
         "payment": {"pay", "make payment", "оплатить", "заплатить"},
     }
+    if action == "transfer_self":
+        raise BankUnavailable("Нет однозначного подтверждения платежа.")
+    html_action = "transfer" if action == "transfer_third_party" else action
     if (
-        not form or action not in labels or item["role"] != "button"
-        or item["label"].strip().lower() not in labels[action] | {"confirm", "подтвердить"}
-        or form["url"] not in {origin + "/" + action, origin + "/" + action + "s"}
+        not form or html_action not in labels or item["role"] != "button"
+        or item["label"].strip().lower() not in labels[html_action] | {"confirm", "подтвердить"}
+        or form["url"] not in {origin + "/" + html_action, origin + "/" + html_action + "s"}
         or form["method"] != "post" or form["target"] not in {"", "_self"} or form["name"]
         or form["encoding"] != "application/x-www-form-urlencoded"
     ):
