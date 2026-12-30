@@ -315,3 +315,170 @@ jobs:
           name: FinancialAdmin-linux-x64
           path: artifacts/client/linux-x64/Release/installer/FinancialAdmin-amd64.deb
           if-no-files-found: error
+
+  test-user-client-core:
+    name: User client core tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.101"
+      - name: Verify .NET SDK 11.0.101
+        run: |
+          dotnet --version
+          test "$(dotnet --version)" = "11.0.101"
+      - name: Run user client core unit tests
+        run: dotnet test tests/user_client/FinanceAI.Tests.csproj -c Release
+
+  build-user-client-android:
+    name: Android user client
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.101"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: microsoft
+          java-version: "21"
+      - name: Verify .NET SDK, JDK and Android SDK
+        run: |
+          dotnet --version
+          test "$(dotnet --version)" = "11.0.101"
+          java -version
+          test -n "${JAVA_HOME:-}"
+          test -d "$JAVA_HOME"
+          test -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          test -d "$sdk"
+          test -d "$sdk/platforms"
+          test -d "$sdk/build-tools"
+      - name: Install maui-android workload
+        run: |
+          dotnet workload install maui-android --version 11.0.101.1
+          dotnet workload --info
+      - name: Build Android Release
+        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-android
+
+  build-user-client-windows:
+    name: Windows user client
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.101"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: microsoft
+          java-version: "21"
+      - name: Verify .NET SDK, JDK, Android SDK and Windows SDK
+        shell: bash
+        run: |
+          dotnet --version
+          test "$(dotnet --version)" = "11.0.101"
+          java -version
+          test -n "${JAVA_HOME:-}"
+          test -d "$JAVA_HOME"
+          test -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          test -d "$sdk"
+          test -d "$sdk/platforms"
+      - name: Install maui-windows workload
+        shell: bash
+        run: |
+          # На Windows проект также объявляет net11.0-android, поэтому restore требует maui-android.
+          dotnet workload install maui-windows maui-android --version 11.0.101.1
+          dotnet workload --info
+      - name: Build Windows Release
+        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+
+  build-user-client-ios:
+    name: iOS user client simulator
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select Xcode 27.2 and verify Apple SDK root
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          developer_dir="$(xcode-select -p)"
+          test -d "$developer_dir"
+          echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
+          echo "MD_APPLE_SDK_ROOT=$developer_dir" >> "$GITHUB_ENV"
+          test "$developer_dir" = "/Applications/Xcode_27.2.app/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -version | grep -F "Xcode 27.2"
+          xcrun --sdk iphonesimulator --show-sdk-path
+          xcrun simctl list devices available
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.101"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: microsoft
+          java-version: "21"
+      - name: Verify .NET SDK and MD_APPLE_SDK_ROOT
+        run: |
+          dotnet --version
+          test "$(dotnet --version)" = "11.0.101"
+          test -n "${MD_APPLE_SDK_ROOT:-}"
+          test "$MD_APPLE_SDK_ROOT" = "$(xcode-select -p)"
+          test -d "$MD_APPLE_SDK_ROOT"
+          java -version
+          test -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+      - name: Install maui-ios workload
+        run: |
+          # На macOS проект объявляет android, ios и maccatalyst, restore требует все три workload.
+          dotnet workload install maui-ios maui-maccatalyst maui-android --version 11.0.101.1
+          dotnet workload --info
+      - name: Build iOS simulator Release
+        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-ios -r iossimulator-arm64
+
+  build-user-client-maccatalyst:
+    name: Mac Catalyst user client
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select Xcode 27.2 and verify Apple SDK root
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          developer_dir="$(xcode-select -p)"
+          test -d "$developer_dir"
+          echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
+          echo "MD_APPLE_SDK_ROOT=$developer_dir" >> "$GITHUB_ENV"
+          test "$developer_dir" = "/Applications/Xcode_27.2.app/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -version | grep -F "Xcode 27.2"
+          xcrun --sdk macosx --show-sdk-path
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.101"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: microsoft
+          java-version: "21"
+      - name: Verify .NET SDK and MD_APPLE_SDK_ROOT
+        run: |
+          dotnet --version
+          test "$(dotnet --version)" = "11.0.101"
+          test -n "${MD_APPLE_SDK_ROOT:-}"
+          test "$MD_APPLE_SDK_ROOT" = "$(xcode-select -p)"
+          test -d "$MD_APPLE_SDK_ROOT"
+          java -version
+          test -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+      - name: Install maui-maccatalyst workload
+        run: |
+          # На macOS проект объявляет android, ios и maccatalyst, restore требует все три workload.
+          dotnet workload install maui-maccatalyst maui-ios maui-android --version 11.0.101.1
+          dotnet workload --info
+      - name: Build Mac Catalyst Release
+        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-maccatalyst
