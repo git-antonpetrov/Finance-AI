@@ -415,7 +415,6 @@ services:
       start_period: 15s
     networks:
       - admin_net
-      - vertex_net
       - data_net
     restart: unless-stopped
     deploy:

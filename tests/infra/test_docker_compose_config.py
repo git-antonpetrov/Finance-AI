@@ -354,7 +354,7 @@ def test_docker_compose_isolated_networks():
     assert sorted(runtime_net_services) == ["agent-runtime", "caddy-rag", "vertex-egress"]
     assert sorted(rag_api_net_services) == ["caddy-rag", "rag-api"]
     assert sorted(k for k, v in services.items() if "vertex_net" in v.get("networks", [])) == (
-        ["app-server", "rag-api", "vector-worker", "vertex-egress"]
+        ["rag-api", "vector-worker", "vertex-egress"]
     )
     gateway = services["vertex-egress"]
     assert set(gateway["networks"]) == {"vertex_net", "agent_runtime_net"}
