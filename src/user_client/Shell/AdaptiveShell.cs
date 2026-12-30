@@ -1,7 +1,10 @@
 using FinanceAI.Core;
-using FinanceAI.Core.Account;
-using FinanceAI.Core.Transport;
+using FinanceAI.Core.Analytics;
+using FinanceAI.Core.Chat;
 using FinanceAI.Features.Account;
+using FinanceAI.Features.Analytics;
+using FinanceAI.Features.Chat;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Maui.Controls.Shapes;
 using Path = Microsoft.Maui.Controls.Shapes.Path;
 
@@ -22,27 +25,38 @@ internal sealed class AdaptiveShell : ContentPage
     private readonly Grid content = new();
     private readonly Label status = Text("Подключаем устройство…", 16, "Muted");
     private readonly Button retry = ActionButton("Повторить проверку");
-    private readonly ScrollView[] destinations;
+    private readonly View[] destinations;
     private readonly Grid curtain = new() { IsVisible = false };
     private readonly OnboardingView onboarding;
     private readonly SignInView signIn;
     private readonly SettingsView settings;
     private readonly LockView lockedView;
+    private readonly ChatView chatView;
+    private readonly AnalyticsView analyticsView;
+    private readonly ChatCoordinator chat;
+    private readonly AnalyticsCoordinator analytics;
     private NavigationLayout layout;
     private View? navigation;
     private int selected;
     private bool expanded;
     private bool locked;
+    private bool workspaceReady;
     private Task cleanup = Task.CompletedTask;
     private CancellationTokenSource activity = new();
 
     public AdaptiveShell(AccountWorkspace workspace)
     {
         this.workspace = workspace;
+        var services = IPlatformApplication.Current?.Services
+            ?? throw new InvalidOperationException("Chat services are not registered.");
+        chat = services.GetRequiredService<ChatCoordinator>();
+        analytics = services.GetRequiredService<AnalyticsCoordinator>();
         onboarding = new(workspace);
         signIn = new(workspace);
         settings = new(workspace);
         lockedView = new(workspace);
+        chatView = new(chat, workspace);
+        analyticsView = new(analytics);
         workspace.Changed += ShowGate;
         SafeAreaEdges = SafeAreaEdges.All;
         Theme(this, BackgroundColorProperty, "Surface");
@@ -52,14 +66,19 @@ internal sealed class AdaptiveShell : ContentPage
         retry.Clicked += async (_, _) => await PrepareAsync();
         destinations =
         [
-            Pane("Чат", "Начни диалог с помощником", "Войди, чтобы открыть переписку и проверить статус операций."),
-            Pane("Аналитика", "Отчёты по счетам", "Войди, чтобы увидеть доступные отчёты и выбрать период."),
+            chatView,
+            analyticsView,
             new ScrollView { Content = settings }
         ];
         foreach (var page in destinations)
             content.Add(page);
         content.Add(onboarding);
         content.Add(signIn);
+        var prepare = new VerticalStackLayout
+        {
+            Padding = 16, Spacing = 12, VerticalOptions = LayoutOptions.End, Children = { status, retry }
+        };
+        content.Add(prepare);
         frame.Add(content);
         Content = new Grid { Children = { frame, curtain } };
         SizeChanged += (_, _) => ArrangeNavigation();
@@ -164,6 +183,8 @@ internal sealed class AdaptiveShell : ContentPage
         destinations[2].IsVisible = ready && selected == 2;
         onboarding.IsVisible = workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Recovery or WorkspaceGate.Preparing;
         signIn.IsVisible = workspace.Gate == WorkspaceGate.SignIn;
+        status.IsVisible = workspace.Gate is WorkspaceGate.Preparing or WorkspaceGate.Onboarding;
+        retry.IsVisible = retry.IsVisible && workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Preparing;
         if (workspace.Gate == WorkspaceGate.Locked)
         {
             curtain.IsVisible = true;
@@ -183,6 +204,25 @@ internal sealed class AdaptiveShell : ContentPage
             settings.Render();
             if (workspace.Profile == null)
                 _ = LoadProfileAsync();
+            if (!workspaceReady)
+            {
+                workspaceReady = true;
+                _ = OpenWorkspaceAsync();
+            }
+            else
+            {
+                chatView.Render();
+                analyticsView.Render();
+            }
+        }
+        else if (workspace.Gate is WorkspaceGate.SignIn or WorkspaceGate.Onboarding or WorkspaceGate.Recovery)
+        {
+            if (workspaceReady)
+            {
+                workspaceReady = false;
+                chat.Reset();
+                analytics.Reset();
+            }
         }
         if (navigation != null)
             navigation.IsVisible = ready;
@@ -193,19 +233,16 @@ internal sealed class AdaptiveShell : ContentPage
         try { workspace.Profile = await workspace.Account.GetAsync(activity.Token); }
         catch (Exception) { }
         settings.Render();
+        if (workspace.Gate == WorkspaceGate.Ready)
+            await OpenWorkspaceAsync();
     }
 
-    private ScrollView Pane(string title, string heading, string message)
+    private async Task OpenWorkspaceAsync()
     {
-        var stack = Column(title);
-        stack.Add(Text(heading, 19, "Ink"));
-        stack.Add(Text(message, 16, "Muted"));
-        if (title == Titles[0])
-        {
-            stack.Add(status);
-            stack.Add(retry);
-        }
-        return new ScrollView { Content = stack };
+        if (workspace.Profile == null)
+            return;
+        await chatView.ActivateAsync();
+        await analyticsView.ActivateAsync();
     }
 
     protected override bool OnBackButtonPressed()
@@ -218,18 +255,6 @@ internal sealed class AdaptiveShell : ContentPage
             return true;
         }
         return base.OnBackButtonPressed();
-    }
-
-    private static VerticalStackLayout Column(string title)
-    {
-        var heading = Text(title, 26, "Ink");
-        heading.FontAttributes = FontAttributes.Bold;
-        SemanticProperties.SetHeadingLevel(heading, SemanticHeadingLevel.Level1);
-        return new VerticalStackLayout
-        {
-            MaximumWidthRequest = 440, HorizontalOptions = LayoutOptions.Fill,
-            Padding = new Thickness(16, 32), Spacing = 16, Children = { heading }
-        };
     }
 
     private void Select(int index)

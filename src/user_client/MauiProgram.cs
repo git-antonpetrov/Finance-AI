@@ -1,4 +1,6 @@
 using FinanceAI.Core.Account;
+using FinanceAI.Core.Analytics;
+using FinanceAI.Core.Chat;
 using FinanceAI.Core.Transport;
 using FinanceAI.Features.Account;
 
@@ -21,6 +23,12 @@ public static class MauiProgram
         builder.Services.AddSingleton<SignInCoordinator>();
         builder.Services.AddSingleton<UserAccountClient>();
         builder.Services.AddSingleton<LocalLock>();
+        builder.Services.AddSingleton<OwnerTransport>();
+        builder.Services.AddSingleton<DecisionJournal>();
+        builder.Services.AddSingleton<ChatClient>();
+        builder.Services.AddSingleton<ChatCoordinator>();
+        builder.Services.AddSingleton<AnalyticsClient>();
+        builder.Services.AddSingleton<AnalyticsCoordinator>();
         builder.Services.AddSingleton(provider => new AccountWorkspace
         {
             Enrollment = provider.GetRequiredService<EnrollmentClient>(),
