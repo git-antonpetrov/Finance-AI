@@ -180,11 +180,10 @@ REVOKE UPDATE, DELETE ON conversations.plan_versions, operations.decision_record
     jobs.task_events, analytics.usage_records FROM runtime_app;
 REVOKE UPDATE, DELETE ON operations.entitlement_versions, analytics.consultation_counters,
     analytics.consultation_reservations FROM runtime_app;
--- History and report rows are append-only. Runtime may replace an idempotent result,
--- while unresolved decisions and cards remain immutable to the application role.
+-- Роль может добавлять сообщения и карточки, но не может менять их или удалять.
 REVOKE UPDATE, DELETE ON conversations.dialog_history,
     operations.unresolved_decisions, analytics.cards FROM runtime_app;
-GRANT UPDATE (payload) ON conversations.dialog_history TO runtime_app;
+GRANT UPDATE (status, task_id, payload) ON operations.unresolved_decisions TO runtime_app;
 GRANT UPDATE (reserved, consumed) ON analytics.consultation_counters TO runtime_app;
 GRANT UPDATE (fence, status) ON analytics.consultation_reservations TO runtime_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA
