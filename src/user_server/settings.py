@@ -86,6 +86,13 @@ class Settings:
         seen: set[bytes] = set()
         for path in paths:
             for certificate in x509.load_pem_x509_certificates(path.read_bytes()):
+                try:
+                    is_ca = certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                    can_sign = certificate.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign
+                except x509.ExtensionNotFound as exc:
+                    raise ValueError("invalid trusted issuer") from exc
+                if not is_ca or not can_sign:
+                    raise ValueError("invalid trusted issuer")
                 marker = certificate.fingerprint(hashes.SHA256())
                 if marker not in seen:
                     result.append(certificate)

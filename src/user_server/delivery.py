@@ -90,6 +90,7 @@ async def reconcile_open(store: object, settings: object) -> bool:
     handled = False
     for row in rows:
         delivery_id = row["delivery_id"]
+        current = await store.pool.fetchval("SELECT state FROM delivery_outbox WHERE delivery_id=$1", delivery_id)
         try:
             result = await client.status(str(delivery_id))
             state = result["state"]
@@ -97,7 +98,7 @@ async def reconcile_open(store: object, settings: object) -> bool:
                 state = "unknown"
         except (OSError, httpx.HTTPError, TimeoutError):
             state = "unknown"
-        if state == "pending":
+        if state == "pending" or state == current:
             continue
         async with store.pool.acquire() as db, db.transaction():
             await IdentityTransaction(store, db).delivery_result(delivery_id, state)
@@ -137,7 +138,9 @@ async def worker(store: object, settings: object, stop: asyncio.Event) -> None:
     """Работает в фоне и простаивает без настроенного delivery UDS."""
     while not stop.is_set():
         try:
-            handled = await reconcile_open(store, settings) or await relay_once(store, settings)
+            reconciled = await reconcile_open(store, settings)
+            relayed = await relay_once(store, settings)
+            handled = reconciled or relayed
         except Exception:
             handled = False
         try:

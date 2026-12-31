@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from . import entitlements
 from .account import GRANT_ACTIONS
+from .factors import format_rfc3339
 from .identity import IdentityError, verify_device_certificate
 from .enrollment import complete_renewal, decode_csr, finish_issuance, verify_device_proof
 from .runtime_client import RuntimeProtocolError, validate_request_id
@@ -593,17 +594,19 @@ async def devices_renew(request: Request) -> JSONResponse:
     details = _parse(request, DeviceRenew)
     context = await current_context(request)
     raw, _csr, key = decode_csr(details.csr)
-    proof = request.headers.get("x-device-proof", "")
+    proofs = request.headers.getlist("x-device-proof")
+    if len(proofs) != 1 or not proofs[0]:
+        raise HTTPException(403, "proof_required")
     request_id = str(require_request_id(request))
-    verify_device_proof(key, "/user/v1/devices/renew", request_id, request.state.raw_body, proof)
-    status, body = await complete_renewal(request, UUID(details.attempt_id), details.csr, request_id)
-    if body.get("state") == "bound" and context.fingerprint:
-        return JSONResponse(body, status_code=status)
+    verify_device_proof(key, "/user/v1/devices/renew", request_id, request.state.raw_body, proofs[0])
+    status, body = await complete_renewal(
+        request, UUID(details.attempt_id), details.csr, request_id, context,
+    )
     return JSONResponse(body, status_code=status)
 
 
-@router.post("/devices/status")
-async def devices_status(request: Request) -> dict:
+@router.post("/devices/status", response_model=None)
+async def devices_status(request: Request) -> dict | JSONResponse:
     """Возвращает состояние собственного продления либо квитанцию bound без токенов."""
     details = _parse(request, DeviceStatus)
     context = await current_context(request)
@@ -615,6 +618,12 @@ async def devices_status(request: Request) -> dict:
     if not row:
         raise HTTPException(404, "not_found")
     if row["state"] in {"issuing", "bound"}:
-        _status, body = await finish_issuance(request, UUID(details.attempt_id), request_id)
-        return body
-    return {"attempt_id": details.attempt_id, "state": row["state"], "expires_at": row["expires_at"].isoformat()}
+        status, body = await finish_issuance(
+            request, UUID(details.attempt_id), request_id, reconcile_first=True,
+        )
+        return JSONResponse(body, status_code=status)
+    return {
+        "attempt_id": details.attempt_id,
+        "state": row["state"],
+        "expires_at": format_rfc3339(row["expires_at"]),
+    }

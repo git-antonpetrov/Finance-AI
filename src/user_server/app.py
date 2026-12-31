@@ -177,9 +177,12 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             response = JSONResponse({"detail": "not_found"}, status_code=404)
         except IssuerUnavailable:
             response = JSONResponse({"detail": "issuer_unavailable"}, status_code=503)
-        except IdentityError:
-            detail = "invalid_proof" if path.startswith(_NEW_IDENTITY_PREFIXES) else "authentication failed"
-            response = JSONResponse({"detail": detail}, status_code=401)
+        except IdentityError as exc:
+            if str(exc) == "request_conflict":
+                response = JSONResponse({"detail": "request_conflict"}, status_code=409)
+            else:
+                detail = "invalid_proof" if path.startswith(_NEW_IDENTITY_PREFIXES) else "authentication failed"
+                response = JSONResponse({"detail": detail}, status_code=401)
         except RegistrationConflict:
             response = JSONResponse({"detail": "registration conflict"}, status_code=409)
         except Throttled as exc:

@@ -10,16 +10,17 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import hmac
 import secrets
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
+import asyncpg
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .factors import (
     WebAuthnConfig,
@@ -40,7 +41,7 @@ from .recovery import (
     verify_recovery_factor,
 )
 from .runtime_client import RuntimeProtocolError, validate_request_id
-from .sessions import password_hash, request_digest
+from .sessions import request_digest
 from .storage import IdentityTransaction, ProofScope, Throttled, UserStore
 
 _STRICT = ConfigDict(strict=True, extra="forbid")
@@ -73,12 +74,102 @@ class StartRequest(BaseModel):
     contact: Contact | None = None
 
 
+class ContactProof(BaseModel):
+    """Принимает шестизначный код контакта."""
+
+    model_config = _STRICT
+    kind: Literal["contact"]
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class PasswordProof(BaseModel):
+    """Принимает пароль владельца для добавления устройства."""
+
+    model_config = _STRICT
+    kind: Literal["password"]
+    password: str = Field(min_length=12, max_length=512)
+
+
+class TotpProof(BaseModel):
+    """Принимает код TOTP."""
+
+    model_config = _STRICT
+    kind: Literal["totp"]
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class PasskeyProof(BaseModel):
+    """Принимает ответ WebAuthn."""
+
+    model_config = _STRICT
+    kind: Literal["passkey"]
+    credential: dict[str, Any]
+
+
+class BackupProof(BaseModel):
+    """Принимает резервный код восстановления."""
+
+    model_config = _STRICT
+    kind: Literal["backup"]
+    code: str = Field(min_length=1, max_length=64)
+
+
+class SetupProof(BaseModel):
+    """Начинает подготовку заменяющего фактора."""
+
+    model_config = _STRICT
+    kind: Literal["setup"]
+    method: Literal["totp", "passkey"]
+
+
+class ActivateProof(BaseModel):
+    """Подтверждает подготовленный TOTP или passkey."""
+
+    model_config = _STRICT
+    kind: Literal["activate"]
+    setup_id: str = Field(pattern=_UUID4)
+    code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+    credential: dict[str, Any] | None = None
+
+
+class ConfirmProof(BaseModel):
+    """Подтверждает выбранный резервный код."""
+
+    model_config = _STRICT
+    kind: Literal["confirm"]
+    set_id: str = Field(pattern=_UUID4)
+    number: int = Field(ge=1, le=10)
+    code: str = Field(min_length=1, max_length=64)
+
+    @field_validator("number", mode="before")
+    @classmethod
+    def _reject_bool(cls, value: object) -> object:
+        """Отклоняет bool, который иначе мог бы пройти как целое."""
+        if type(value) is bool:
+            raise ValueError("invalid number")
+        return value
+
+
+class RestartProof(BaseModel):
+    """Сбрасывает незавершённую замену факторов."""
+
+    model_config = _STRICT
+    kind: Literal["restart_setup"]
+
+
+VerifyProof = Annotated[
+    ContactProof | PasswordProof | TotpProof | PasskeyProof | BackupProof | SetupProof
+    | ActivateProof | ConfirmProof | RestartProof,
+    Field(discriminator="kind"),
+]
+
+
 class VerifyRequest(BaseModel):
     """Принимает одноразовое доказательство попытки."""
 
     model_config = _STRICT
     attempt_id: str = Field(pattern=_UUID4)
-    proof: dict[str, Any]
+    proof: VerifyProof
 
 
 class CompleteRequest(BaseModel):
@@ -133,6 +224,53 @@ def _parse(request: Request, model: type[BaseModel]) -> BaseModel:
         return model.model_validate(request.state.payload)
     except ValidationError as exc:
         raise HTTPException(422, "invalid_request") from exc
+
+
+async def _throttle_attempt(request: Request, attempt: UUID) -> None:
+    """Учитывает enroll-попытку по доверенному IP и идентификатору попытки."""
+    store: UserStore = request.app.state.user_store
+    await store.throttle(
+        {
+            "ip": request.headers.get("x-real-ip", "unknown").encode(),
+            "attempt": attempt.bytes,
+        },
+        _ENROLL_LIMIT,
+        _ENROLL_WINDOW,
+    )
+
+
+async def _store_factor_challenge(
+    tx: IdentityTransaction, row: Any, webauthn: WebAuthnConfig,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Сохраняет WebAuthn challenge при переходе в factor и возвращает доступные методы."""
+    if row["purpose"] == "recover":
+        methods, options, challenge = await build_recovery_factor_options(
+            tx.db, tx.store, row["subject"], webauthn,
+        )
+    else:
+        methods, options, challenge = await active_factor_methods(tx.db, tx.store, row["subject"], webauthn)
+    if challenge:
+        scope = ProofScope(
+            row["purpose"], row["subject"], row["security_version"], row["attempt_id"], row["csr_sha256"],
+            contact_hash=row["contact_hash"] if row["purpose"] == "recover" else None,
+        )
+        await tx.challenge(scope, {"webauthn_challenge": challenge})
+    return methods, options
+
+
+async def _expected_webauthn(tx: IdentityTransaction, attempt_id: UUID) -> str | None:
+    """Читает сохранённый WebAuthn challenge текущей попытки."""
+    challenge = await tx.db.fetchrow(
+        """SELECT challenge_id, payload_ciphertext FROM challenges
+           WHERE attempt_id=$1 AND cancelled_at IS NULL AND consumed_at IS NULL
+           ORDER BY created_at DESC LIMIT 1""",
+        attempt_id,
+    )
+    if not challenge or not challenge["payload_ciphertext"]:
+        return None
+    payload = tx.store.unseal(challenge["payload_ciphertext"], b"challenge:" + challenge["challenge_id"].bytes)
+    value = payload.get("webauthn_challenge")
+    return value if isinstance(value, str) else None
 
 
 def _require_ids(request: Request) -> str:
@@ -234,7 +372,9 @@ def _bound_body(attempt_id: UUID, device_id: UUID, certificate: bytes, fingerpri
     }
 
 
-async def finish_issuance(request: Request, attempt_id: UUID, request_id: str) -> tuple[int, dict]:
+async def finish_issuance(
+    request: Request, attempt_id: UUID, request_id: str, *, reconcile_first: bool = False,
+) -> tuple[int, dict]:
     """Вызывает подписанта после допуска, записывает квитанцию и привязывает лист одной транзакцией."""
     store: UserStore = request.app.state.user_store
     settings = request.app.state.settings
@@ -270,13 +410,18 @@ async def finish_issuance(request: Request, attempt_id: UUID, request_id: str) -
         "csr_sha256": row["csr_sha256"].hex(),
         "expires_at": format_rfc3339(admission["expires_at"]),
     }
-    status_code, data = await client.issue(issue_body, request_id)
-    if status_code == 0:
-        status_code, data = await client.status(
-            {"attempt_id": str(attempt_id), "csr_sha256": row["csr_sha256"].hex()}, request_id,
-        )
+    admission_rid = str(admission["request_id"])
+    status_body = {"attempt_id": str(attempt_id), "csr_sha256": row["csr_sha256"].hex()}
+    if reconcile_first:
+        status_code, data = await client.status(status_body, request_id)
         if status_code == 404:
-            status_code, data = await client.issue(issue_body, request_id)
+            status_code, data = await client.issue(issue_body, admission_rid)
+    else:
+        status_code, data = await client.issue(issue_body, admission_rid)
+        if status_code == 0:
+            status_code, data = await client.status(status_body, request_id)
+            if status_code == 404:
+                status_code, data = await client.issue(issue_body, admission_rid)
     if status_code == 202:
         return 202, {"attempt_id": str(attempt_id), "state": "issuing"}
     if status_code != 200 or not data:
@@ -327,31 +472,59 @@ async def finish_issuance(request: Request, attempt_id: UUID, request_id: str) -
     return 200, _bound_body(attempt_id, device_id, der, fingerprint, not_after)
 
 
-async def complete_renewal(request: Request, attempt_id: UUID, csr: str, request_id: str) -> tuple[int, dict]:
+async def complete_renewal(
+    request: Request, attempt_id: UUID, csr: str, request_id: str, context: Any,
+) -> tuple[int, dict]:
     """Фиксирует допуск продления, вызывает подписанта и сохраняет прежний лист до нового входа."""
     store: UserStore = request.app.state.user_store
     raw, _parsed, key = decode_csr(csr)
-    from .mobile import current_context
-
-    context = await current_context(request)
+    login_hash = await store.pool.fetchval("SELECT login_hash FROM profiles WHERE subject=$1", context.subject)
+    if not login_hash:
+        raise IdentityError("invalid owner")
+    request_hash = request_digest(
+        "POST", "/user/v1/devices/renew", request.state.raw_body, context.fingerprint, context.access_hash,
+    )
     async with store.pool.acquire() as db, db.transaction():
         tx = IdentityTransaction(store, db)
+        cached = await tx.request(UUID(request_id), request_hash)
+        retrying = cached is not None
+        if cached is not None and int(cached["status"]) != 202:
+            return int(cached["status"]), cached["body"]
         existing = await db.fetchrow("SELECT * FROM enrollments WHERE attempt_id=$1", attempt_id)
-        if existing is None:
-            await tx.start(
-                attempt_id, "renew", b"", hashlib.sha256(raw).digest(),
-                hashlib.sha256(
-                    key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo),
-                ).digest(),
-                {"csr": csr},
-                subject=context.subject, version=context.security_version, source=context.fingerprint,
+        if retrying and existing and existing["state"] in {"issuing", "bound"}:
+            row = existing
+        else:
+            if existing is None:
+                await tx.start(
+                    attempt_id, "renew", login_hash, hashlib.sha256(raw).digest(),
+                    hashlib.sha256(
+                        key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo),
+                    ).digest(),
+                    {"csr": csr},
+                    subject=context.subject, version=context.security_version, source=context.fingerprint,
+                )
+            row = await tx.attempt(attempt_id, hashlib.sha256(raw).digest())
+            if row["purpose"] != "renew" or row["subject"] != context.subject:
+                raise IdentityError("invalid renewal")
+            if row["state"] == "ready":
+                await tx.admit(attempt_id, row["csr_sha256"], UUID(request_id), "renew", {})
+        if not retrying:
+            await tx.finish_request(
+                UUID(request_id), request_hash,
+                {"status": 202, "body": {"attempt_id": str(attempt_id), "state": "issuing"}},
             )
-        row = await tx.attempt(attempt_id, hashlib.sha256(raw).digest())
-        if row["purpose"] != "renew" or row["subject"] != context.subject:
-            raise IdentityError("invalid renewal")
-        if row["state"] == "ready":
-            await tx.admit(attempt_id, row["csr_sha256"], UUID(request_id), "renew", {})
-    return await finish_issuance(request, attempt_id, request_id)
+    status, body = await finish_issuance(request, attempt_id, request_id, reconcile_first=True)
+    if status == 200:
+        async with store.pool.acquire() as db, db.transaction():
+            tx = IdentityTransaction(store, db)
+            await db.execute(
+                """UPDATE request_receipts SET response_ciphertext=$3, secret_issued=false
+                   WHERE request_id=$1 AND request_hash=$2""",
+                UUID(request_id),
+                request_hash,
+                store.seal({"status": 200, "body": body}, b"request:" + UUID(request_id).bytes + request_hash),
+            )
+    return status, body
 
 
 def create_enroll_app() -> FastAPI:
@@ -409,6 +582,10 @@ def create_enroll_app() -> FastAPI:
                 response = JSONResponse({"detail": reason}, status_code=409)
             else:
                 response = JSONResponse({"detail": "invalid_proof"}, status_code=401)
+        except asyncpg.UniqueViolationError:
+            response = JSONResponse({"detail": "state_conflict"}, status_code=409)
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, InvalidTag):
+            response = JSONResponse({"detail": "unavailable"}, status_code=503)
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -533,8 +710,17 @@ async def start(request: Request) -> dict:
             start=True,
         )
         if decoy:
+            if details.purpose != "add":
+                await db.execute(
+                    """UPDATE enrollments SET resend_at=clock_timestamp()+interval '60 seconds'
+                       WHERE attempt_id=$1 AND resend_at IS NULL""",
+                    attempt,
+                )
+                row = await db.fetchrow("SELECT * FROM enrollments WHERE attempt_id=$1", attempt)
             body = _dummy_start(attempt, details.purpose)
             body["expires_at"] = format_rfc3339(row["expires_at"])
+            if details.purpose != "add" and row["resend_at"] is not None:
+                body["resend_at"] = format_rfc3339(row["resend_at"])
         await tx.finish_request(UUID(request_id), request_hash, {"status": 202, "body": body})
     return body
 
@@ -546,18 +732,31 @@ async def verify(request: Request) -> dict:
     attempt = UUID(details.attempt_id)
     request_id = _require_ids(request)
     store: UserStore = request.app.state.user_store
+    await _throttle_attempt(request, attempt)
     row = await _attempt_row(store, attempt)
-    if not row or row["is_decoy"] or not row["payload_ciphertext"]:
-        dummy_state = "password" if row and row["purpose"] == "add" else "contact"
-        return _response(attempt, dummy_state, expires_at=row["expires_at"] if row else None, data={})
+    if not row or not row["payload_ciphertext"]:
+        raise IdentityError("invalid_proof")
     key = await _attempt_public_key(store, row)
     verify_device_proof(key, "/enroll/v1/verify", request_id, request.state.raw_body, request.headers["x-device-proof"])
+    if row["is_decoy"]:
+        raise IdentityError("invalid_proof")
     proof = details.proof
-    kind = proof.get("kind")
+    kind = proof.kind
     request_hash = request_digest(
         "POST", "/enroll/v1/verify", request.state.raw_body, row["csr_sha256"],
     )
     webauthn = getattr(request.app.state.sessions, "webauthn", WebAuthnConfig.from_env())
+    password_digest = None
+    password_hash_value = None
+    if kind == "password":
+        profile = await store.pool.fetchrow(
+            "SELECT password_salt, password_hash FROM profiles WHERE subject=$1", row["subject"],
+        )
+        salt = profile["password_salt"] if profile else secrets.token_bytes(16)
+        password_digest = await request.app.state.sessions.derive_password(proof.password, salt)
+        password_hash_value = profile["password_hash"] if profile else None
+    failed = False
+    body: dict[str, Any] | None = None
     async with store.pool.acquire() as db, db.transaction():
         tx = IdentityTransaction(store, db)
         cached = await tx.request(UUID(request_id), request_hash)
@@ -566,7 +765,7 @@ async def verify(request: Request) -> dict:
         current = await tx.attempt(attempt, row["csr_sha256"])
         data: dict[str, Any] = {}
         if kind == "contact":
-            if current["state"] != "contact" or not isinstance(proof.get("code"), str):
+            if current["state"] != "contact":
                 raise IdentityError("invalid_proof")
             challenge = await db.fetchrow(
                 """SELECT challenge_id FROM challenges WHERE attempt_id=$1 AND purpose=$2
@@ -579,51 +778,54 @@ async def verify(request: Request) -> dict:
                 current["purpose"], current["subject"], current["security_version"], attempt, current["csr_sha256"],
                 contact_hash=current["contact_hash"],
             )
-            if await tx.consume(challenge["challenge_id"], scope, code=proof["code"]) is None:
-                raise IdentityError("invalid_proof")
-            if current["purpose"] == "register":
-                target = "ready"
-            elif await _has_mfa(store, current["subject"]):
-                target = "factor"
+            if await tx.consume(challenge["challenge_id"], scope, code=proof.code) is None:
+                failed = True
             else:
-                target = "ready"
-            await tx.advance(attempt, current["csr_sha256"], "contact", target)
+                if current["purpose"] == "register":
+                    target = "ready"
+                elif await _has_mfa(store, current["subject"]):
+                    target = "factor"
+                else:
+                    target = "ready"
+                await tx.advance(attempt, current["csr_sha256"], "contact", target)
         elif kind == "password":
-            if (
-                current["purpose"] != "add" or current["state"] != "password"
-                or not isinstance(proof.get("password"), str)
-            ):
+            if current["purpose"] != "add" or current["state"] != "password":
                 raise IdentityError("invalid_proof")
-            profile = await db.fetchrow(
-                "SELECT password_salt, password_hash FROM profiles WHERE subject=$1", current["subject"],
-            )
-            digest = password_hash(proof["password"], profile["password_salt"]) if profile else secrets.token_bytes(32)
-            if not profile or not hmac.compare_digest(digest, profile["password_hash"]):
-                raise IdentityError("invalid_proof")
-            target = "factor" if await _has_mfa(store, current["subject"]) else "ready"
-            await tx.advance(attempt, current["csr_sha256"], "password", target)
+            if password_hash_value is None or not hmac.compare_digest(password_digest, password_hash_value):
+                failed = True
+            else:
+                target = "factor" if await _has_mfa(store, current["subject"]) else "ready"
+                await tx.advance(attempt, current["csr_sha256"], "password", target)
         elif kind in {"totp", "passkey", "backup"}:
             if current["state"] != "factor":
                 raise IdentityError("invalid_proof")
+            expected = await _expected_webauthn(tx, attempt)
+            proof_data = proof.model_dump()
             if current["purpose"] == "recover":
-                await verify_recovery_factor(tx, attempt, current["csr_sha256"], proof, webauthn)
+                try:
+                    await verify_recovery_factor(
+                        tx, attempt, current["csr_sha256"], proof_data, webauthn,
+                        expected_webauthn_challenge=expected,
+                    )
+                except IdentityError:
+                    failed = True
             elif kind == "backup":
                 raise IdentityError("invalid_proof")
             else:
-                ok = await verify_enrolled_factor(db, store, current["subject"], proof, webauthn)
+                ok = await verify_enrolled_factor(
+                    db, store, current["subject"], proof_data, webauthn, expected_webauthn_challenge=expected,
+                )
                 if not ok:
-                    raise IdentityError("invalid_proof")
-                await tx.advance(attempt, current["csr_sha256"], "factor", "ready")
+                    failed = True
+                else:
+                    await tx.advance(attempt, current["csr_sha256"], "factor", "ready")
         elif kind == "setup":
-            method = proof.get("method")
-            if method not in {"totp", "passkey"}:
-                raise HTTPException(422, "invalid_request")
             label = "user"
             encrypted = await db.fetchval("SELECT login_ciphertext FROM profiles WHERE subject=$1", current["subject"])
             if encrypted:
                 label = store.unseal(encrypted, b"login:" + current["subject"].bytes)["login"]
             setup = await start_recovery_replacement_setup(
-                tx, attempt, current["csr_sha256"], method, webauthn, label,
+                tx, attempt, current["csr_sha256"], proof.method, webauthn, label,
             )
             data = {
                 "setup_id": str(setup["setup_id"]),
@@ -635,50 +837,47 @@ async def verify(request: Request) -> dict:
             if "options" in setup:
                 data["options"] = setup["options"]
         elif kind == "activate":
-            setup_id = UUID(str(proof.get("setup_id")))
+            if (proof.code is None) == (proof.credential is None):
+                raise HTTPException(422, "invalid_request")
             activated = await activate_recovery_replacement_setup(
-                tx, attempt, current["csr_sha256"], setup_id,
-                code=proof.get("code"), credential=proof.get("credential"), webauthn=webauthn,
+                tx, attempt, current["csr_sha256"], UUID(proof.setup_id),
+                code=proof.code, credential=proof.credential, webauthn=webauthn,
             )
             if activated is None:
-                raise IdentityError("invalid_proof")
-            data = {
-                "set_id": str(activated["set_id"]),
-                "codes": activated["codes"],
-                "verify_number": activated["verify_number"],
-                "expires_at": format_rfc3339(activated["expires_at"]),
-            }
+                failed = True
+            else:
+                data = {
+                    "set_id": str(activated["set_id"]),
+                    "codes": activated["codes"],
+                    "verify_number": activated["verify_number"],
+                    "expires_at": format_rfc3339(activated["expires_at"]),
+                }
         elif kind == "confirm":
             ok = await confirm_recovery_backup_set(
-                tx, attempt, current["csr_sha256"], UUID(str(proof.get("set_id"))),
-                int(proof.get("number")), str(proof.get("code")),
+                tx, attempt, current["csr_sha256"], UUID(proof.set_id), proof.number, proof.code,
             )
             if not ok:
-                raise IdentityError("invalid_proof")
+                failed = True
         elif kind == "restart_setup":
             await restart_recovery_setup(tx, attempt, current["csr_sha256"])
         else:
             raise HTTPException(422, "invalid_request")
-        updated = await db.fetchrow(
-            "SELECT state,expires_at,subject,purpose FROM enrollments WHERE attempt_id=$1", attempt,
-        )
-        if updated["state"] == "factor":
-            if updated["purpose"] == "recover":
-                methods, options, _challenge = await build_recovery_factor_options(
-                    db, store, updated["subject"], webauthn,
-                )
-            else:
-                methods, options, _challenge = await active_factor_methods(
-                    db, store, updated["subject"], webauthn,
-                )
-            data = {"methods": methods}
-            if options is not None:
-                data["options"] = options
-        elif updated["state"] == "ready":
-            data = {"devices": await _devices(store, updated["subject"])} if updated["subject"] else {}
-        body = _response(attempt, updated["state"], expires_at=updated["expires_at"], data=data)
-        secret = kind in {"setup", "activate"}
-        await tx.finish_request(UUID(request_id), request_hash, None if secret else {"status": 200, "body": body})
+        if not failed:
+            updated = await db.fetchrow(
+                "SELECT * FROM enrollments WHERE attempt_id=$1", attempt,
+            )
+            if updated["state"] == "factor":
+                methods, options = await _store_factor_challenge(tx, updated, webauthn)
+                data = {"methods": methods}
+                if options is not None:
+                    data["options"] = options
+            elif updated["state"] == "ready":
+                data = {"devices": await _devices(store, updated["subject"])} if updated["subject"] else {}
+            body = _response(attempt, updated["state"], expires_at=updated["expires_at"], data=data)
+            secret = kind in {"setup", "activate"}
+            await tx.finish_request(UUID(request_id), request_hash, None if secret else {"status": 200, "body": body})
+    if failed:
+        raise IdentityError("invalid_proof")
     return body
 
 
@@ -697,44 +896,51 @@ async def complete(request: Request) -> JSONResponse:
         key, "/enroll/v1/complete", request_id, request.state.raw_body, request.headers["x-device-proof"],
     )
     request_hash = request_digest("POST", "/enroll/v1/complete", request.state.raw_body, row["csr_sha256"])
+    await _throttle_attempt(request, attempt)
+    password_material = None
+    first_payload: dict[str, Any] | None = None
+    if details.mode == "first":
+        if (
+            details.consent is not True or details.consent_version != CONSENT_VERSION
+            or not details.new_password
+        ):
+            raise HTTPException(422, "invalid_request")
+        salt = secrets.token_bytes(16)
+        digest = await request.app.state.sessions.derive_password(details.new_password, salt)
+        first_payload = {
+            "subject": str(uuid4()),
+            "password_salt": salt.hex(),
+            "password_hash": digest.hex(),
+            "consent_version": details.consent_version,
+        }
+    elif details.mode == "recover":
+        if not details.new_password:
+            raise HTTPException(422, "invalid_request")
+        salt = secrets.token_bytes(16)
+        digest = await request.app.state.sessions.derive_password(details.new_password, salt)
+        password_material = (salt, digest)
+    elif details.mode == "replace" and not details.replace_device_id:
+        raise HTTPException(422, "invalid_request")
     async with store.pool.acquire() as db, db.transaction():
         tx = IdentityTransaction(store, db)
         cached = await tx.request(UUID(request_id), request_hash)
-        if cached is not None:
+        if cached is not None and int(cached["status"]) != 202:
             return JSONResponse(cached["body"], status_code=int(cached["status"]))
-        current = await tx.attempt(attempt, row["csr_sha256"])
+        current = await db.fetchrow("SELECT * FROM enrollments WHERE attempt_id=$1 FOR UPDATE", attempt)
+        if current and current["state"] in {"issuing", "bound"} and cached is not None:
+            pass
+        else:
+            current = await tx.attempt(attempt, row["csr_sha256"])
         if current["state"] == "issuing":
-            await tx.finish_request(
-                UUID(request_id), request_hash,
-                {"status": 202, "body": {"attempt_id": str(attempt), "state": "issuing"}},
-            )
+            if cached is None:
+                await tx.finish_request(
+                    UUID(request_id), request_hash,
+                    {"status": 202, "body": {"attempt_id": str(attempt), "state": "issuing"}},
+                )
         elif current["state"] != "ready":
             raise IdentityError("invalid admission")
         else:
-            payload: dict[str, Any] = {}
-            password_material = None
-            if details.mode == "first":
-                if (
-                    details.consent is not True or details.consent_version != CONSENT_VERSION
-                    or not details.new_password
-                ):
-                    raise HTTPException(422, "invalid_request")
-                salt = secrets.token_bytes(16)
-                digest = password_hash(details.new_password, salt)
-                payload = {
-                    "subject": str(uuid4()),
-                    "password_salt": salt.hex(),
-                    "password_hash": digest.hex(),
-                    "consent_version": details.consent_version,
-                }
-            elif details.mode == "recover":
-                if not details.new_password:
-                    raise HTTPException(422, "invalid_request")
-                salt = secrets.token_bytes(16)
-                digest = password_hash(details.new_password, salt)
-                password_material = (salt, digest)
-            elif details.mode == "replace" and not details.replace_device_id:
-                raise HTTPException(422, "invalid_request")
+            payload = first_payload or {}
             await tx.admit(
                 attempt, current["csr_sha256"], UUID(request_id), details.mode, payload,
                 UUID(details.replace_device_id) if details.replace_device_id else None,
@@ -744,17 +950,20 @@ async def complete(request: Request) -> JSONResponse:
                 UUID(request_id), request_hash,
                 {"status": 202, "body": {"attempt_id": str(attempt), "state": "issuing"}},
             )
-    status, body = await finish_issuance(request, attempt, request_id)
+    status, body = await finish_issuance(
+        request, attempt, request_id, reconcile_first=cached is not None,
+    )
     return JSONResponse(body, status_code=status)
 
 
-@router.post("/recover")
-async def recover(request: Request) -> dict:
+@router.post("/recover", response_model=None)
+async def recover(request: Request) -> dict | JSONResponse:
     """Возвращает безопасный статус, повторяет код или отменяет попытку до допуска."""
     details = _parse(request, RecoverRequest)
     attempt = UUID(details.attempt_id)
     request_id = _require_ids(request)
     store: UserStore = request.app.state.user_store
+    await _throttle_attempt(request, attempt)
     row = await _attempt_row(store, attempt)
     if not row:
         raise HTTPException(404, "not_found")
@@ -790,21 +999,39 @@ async def recover(request: Request) -> dict:
             await tx.finish_request(UUID(request_id), request_hash, {"status": 200, "body": body})
         return body
     if details.action == "resend":
-        if row["is_decoy"] or row["state"] != "contact" or not row["payload_ciphertext"]:
-            return _response(attempt, "contact", expires_at=row["expires_at"], data={})
-        payload = store.unseal(row["payload_ciphertext"], b"enrollment:" + attempt.bytes + row["csr_sha256"])
-        contact = payload.get("contact") or {}
+        if row["state"] != "contact" or not row["payload_ciphertext"]:
+            raise IdentityError("invalid_proof")
         async with store.pool.acquire() as db, db.transaction():
             tx = IdentityTransaction(store, db)
             cached = await tx.request(UUID(request_id), request_hash)
             if cached is not None:
-                return cached["body"]
-            scope = ProofScope(
-                row["purpose"], row["subject"], row["security_version"], attempt, row["csr_sha256"],
-                contact_hash=row["contact_hash"],
-            )
-            await enqueue_contact_challenge(tx, scope, contact["channel"], contact["value"])
-            updated = await db.fetchrow("SELECT expires_at, resend_at FROM enrollments WHERE attempt_id=$1", attempt)
+                return JSONResponse(cached["body"], status_code=int(cached["status"]))
+            if row["is_decoy"]:
+                updated = await db.fetchrow(
+                    """UPDATE enrollments SET resend_at=clock_timestamp()+interval '60 seconds'
+                       WHERE attempt_id=$1 AND state='contact'
+                         AND (resend_at IS NULL OR resend_at<=clock_timestamp())
+                       RETURNING expires_at, resend_at""",
+                    attempt,
+                )
+                if not updated:
+                    retry = await db.fetchval(
+                        """SELECT GREATEST(1, ceil(extract(epoch FROM resend_at-clock_timestamp()))::int)
+                           FROM enrollments WHERE attempt_id=$1""",
+                        attempt,
+                    )
+                    raise Throttled(int(retry or 60))
+            else:
+                payload = store.unseal(row["payload_ciphertext"], b"enrollment:" + attempt.bytes + row["csr_sha256"])
+                contact = payload.get("contact") or {}
+                scope = ProofScope(
+                    row["purpose"], row["subject"], row["security_version"], attempt, row["csr_sha256"],
+                    contact_hash=row["contact_hash"],
+                )
+                await enqueue_contact_challenge(tx, scope, contact["channel"], contact["value"])
+                updated = await db.fetchrow(
+                    "SELECT expires_at, resend_at FROM enrollments WHERE attempt_id=$1", attempt,
+                )
             body = _response(
                 attempt, "contact", expires_at=updated["expires_at"],
                 resend_at=updated["resend_at"], consent_version=None, start=True,
@@ -812,8 +1039,8 @@ async def recover(request: Request) -> dict:
             await tx.finish_request(UUID(request_id), request_hash, {"status": 202, "body": body})
         return JSONResponse(body, status_code=202)
     if row["state"] in {"issuing", "bound"}:
-        _status, body = await finish_issuance(request, attempt, request_id)
-        return body
+        status, body = await finish_issuance(request, attempt, request_id, reconcile_first=True)
+        return JSONResponse(body, status_code=status)
     data: dict[str, Any] = {}
     if row["state"] in {"setup", "backup_pending"}:
         pending = await store.pool.fetchrow(
@@ -839,5 +1066,8 @@ async def recover(request: Request) -> dict:
         data = {"methods": methods}
         if options is not None:
             data["options"] = options
-    state = row["state"] if not row["is_decoy"] else "contact"
+    if row["is_decoy"]:
+        state = "password" if row["purpose"] == "add" else "contact"
+    else:
+        state = row["state"]
     return _response(attempt, state, expires_at=row["expires_at"], data=data)

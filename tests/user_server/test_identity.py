@@ -65,6 +65,24 @@ def test_trusted_issuer_allowlist_accepts_platform_and_user_ca(
         )
 
 
+def test_extra_device_ca_must_be_ca(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Дополнительный издатель без BasicConstraints.ca и keyCertSign отклоняется."""
+    monkeypatch.setenv("ROOT_CA_PASSPHRASE", secrets.token_hex(20))
+    engine = RootCAEngine(tmp_path / "platform", key_size=2048)
+    root, _ = engine.initialize()
+    ca = tmp_path / "ca.crt"
+    ca.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+    now = datetime.now(UTC)
+    leaf = CertificateIssuer(engine).issue_user_device_certificate(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key(), now,
+    )
+    leaf_path = tmp_path / "leaf.crt"
+    leaf_path.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    settings = Settings(ca, secrets.token_hex(16), secrets.token_bytes(32), device_ca_file=leaf_path)
+    with pytest.raises(ValueError):
+        _ = settings.trusted_issuers
+
+
 def test_settings_require_real_material(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Отклоняет отсутствие ключа и шаблонный пароль при запуске."""
     monkeypatch.delenv("USER_STATE_KEY_FILE", raising=False)
