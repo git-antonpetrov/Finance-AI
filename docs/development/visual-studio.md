@@ -1,6 +1,6 @@
 # Проекты Visual Studio и внешние команды
 
-Открой [Finance-AI.slnx](../../Finance-AI.slnx) для всего репозитория или выбери один из [профилей](../../solutions/). В таблице C означает Admin.Client, S — Admin.Servers, D — DocumentProcessing, R — AgentRuntime, K — Connectors, P — Platform, U — Tools, T — Tests. Все строки входят в общее решение. Для файлов внутри нескольких каталогов действует самое точное совпадение пути из [реестра](../../solutions/coverage.csv). Например, файлы Java и сборка Office относятся к Workstation, хотя их путь начинается с scripts.
+Открой [Finance-AI.slnx](../../Finance-AI.slnx) для всего репозитория или выбери один из [профилей](../../solutions/). В таблице C означает Admin.Client, S — Admin.Servers, D — DocumentProcessing, R — AgentRuntime, K — Connectors, P — Platform, U — Tools, T — Tests, M — [UserClient](../../solutions/UserClient.slnx). Все строки входят в общее решение. Для файлов внутри нескольких каталогов действует самое точное совпадение пути из [реестра](../../solutions/coverage.csv). Например, файлы Java и сборка Office относятся к Workstation, хотя их путь начинается с scripts.
 
 ## Навигация в Solution Explorer
 
@@ -54,6 +54,7 @@ Visual Studio показывает имя файла без расширения
 | Shared Libraries | `Common` |
 | Shared Server Modules | `Admin.Shared` |
 | Solution Generator | `Solutions` |
+| User Delivery | `UserDelivery` |
 | User Edge | `UserEdge` |
 | User Server | `UserServer` |
 | Vector Worker | `Rag.Vectors` |
@@ -61,7 +62,7 @@ Visual Studio показывает имя файла без расширения
 
 ## Средства разработки
 
-- Для всех девяти решений нужны поддержка SLNX и средства разработки Python. Для общего решения, C и T нужны также классические приложения .NET, SDK с поддержкой .NET 10 и Windows Desktop Runtime 10. Конфигурация для сверки — Visual Studio Enterprise 2026 18.13.12514.329, Python Tools, .NET SDK 11.0.101 и Windows Desktop Runtime 10.0.16. Это конкретный набор компонентов, нижняя граница версий не измерялась.
+- Для всех десяти решений нужны поддержка SLNX и средства разработки Python. Для общего решения, C и T нужны также классические приложения .NET, SDK с поддержкой .NET 10 и Windows Desktop Runtime 10. Конфигурация для сверки — Visual Studio Enterprise 2026 18.13.12514.329, Python Tools, .NET SDK 11.0.101 и Windows Desktop Runtime 10.0.16. Это конкретный набор компонентов, нижняя граница версий не измерялась.
 - FinancialAdmin, FinancialAdmin.Smoke и FinancialAdmin.Tests — проекты C# у исходников. В обычной сборке участвуют проекты .NET, которые присутствуют в выбранном решении. Для отладки тестов выбери FinancialAdmin.Tests стартовым проектом и поставь точку останова в Program.Main. Для окна с настоящим IPC нужен собранный комплект, запуск отдельной оболочки из bin не подготавливает Python.
 - Python-файлы связаны с проектами из [solutions/python](../../solutions/python/). Для запусков и отладки выбери локальный интерпретатор соответствующего проекта. Для импорта src.* рабочий каталог и путь поиска должны указывать на корень репозитория. Используй отдельные окружения с requirements.txt соответствующего сервиса. Для pytest нужны корневые зависимости, pytest и [тестовые службы](../../tests/README.md). Профиль T подключает исходники, проект Python Tests доступен во всех профилях. При открытии проекта тесты не запускаются.
 - Для модулей с относительными импортами используй команду python -m из терминала, для отладки отдельного процесса — подключение отладчика Python. Ищи Dockerfile в разделе соответствующего сервиса. SQL, Java, XML, PowerShell, Bash, NSIS, спецификации, конфигурации и манифесты открываются для просмотра и правки в папках решения. Их исполнение, сборка и проверка выполняются внешними инструментами. Отладка этих форматов отдельными расширениями не входит в проверку.
@@ -106,20 +107,27 @@ Visual Studio показывает имя файла без расширения
 | `Runtime` | `src/agent_runtime/agents` | Python | R T | `.` | `python -m pytest tests/agent_runtime` | Supervisor, аналитика, цифровой рубль и знания. Задания, инструменты, llm, shared и storage проверяются через сценарии рантайма. |
 | `Runtime` | `src/agent_runtime/privacy` | Python | R T | `.` | `python -m pytest tests/privacy` | Обезличивание, контроль вывода и раскрытие. Проверка на учебных данных. |
 | `Runtime` | `src/agent_runtime/enclave` | Python, Gramine, JSON | R T | `.` | `python -m pytest tests/gramine` | build_manifest.py формирует манифест при сборке. agent-runtime запускает python -I -B /app/src/agent_runtime/enclave/bridge.py, мост вызывает gramine-direct runtime. Linux amd64, Unix-сокеты. Проверки Direct не подтверждают SGX. |
-| `Runtime` | `src/agent_runtime/storage/migrations` | PostgreSQL | R T | `.` | `python -m pytest tests/agent_runtime/test_runtime_postgres.py` | 001_initial.sql и 002_domains.sql выполняются в изолированной БД PostgreSQL. Проверяются журнал миграций и блокировки. |
+| `Runtime` | `src/agent_runtime/storage/migrations` | PostgreSQL | R T | `.` | `python -m pytest tests/agent_runtime/test_runtime_postgres.py` | 001_initial.sql, 002_domains.sql, 003_core.sql, 004_entitlements.sql и 005_dialog_history.sql выполняются в изолированной БД PostgreSQL. Проверяются журнал миграций и блокировки. |
 | `Connectors` | `src/connectors` | Python | K T | `.` | `python -m pytest tests/connectors` | Общий образ. Проверка доступности через python -m src.connectors.probe. Сокеты и параметры определяет Compose. |
 | `Connectors` | `src/connectors/api` | Python | K T | `.` | `python -m pytest tests/connectors` | connector-api, профиль connectors. python -m src.connectors.service при CONNECTOR_KIND=api. Драйверы и доступ задаются каталогом. |
 | `Connectors` | `src/connectors/browser` | Python | K T | `.` | `python -m pytest tests/connectors` | connector-browser, профиль connectors. Тот же модуль service, CONNECTOR_KIND=browser. Для браузера действует список разрешённых источников. |
 | `Connectors` | `src/connectors/mcp` | Python | K T | `.` | `python -m pytest tests/connectors` | connector-mcp, профиль connectors. Тот же модуль service, CONNECTOR_KIND=mcp. Нужны драйверы MCP. |
 | `Connectors` | `src/connectors/api/knowledge.py` | Python | K T | `.` | `python -m pytest tests/connectors` | rag-connector в профиле connectors вызывает python -m src.connectors.api.knowledge rag. tavily-driver в профиле web вызывает python -m src.connectors.api.knowledge tavily. Для второго требуется доступ к внешнему сервису. |
+| `FinanceAI` | `src/user_client` | C#, XAML | M T | `.` | `dotnet build src/user_client/FinanceAI.csproj -f net11.0-android` | Приложение .NET MAUI. Нужны SDK .NET 11, рабочая нагрузка MAUI и инструменты целевой платформы. |
+| `FinanceAI.Core` | `src/user_client/Core` | C# | M T | `.` | `dotnet build src/user_client/Core/FinanceAI.Core.csproj` | Общая библиотека клиента, .NET 11. |
+| `FinanceAI.Tests` | `tests/user_client` | C# | M T | `.` | `dotnet test tests/user_client/FinanceAI.Tests.csproj` | Тесты xUnit для .NET 11 без запуска приложения. |
+| `UserClient` | `src/user_client/.gitignore` | Git | M T | `.` | `git check-ignore src/user_client/bin/` | Исключения сборки приложения. |
+| `UserClient.Tests` | `tests/user_client/.gitignore` | Git | M T | `.` | `git check-ignore tests/user_client/bin/` | Исключения сборки тестов. |
+| `UserDelivery` | `src/user_delivery` | Python | R P T | `.` | `python -m pytest tests/user_delivery` | user-delivery принимает задания по delivery.sock. Проверки адаптеров без внешней отправки. |
 | `UserEdge` | `src/user_edge` | Python | R P T | `.` | `python -m pytest tests/user_server` | user-edge, профиль user. Uvicorn с src.user_edge.app:app на 8080. Нужны секрет Caddy и сокет user-server. |
 | `UserServer` | `src/user_server` | Python | R P T | `.` | `python -m pytest tests/user_server` | user-server, профиль user. Запускает main из src.user_server.app на Unix-сокете. Нужны Linux, PostgreSQL и [ключи оператора](../architecture/user-server.md#ключи-оператора). Проверкам базы нужен TEST_POSTGRES_DSN. |
-| `Common` | `src/common` | Python | C S D R K P U T | `.` | `python -m pytest tests/connectors` | Библиотеки llm и wire проверяются через клиент модели и протокол коннекторов. |
-| `Common` | `src/common/storage` | Python | C S D R K P U T | `.` | `python -m pytest tests/infra` | PostgreSQL и Redis, тесты настроек транспорта и фабрик. |
-| `Common` | `src/common/security` | Python | C S D R K P U T | `.` | `python -m pytest tests/security` | Общие проверки безопасности и журналирование из logging тестируются через служебные модули. |
+| `Common` | `src/common` | Python | C S D R K P U T M | `.` | `python -m pytest tests/connectors` | Библиотеки llm и wire проверяются через клиент модели и протокол коннекторов. |
+| `Common` | `src/common/storage` | Python | C S D R K P U T M | `.` | `python -m pytest tests/infra` | PostgreSQL и Redis, тесты настроек транспорта и фабрик. |
+| `Common` | `src/common/security` | Python | C S D R K P U T M | `.` | `python -m pytest tests/security` | Общие проверки безопасности и журналирование из logging тестируются через служебные модули. |
 | `Pki` | `src/pki` | Python | P U T | `.` | `python -m pytest tests/security` | В контейнере root-ca запускается python bootstrap_pki.py. Используются core и защищённые тома, выпуск на машине разработчика не нужен. |
 | `Pki` | `src/pki/issue_admin_device.py` | Python, SQLite | P U T | `.` | `python -m pytest tests/admin_server/test_admin_device_issuance.py` | Журнал выпуска во временном каталоге. Ручной выпуск удостоверения по запросу устройства. Требует изолированного CA и разрешения на выпуск. |
 | `Pki` | `src/pki/renew_admin_device.py` | Python, SQLite | P U T | `.` | `python -m pytest tests/admin_server/test_admin_device_renewal_signer.py` | Тестовый журнал продления. admin-device-renewal запускает python renew_admin_device.py с отдельными томами и Unix-сокетом, без сети. |
+| `Pki` | `src/pki/user_device_issuer.py` | Python | P U T | `.` | `python -m pytest tests/infra/test_user_device_issuer.py` | user-signer выпускает сертификаты устройств через signer.sock без доступа к сети. |
 | `Pki` | `src/pki/issue_user_device.py` | Python, SQLite | P U T | `.` | `python -m pytest tests/security/test_user_device.py` | Выпуск сертификата пользовательского устройства по одобренному CSR. Требует изолированного CA и разрешения на выпуск. |
 | `Infrastructure` | `src/infra` | Compose, конфигурации | P T | `.` | `python -m pytest tests/infra` | Общие тесты сетей, ролей и контейнеров. Службы управляются средствами внешнего окружения. |
 | `Infrastructure` | `src/infra/storage/postgres` | PostgreSQL, sh, JSON | P T | `.` | `python -m pytest tests/document_processing/test_document_registry.py` | document_registry.sql проверяется на тестовой PostgreSQL 15, user_server.sql — командой `python -m pytest tests/user_server/test_postgres.py`. postgres-wrapper.sh и init_app_roles.sh предназначены только для контейнера. pg_hba.conf задаёт доступ. pgadmin_servers.json используется pgadmin в профиле tools. |
@@ -143,25 +151,26 @@ Visual Studio показывает имя файла без расширения
 | `Tools` | `scripts/security/issue_admin_device_cert.sh` | Bash | P U T | `.` | `bash -n scripts/security/issue_admin_device_cert.sh` | Операторская обёртка выпуска удостоверения. Проверка только синтаксическая. |
 | `Tools` | `scripts/security/setup_2fa.py` | Python | P U T | `.` | `python -m compileall -q -x '[/\\]build[/\\]' scripts tests src` | Регистрация второго фактора. Не запускать в обычной сборке, результат содержит чувствительные данные. |
 | `Solutions` | `scripts/check_solutions.py` | Python | U T | `.` | `python scripts/check_solutions.py` | Стандартная библиотека Python и Git. Отдельная запись файлов по явной команде с --write. |
-| `Tests` | `tests` | Python | C S D R K P U T | `.` | `python -m pytest` | Все собираемые pytest проверки. Общие настройки в pytest.ini и tests/conftest.py. Для интеграционных сценариев нужны тестовая БД и зависимости проекта. |
-| `Tests` | `tests/helpers` | Python | C S D R K P U T | `.` | `python -m pytest tests/agent_runtime` | Фикстуры PostgreSQL, Redis, сертификатов, документов и моделей. core_vertex.py используется для сценариев ядра, не подключать рабочие учётные данные. |
-| `Tests` | `tests/benchmarks` | Python | C S D R K P U T | `.` | `python -m compileall -q -x '[/\\]build[/\\]' scripts tests src` | benchmark_privacy.py запускается отдельно на подготовленном наборе. Компиляция не измеряет производительность. |
-| `Tests` | `tests/smoke` | Python | C S D R K P U T | `.` | `python -m compileall -q -x '[/\\]build[/\\]' scripts tests src` | Группа отдельных программ, требования перечислены ниже. Компиляция не запускает контейнеры. |
-| `Containers` | `docker-compose.yml` | Dockerfile, Compose, YAML | C S D R K P U T | `.` | `python -m pytest tests/infra/test_docker_compose_config.py` | Определения сборки и запуска сервисов. Проверка файла без запуска контейнеров. Отдельные профили connectors, web, user и tools. |
+| `Tests` | `tests` | Python | C S D R K P U T M | `.` | `python -m pytest` | Все собираемые pytest проверки. Общие настройки в pytest.ini и tests/conftest.py. Для интеграционных сценариев нужны тестовая БД и зависимости проекта. |
+| `Tests` | `tests/helpers` | Python | C S D R K P U T M | `.` | `python -m pytest tests/agent_runtime` | Фикстуры PostgreSQL, Redis, сертификатов, документов и моделей. core_vertex.py используется для сценариев ядра, не подключать рабочие учётные данные. |
+| `Tests` | `tests/benchmarks` | Python | C S D R K P U T M | `.` | `python -m compileall -q -x '[/\\]build[/\\]' scripts tests src` | benchmark_privacy.py запускается отдельно на подготовленном наборе. Компиляция не измеряет производительность. |
+| `Tests` | `tests/smoke` | Python | C S D R K P U T M | `.` | `python -m compileall -q -x '[/\\]build[/\\]' scripts tests src` | Группа отдельных программ, требования перечислены ниже. Компиляция не запускает контейнеры. |
+| `Containers` | `docker-compose.yml` | Dockerfile, Compose, YAML | C S D R K P U T M | `.` | `python -m pytest tests/infra/test_docker_compose_config.py` | Определения сборки и запуска сервисов. Проверка файла без запуска контейнеров. Отдельные профили connectors, web, user и tools. |
 | `Automation` | `.github` | YAML | P U T | `.` | `python scripts/check_solutions.py` | Наличие файлов CI, CD и Dependabot в решениях. Содержимое workflow исполняет GitHub Actions. Локальная проверка состава не запускает выпуск. |
 | `Admin.Package` | `src/admin/__init__.py` | Python | C S D U T | `.` | `python -m pytest tests/admin_client` | Маркер пакета src.admin в папке решения. Импорт проверяется через тесты клиента. |
-| `Tests` | `tests/admin_client` | Python | C S D R K P U T | `.` | `python -m pytest tests/admin_client` | Локальное API, профиль и IPC клиента. Используются общие фикстуры pytest. |
-| `Tests` | `tests/admin_server` | Python | C S D R K P U T | `.` | `python -m pytest tests/admin_server` | Серверные маршруты, доступ и регистрация. Используются общие фикстуры pytest. |
-| `Tests` | `tests/agent_runtime` | Python | C S D R K P U T | `.` | `python -m pytest tests/agent_runtime` | Доменные контракты и задания. Используются общие фикстуры pytest. |
-| `Tests` | `tests/connectors` | Python | C S D R K P U T | `.` | `python -m pytest tests/connectors` | Драйверы, каталоги и транспорт. Используются общие фикстуры pytest. |
-| `Tests` | `tests/document_processing` | Python | C S D R K P U T | `.` | `python -m pytest tests/document_processing` | Обработка, документы и модели. Используются общие фикстуры pytest. |
-| `Tests` | `tests/e2e` | Python | C S D R K P U T | `.` | `python -m pytest tests/e2e` | Сквозные уровни tier1–tier3 на тестовых данных. Используются общие фикстуры pytest. |
-| `Tests` | `tests/gramine` | Python | C S D R K P U T | `.` | `python -m pytest tests/gramine` | Gramine Direct и мосты в Linux. Используются общие фикстуры pytest. |
-| `Tests` | `tests/infra` | Python | C S D R K P U T | `.` | `python -m pytest tests/infra` | Проверки инфраструктуры и целостности решений, включая test_solutions.py. Используются общие фикстуры pytest. |
-| `Tests` | `tests/privacy` | Python | C S D R K P U T | `.` | `python -m pytest tests/privacy` | Обезличивание и восстановление данных. Используются общие фикстуры pytest. |
-| `Tests` | `tests/rag` | Python | C S D R K P U T | `.` | `python -m pytest tests/rag` | Поиск и правовые редакции. Используются общие фикстуры pytest. |
-| `Tests` | `tests/security` | Python | C S D R K P U T | `.` | `python -m pytest tests/security` | Сертификаты, подписи и аудит на учебных данных. Используются общие фикстуры pytest. |
-| `Tests` | `tests/user_server` | Python | C S D R K P U T | `.` | `python -m pytest tests/user_server` | Мобильный API, сессии, полномочия и доказательства. Используются общие фикстуры pytest. |
+| `Tests` | `tests/admin_client` | Python | C S D R K P U T M | `.` | `python -m pytest tests/admin_client` | Локальное API, профиль и IPC клиента. Используются общие фикстуры pytest. |
+| `Tests` | `tests/admin_server` | Python | C S D R K P U T M | `.` | `python -m pytest tests/admin_server` | Серверные маршруты, доступ и регистрация. Используются общие фикстуры pytest. |
+| `Tests` | `tests/agent_runtime` | Python | C S D R K P U T M | `.` | `python -m pytest tests/agent_runtime` | Доменные контракты и задания. Используются общие фикстуры pytest. |
+| `Tests` | `tests/connectors` | Python | C S D R K P U T M | `.` | `python -m pytest tests/connectors` | Драйверы, каталоги и транспорт. Используются общие фикстуры pytest. |
+| `Tests` | `tests/document_processing` | Python | C S D R K P U T M | `.` | `python -m pytest tests/document_processing` | Обработка, документы и модели. Используются общие фикстуры pytest. |
+| `Tests` | `tests/e2e` | Python | C S D R K P U T M | `.` | `python -m pytest tests/e2e` | Сквозные уровни tier1–tier3 на тестовых данных. Используются общие фикстуры pytest. |
+| `Tests` | `tests/gramine` | Python | C S D R K P U T M | `.` | `python -m pytest tests/gramine` | Gramine Direct и мосты в Linux. Используются общие фикстуры pytest. |
+| `Tests` | `tests/infra` | Python | C S D R K P U T M | `.` | `python -m pytest tests/infra` | Проверки инфраструктуры и целостности решений, включая test_solutions.py. Используются общие фикстуры pytest. |
+| `Tests` | `tests/privacy` | Python | C S D R K P U T M | `.` | `python -m pytest tests/privacy` | Обезличивание и восстановление данных. Используются общие фикстуры pytest. |
+| `Tests` | `tests/rag` | Python | C S D R K P U T M | `.` | `python -m pytest tests/rag` | Поиск и правовые редакции. Используются общие фикстуры pytest. |
+| `Tests` | `tests/security` | Python | C S D R K P U T M | `.` | `python -m pytest tests/security` | Сертификаты, подписи и аудит на учебных данных. Используются общие фикстуры pytest. |
+| `Tests` | `tests/user_delivery` | Python | C S D R K P U T M | `.` | `python -m pytest tests/user_delivery` | Ответы провайдеров email и SMS. |
+| `Tests` | `tests/user_server` | Python | C S D R K P U T M | `.` | `python -m pytest tests/user_server` | Мобильный API, сессии, полномочия и доказательства. Используются общие фикстуры pytest. |
 
 ## Дополнительные сценарии
 

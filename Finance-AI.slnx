@@ -214,6 +214,7 @@
     <File Path=".github/workflows/cd.yml" />
     <File Path=".github/workflows/ci.yml" />
     <File Path=".github/workflows/client-platforms.yml" />
+    <File Path=".github/workflows/sign-clients.yml" />
   </Folder>
   <Folder Name="/Automation/GitHub/">
     <File Path=".github/dependabot.yml" />
@@ -511,6 +512,7 @@
     <File Path="src/agent_runtime/storage/migrations/002_domains.sql" />
     <File Path="src/agent_runtime/storage/migrations/003_core.sql" />
     <File Path="src/agent_runtime/storage/migrations/004_entitlements.sql" />
+    <File Path="src/agent_runtime/storage/migrations/005_dialog_history.sql" />
   </Folder>
   <Folder Name="/Source Code/Common/">
     <Project Path="solutions/python/Shared Libraries.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="60cd0ace-7519-5d2e-ae32-c711e084e5d0">
@@ -564,6 +566,21 @@
       <Build Project="false" />
     </Project>
   </Folder>
+  <Folder Name="/Source Code/User Client/">
+    <File Path="src/user_client/.gitignore" />
+    <Project Path="src/user_client/FinanceAI.csproj" />
+  </Folder>
+  <Folder Name="/Source Code/User Client/Core/">
+    <Project Path="src/user_client/Core/FinanceAI.Core.csproj" />
+  </Folder>
+  <Folder Name="/Source Code/User Delivery/">
+    <File Path="src/user_delivery/Dockerfile" />
+    <File Path="src/user_delivery/Dockerfile.dockerignore" />
+    <File Path="src/user_delivery/requirements.txt" />
+    <Project Path="solutions/python/User Delivery.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="36da8a59-10b9-545d-9676-701cceb50dbc">
+      <Build Project="false" />
+    </Project>
+  </Folder>
   <Folder Name="/Source Code/User Edge/">
     <File Path="src/user_edge/Dockerfile" />
     <File Path="src/user_edge/Dockerfile.dockerignore" />
@@ -592,5 +609,9 @@
   </Folder>
   <Folder Name="/Tests/Desktop/">
     <Project Path="tests/desktop/FinancialAdmin.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/User Client/">
+    <File Path="tests/user_client/.gitignore" />
+    <Project Path="tests/user_client/FinanceAI.Tests.csproj" />
   </Folder>
 </Solution>

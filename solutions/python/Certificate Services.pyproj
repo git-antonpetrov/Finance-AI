@@ -46,6 +46,9 @@
     <Compile Include="..\..\src\pki\renew_admin_device.py">
       <Link>renew_admin_device.py</Link>
     </Compile>
+    <Compile Include="..\..\src\pki\user_device_issuer.py">
+      <Link>user_device_issuer.py</Link>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Core\" />

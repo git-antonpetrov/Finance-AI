@@ -4,6 +4,7 @@
     <File Path="../.github/workflows/cd.yml" />
     <File Path="../.github/workflows/ci.yml" />
     <File Path="../.github/workflows/client-platforms.yml" />
+    <File Path="../.github/workflows/sign-clients.yml" />
   </Folder>
   <Folder Name="/Automation/GitHub/">
     <File Path="../.github/dependabot.yml" />
@@ -223,6 +224,14 @@
     <File Path="../src/pki/Dockerfile" />
     <File Path="../src/pki/requirements.txt" />
     <Project Path="python/Certificate Services.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="05b4cdb3-0d80-5da1-a167-eab8db684c55">
+      <Build Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Source Code/User Delivery/">
+    <File Path="../src/user_delivery/Dockerfile" />
+    <File Path="../src/user_delivery/Dockerfile.dockerignore" />
+    <File Path="../src/user_delivery/requirements.txt" />
+    <Project Path="python/User Delivery.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="36da8a59-10b9-545d-9676-701cceb50dbc">
       <Build Project="false" />
     </Project>
   </Folder>

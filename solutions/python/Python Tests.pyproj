@@ -199,6 +199,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_closed_loop.py">
       <Link>Agent Runtime\test_closed_loop.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_dialog_history.py">
+      <Link>Agent Runtime\test_dialog_history.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_digital_contract_authoring.py">
       <Link>Agent Runtime\test_digital_contract_authoring.py</Link>
     </Compile>
@@ -433,6 +436,9 @@
     <Compile Include="..\..\tests\infra\test_caddy_config.py">
       <Link>Infrastructure\test_caddy_config.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\infra\test_client_signing.py">
+      <Link>Infrastructure\test_client_signing.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\infra\test_coordination.py">
       <Link>Infrastructure\test_coordination.py</Link>
     </Compile>
@@ -468,6 +474,12 @@
     </Compile>
     <Compile Include="..\..\tests\infra\test_solutions.py">
       <Link>Infrastructure\test_solutions.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\infra\test_user_client_ci.py">
+      <Link>Infrastructure\test_user_client_ci.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\infra\test_user_device_issuer.py">
+      <Link>Infrastructure\test_user_device_issuer.py</Link>
     </Compile>
     <Compile Include="..\..\tests\privacy\test_agent_runtime_privacy.py">
       <Link>Privacy\test_agent_runtime_privacy.py</Link>
@@ -613,14 +625,29 @@
     <Compile Include="..\..\tests\smoke\smoke_workstation.py">
       <Link>Smoke\smoke_workstation.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\user_delivery\test_providers.py">
+      <Link>User Delivery\test_providers.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_account.py">
+      <Link>User Server\test_account.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\user_server\test_delegation.py">
       <Link>User Server\test_delegation.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_delivery.py">
+      <Link>User Server\test_delivery.py</Link>
     </Compile>
     <Compile Include="..\..\tests\user_server\test_edge.py">
       <Link>User Server\test_edge.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\user_server\test_enrollment.py">
+      <Link>User Server\test_enrollment.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\user_server\test_events.py">
       <Link>User Server\test_events.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_factors.py">
+      <Link>User Server\test_factors.py</Link>
     </Compile>
     <Compile Include="..\..\tests\user_server\test_identity.py">
       <Link>User Server\test_identity.py</Link>
@@ -630,6 +657,9 @@
     </Compile>
     <Compile Include="..\..\tests\user_server\test_postgres.py">
       <Link>User Server\test_postgres.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_recovery.py">
+      <Link>User Server\test_recovery.py</Link>
     </Compile>
     <Compile Include="..\..\tests\user_server\test_runtime_client.py">
       <Link>User Server\test_runtime_client.py</Link>
@@ -660,6 +690,7 @@
     <Folder Include="RAG\" />
     <Folder Include="Security\" />
     <Folder Include="Smoke\" />
+    <Folder Include="User Delivery\" />
     <Folder Include="User Server\" />
   </ItemGroup>
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
