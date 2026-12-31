@@ -14,7 +14,7 @@ import asyncpg
 from .factors import WebAuthnConfig, active_factor_methods, format_rfc3339, verify_enrolled_factor
 from .identity import IdentityError, login_identifier
 from .settings import Settings
-from .storage import IdentityTransaction, ProofScope, UserStore, lock_device
+from .storage import IdentityTransaction, ProofScope, UserStore, fail_locked_challenge, lock_device
 
 
 class RegistrationConflict(Exception):
@@ -305,6 +305,7 @@ class SessionService:
                 expected_webauthn_challenge=details.get("webauthn_challenge"),
             )
             if not ok:
+                await fail_locked_challenge(db, challenge_id)
                 failed_challenge = True
             else:
                 scope = ProofScope("session", subject, version, fingerprint=fingerprint)
@@ -313,7 +314,7 @@ class SessionService:
                 await tx.finish_request(request_id, request_hash, None)
                 return tokens
         if failed_challenge:
-            await self.store.record_challenge_failure(challenge_id)
+            raise IdentityError("invalid_proof")
         raise IdentityError("invalid_proof")
 
     async def rotate(self, fingerprint: bytes, refresh: str) -> dict[str, str]:

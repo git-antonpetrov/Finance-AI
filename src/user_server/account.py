@@ -22,9 +22,17 @@ from .factors import (
     verify_totp_code,
 )
 from .identity import IdentityError
-from .recovery import enqueue_contact_challenge, verify_contact_challenge
+from .recovery import CONTACT_RESEND_INTERVAL, enqueue_contact_challenge, verify_contact_challenge
 from .sessions import SessionContext, SessionExpired, SessionService, _map_receipt_error
-from .storage import IdentityTransaction, ProofScope, UserStore, lock_device, lock_owner
+from .storage import (
+    IdentityTransaction,
+    ProofScope,
+    Throttled,
+    UserStore,
+    fail_locked_challenge,
+    lock_device,
+    lock_owner,
+)
 
 GRANT_ACTIONS = frozenset(
     {
@@ -82,6 +90,26 @@ class AccountService:
         if extra:
             buckets.update(extra)
         await self.store.throttle(buckets, ACCOUNT_THROTTLE_LIMIT, ACCOUNT_THROTTLE_WINDOW)
+
+    async def _enforce_contact_resend(self, db: asyncpg.Connection, subject: UUID, channel: str) -> None:
+        """Запрещает повторную отправку кода того же канала раньше чем через 60 секунд."""
+        rows = await db.fetch(
+            """SELECT challenge_id, payload_ciphertext, created_at FROM challenges
+               WHERE subject=$1 AND purpose='contact'
+                 AND created_at > clock_timestamp() - $2::interval
+               ORDER BY created_at DESC""",
+            subject,
+            CONTACT_RESEND_INTERVAL,
+        )
+        now = await db.fetchval("SELECT clock_timestamp()")
+        for row in rows:
+            if row["payload_ciphertext"] is None:
+                continue
+            details = self.store.unseal(row["payload_ciphertext"], b"challenge:" + row["challenge_id"].bytes)
+            if details.get("channel") != channel:
+                continue
+            retry = int((row["created_at"] + CONTACT_RESEND_INTERVAL - now).total_seconds())
+            raise Throttled(max(1, retry))
 
     async def _begin(
         self,
@@ -279,6 +307,7 @@ class AccountService:
                 expected_webauthn_challenge=details.get("webauthn_challenge"),
             )
             if not ok:
+                await fail_locked_challenge(db, challenge_id)
                 failed_challenge = True
             else:
                 await tx.consume(challenge_id, owner_scope(ctx, "reauth", action=challenge["action"]), verified=True)
@@ -286,7 +315,7 @@ class AccountService:
                 await tx.finish_request(request_id, request_hash, {"status": 200, "body": body})
                 return body
         if failed_challenge:
-            await self.store.record_challenge_failure(challenge_id)
+            raise IdentityError("invalid_proof")
         raise IdentityError("invalid_proof")
 
     async def _consume_grant(self, tx: IdentityTransaction, ctx: SessionContext, grant_id: UUID, action: str) -> None:
@@ -359,6 +388,7 @@ class AccountService:
             if occupied is not None and occupied != ctx.subject:
                 raise StateConflict
             await self._consume_grant(tx, ctx, grant_id, "/account/contact/start")
+            await self._enforce_contact_resend(db, ctx.subject, channel)
             scope = owner_scope(ctx, "contact", contact_hash=contact_hash)
             challenge_id, expires_at, resend_at = await enqueue_contact_challenge(tx, scope, channel, normalized)
             body = {
@@ -407,6 +437,12 @@ class AccountService:
                     await tx.verified_contact(ctx.subject, details["channel"], details["value"])
                 except asyncpg.UniqueViolationError as exc:
                     raise StateConflict from exc
+                await tx.invalidate(ctx.subject, ctx.security_version, ctx.access_hash)
+                await db.execute(
+                    """UPDATE challenges SET cancelled_at=clock_timestamp(), payload_ciphertext=NULL
+                       WHERE subject=$1 AND consumed_at IS NULL AND cancelled_at IS NULL""",
+                    ctx.subject,
+                )
                 body = {"verified": True}
                 await tx.finish_request(request_id, request_hash, {"status": 200, "body": body})
                 return body
@@ -507,6 +543,7 @@ class AccountService:
                     raise IdentityError("invalid_request")
                 matched = verify_totp_code(details["secret"], code)
                 if matched is None:
+                    await fail_locked_challenge(db, setup_id)
                     failed_challenge = True
                 else:
                     factor_payload = {"secret": details["secret"]}
@@ -517,6 +554,7 @@ class AccountService:
                 try:
                     registered = verify_passkey_registration(credential, details["webauthn_challenge"], self.webauthn)
                 except IdentityError:
+                    await fail_locked_challenge(db, setup_id)
                     failed_challenge = True
                 else:
                     factor_payload = {
@@ -567,7 +605,7 @@ class AccountService:
                 await tx.finish_request(request_id, request_hash, {"status": 200, "body": body})
                 return 200, body
         if failed_challenge:
-            await self.store.record_challenge_failure(setup_id)
+            raise IdentityError("invalid_proof")
         raise IdentityError("invalid_proof")
 
     async def remove_factor(
@@ -628,9 +666,24 @@ class AccountService:
             )
             if not has_factor:
                 raise StateConflict
+            await db.execute(
+                """UPDATE backup_sets b SET revoked_at=clock_timestamp()
+                   FROM challenges c
+                   WHERE c.challenge_id=b.set_id AND b.subject=$1
+                     AND b.activated_at IS NULL AND b.revoked_at IS NULL
+                     AND c.expires_at<=clock_timestamp()""",
+                ctx.subject,
+            )
+            await db.execute(
+                """UPDATE challenges SET cancelled_at=clock_timestamp(), payload_ciphertext=NULL
+                   WHERE subject=$1 AND purpose='backup' AND consumed_at IS NULL AND cancelled_at IS NULL
+                     AND expires_at<=clock_timestamp()""",
+                ctx.subject,
+            )
             pending = await db.fetchval(
-                """SELECT 1 FROM backup_sets WHERE subject=$1 AND activated_at IS NULL
-                   AND revoked_at IS NULL LIMIT 1""",
+                """SELECT 1 FROM backup_sets b JOIN challenges c ON c.challenge_id=b.set_id
+                   WHERE b.subject=$1 AND b.activated_at IS NULL AND b.revoked_at IS NULL
+                     AND c.expires_at>clock_timestamp() LIMIT 1""",
                 ctx.subject,
             )
             if pending:

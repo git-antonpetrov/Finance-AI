@@ -133,13 +133,39 @@ class UserStore:
             raise Throttled
 
     async def record_challenge_failure(self, challenge_id: UUID) -> None:
-        """Увеличивает счётчик неудачных проверок challenge в отдельной транзакции."""
+        """Блокирует challenge и учитывает отказ в отдельной транзакции."""
         async with self.pool.acquire() as db, db.transaction():
-            await db.execute(
-                """UPDATE challenges SET attempts=attempts+1
-                   WHERE challenge_id=$1 AND consumed_at IS NULL AND cancelled_at IS NULL AND attempts<5""",
-                challenge_id,
-            )
+            await db.fetchval("SELECT challenge_id FROM challenges WHERE challenge_id=$1 FOR UPDATE", challenge_id)
+            await fail_locked_challenge(db, challenge_id)
+
+
+async def fail_locked_challenge(db: asyncpg.Connection, challenge_id: UUID) -> int:
+    """Увеличивает attempts под уже взятой блокировкой и закрывает challenge после пятой ошибки.
+
+    Возвращает:
+        Актуальное число неудачных попыток, не больше 5.
+    """
+    attempts = await db.fetchval(
+        """UPDATE challenges SET attempts=attempts+1
+           WHERE challenge_id=$1 AND consumed_at IS NULL AND cancelled_at IS NULL AND attempts<5
+           RETURNING attempts""",
+        challenge_id,
+    )
+    if attempts is None:
+        current = await db.fetchval("SELECT attempts FROM challenges WHERE challenge_id=$1", challenge_id)
+        return int(current or 5)
+    if attempts >= 5:
+        await db.execute(
+            """UPDATE challenges SET cancelled_at=clock_timestamp(), payload_ciphertext=NULL
+               WHERE challenge_id=$1 AND consumed_at IS NULL AND cancelled_at IS NULL""",
+            challenge_id,
+        )
+        await db.execute(
+            """UPDATE delivery_outbox SET state='cancelled', payload_ciphertext=NULL
+               WHERE challenge_id=$1 AND state IN ('queued', 'pending', 'unknown')""",
+            challenge_id,
+        )
+    return int(attempts)
 
 
 async def lock_owner(db: asyncpg.Connection, subject: UUID) -> None:
@@ -470,7 +496,7 @@ class IdentityTransaction:
                 self.store.digest("proof", identifier.bytes + code.encode()),
             )
         if not verified:
-            await self.db.execute("UPDATE challenges SET attempts=attempts+1 WHERE challenge_id=$1", identifier)
+            await fail_locked_challenge(self.db, identifier)
             return None
         await self.db.execute(
             """UPDATE challenges SET consumed_at=clock_timestamp(),

@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import entitlements
 from .account import GRANT_ACTIONS
@@ -40,6 +40,13 @@ class Refresh(BaseModel):
 
 _UUID4 = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 _STRICT = ConfigDict(extra="forbid", strict=True)
+
+
+def _require_confirm_true(value: object) -> bool:
+    """Принимает только явное булево true без числовой подмены."""
+    if type(value) is not bool or value is not True:
+        raise ValueError("confirm must be true")
+    return True
 
 
 class EmptyBody(BaseModel):
@@ -153,7 +160,13 @@ class FactorRemove(BaseModel):
     model_config = _STRICT
     grant_id: str = Field(pattern=_UUID4)
     factor_id: str = Field(pattern=_UUID4)
-    confirm: Literal[True]
+    confirm: bool
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def _confirm_true(cls, value: object) -> bool:
+        """Отклоняет confirm, если это не булево true."""
+        return _require_confirm_true(value)
 
 
 class BackupRotate(BaseModel):
@@ -161,7 +174,13 @@ class BackupRotate(BaseModel):
 
     model_config = _STRICT
     grant_id: str = Field(pattern=_UUID4)
-    confirm: Literal[True]
+    confirm: bool
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def _confirm_true(cls, value: object) -> bool:
+        """Отклоняет confirm, если это не булево true."""
+        return _require_confirm_true(value)
 
 
 class BackupConfirm(BaseModel):
@@ -186,7 +205,13 @@ class DeviceRevoke(BaseModel):
     model_config = _STRICT
     grant_id: str = Field(pattern=_UUID4)
     device_id: str = Field(pattern=_UUID4)
-    confirm: Literal[True]
+    confirm: bool
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def _confirm_true(cls, value: object) -> bool:
+        """Отклоняет confirm, если это не булево true."""
+        return _require_confirm_true(value)
 
 
 def device_fingerprint(request: Request) -> bytes:
