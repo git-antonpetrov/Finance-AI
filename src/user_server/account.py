@@ -27,7 +27,6 @@ from .sessions import SessionContext, SessionExpired, SessionService, _map_recei
 from .storage import (
     IdentityTransaction,
     ProofScope,
-    Throttled,
     UserStore,
     fail_locked_challenge,
     lock_device,
@@ -91,25 +90,13 @@ class AccountService:
             buckets.update(extra)
         await self.store.throttle(buckets, ACCOUNT_THROTTLE_LIMIT, ACCOUNT_THROTTLE_WINDOW)
 
-    async def _enforce_contact_resend(self, db: asyncpg.Connection, subject: UUID, channel: str) -> None:
-        """Запрещает повторную отправку кода того же канала раньше чем через 60 секунд."""
-        rows = await db.fetch(
-            """SELECT challenge_id, payload_ciphertext, created_at FROM challenges
-               WHERE subject=$1 AND purpose='contact'
-                 AND created_at > clock_timestamp() - $2::interval
-               ORDER BY created_at DESC""",
-            subject,
+    async def _enforce_contact_resend(self, subject: UUID, channel: str) -> None:
+        """Держит 60-секундный кулдаун повторной отправки канала независимо от payload challenge."""
+        await self.store.throttle(
+            {"contact_resend": f"{subject}:{channel}".encode()},
+            1,
             CONTACT_RESEND_INTERVAL,
         )
-        now = await db.fetchval("SELECT clock_timestamp()")
-        for row in rows:
-            if row["payload_ciphertext"] is None:
-                continue
-            details = self.store.unseal(row["payload_ciphertext"], b"challenge:" + row["challenge_id"].bytes)
-            if details.get("channel") != channel:
-                continue
-            retry = int((row["created_at"] + CONTACT_RESEND_INTERVAL - now).total_seconds())
-            raise Throttled(max(1, retry))
 
     async def _begin(
         self,
@@ -388,7 +375,7 @@ class AccountService:
             if occupied is not None and occupied != ctx.subject:
                 raise StateConflict
             await self._consume_grant(tx, ctx, grant_id, "/account/contact/start")
-            await self._enforce_contact_resend(db, ctx.subject, channel)
+            await self._enforce_contact_resend(ctx.subject, channel)
             scope = owner_scope(ctx, "contact", contact_hash=contact_hash)
             challenge_id, expires_at, resend_at = await enqueue_contact_challenge(tx, scope, channel, normalized)
             body = {

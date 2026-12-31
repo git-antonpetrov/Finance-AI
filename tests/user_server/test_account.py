@@ -455,6 +455,70 @@ def test_contact_resend_cooldown_returns_429(service: tuple) -> None:
     assert int(second.headers["retry-after"]) >= 1
 
 
+def _contact_code(client, store) -> str:
+    """Достаёт одноразовый код из зашифрованного outbox, не проверяя HTTP-ответ."""
+    row = client.portal.call(
+        store.pool.fetchrow,
+        "SELECT delivery_id, challenge_id, payload_ciphertext FROM delivery_outbox WHERE payload_ciphertext IS NOT NULL",
+    )
+    payload = store.unseal(row["payload_ciphertext"], b"delivery:" + row["delivery_id"].bytes + row["challenge_id"].bytes)
+    return payload["code"]
+
+
+def test_contact_resend_cooldown_survives_cancel_and_verify(service: tuple) -> None:
+    """После cancel или verify повторный start того же канала в пределах 60 секунд остаётся 429."""
+    client, store, ((headers, fingerprint), _) = service
+    password = secrets.token_hex(20)
+    tokens = _register(client, store, headers, fingerprint, "owner-cooldown", password)
+    auth = _auth(headers, tokens)
+    grant_id = _grant(client, auth, password, "/account/contact/start")
+    started = client.post(
+        "/user/v1/account/contact/start",
+        headers={**auth, **_rid()},
+        json={"grant_id": grant_id, "contact": {"channel": "email", "value": "cancel@example.org"}},
+    )
+    assert started.status_code == 202
+    cancelled = client.post(
+        "/user/v1/account/cancel",
+        headers={**auth, **_rid()},
+        json={"pending_id": started.json()["challenge_id"]},
+    )
+    assert cancelled.status_code == 200
+    grant_id = _grant(client, auth, password, "/account/contact/start")
+    after_cancel = client.post(
+        "/user/v1/account/contact/start",
+        headers={**auth, **_rid()},
+        json={"grant_id": grant_id, "contact": {"channel": "email", "value": "again@example.org"}},
+    )
+    assert after_cancel.status_code == 429 and after_cancel.json()["detail"] == "rate_limited"
+    assert int(after_cancel.headers["retry-after"]) >= 1
+
+    other_headers, other_fp = service[2][1]
+    tokens = _register(client, store, other_headers, other_fp, "owner-verify-cd", password)
+    auth = _auth(other_headers, tokens)
+    grant_id = _grant(client, auth, password, "/account/contact/start")
+    started = client.post(
+        "/user/v1/account/contact/start",
+        headers={**auth, **_rid()},
+        json={"grant_id": grant_id, "contact": {"channel": "sms", "value": "+79991234567"}},
+    )
+    assert started.status_code == 202
+    verified = client.post(
+        "/user/v1/account/contact/verify",
+        headers={**auth, **_rid()},
+        json={"challenge_id": started.json()["challenge_id"], "code": _contact_code(client, store)},
+    )
+    assert verified.status_code == 200
+    grant_id = _grant(client, auth, password, "/account/contact/start")
+    after_verify = client.post(
+        "/user/v1/account/contact/start",
+        headers={**auth, **_rid()},
+        json={"grant_id": grant_id, "contact": {"channel": "sms", "value": "+79997654321"}},
+    )
+    assert after_verify.status_code == 429 and after_verify.json()["detail"] == "rate_limited"
+    assert int(after_verify.headers["retry-after"]) >= 1
+
+
 def test_confirm_numeric_one_is_rejected(service: tuple) -> None:
     """Отвергает confirm: 1 как нарушение строгого булева подтверждения."""
     client, store, ((headers, fingerprint), _) = service
