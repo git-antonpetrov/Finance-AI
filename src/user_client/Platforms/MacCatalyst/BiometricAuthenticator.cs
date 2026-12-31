@@ -20,7 +20,7 @@ internal sealed class BiometricAuthenticator : IBiometricAuthenticator
         var (ok, error) = await context.EvaluatePolicyAsync(LAPolicy.DeviceOwnerAuthentication, reason);
         if (ok)
             return BiometricOutcome.Succeeded;
-        if (error?.Code is (long)LAStatus.UserCancel or (long)LAStatus.SystemCancel or (long)LAStatus.AppCancel)
+        if (error is not null && (long)error.Code is (long)LAStatus.UserCancel or (long)LAStatus.SystemCancel or (long)LAStatus.AppCancel)
             return BiometricOutcome.Cancelled;
         return BiometricOutcome.Failed;
     }
