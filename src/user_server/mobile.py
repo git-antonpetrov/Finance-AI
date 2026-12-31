@@ -2,6 +2,8 @@
 
 from base64 import b64decode
 import re
+import hashlib
+from cryptography.hazmat.primitives.serialization import Encoding
 from typing import Annotated, Any, Literal, TypeVar
 from uuid import UUID
 
@@ -12,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from . import entitlements
 from .account import GRANT_ACTIONS
 from .identity import IdentityError, verify_device_certificate
+from .enrollment import decode_csr, verify_device_proof
+from .storage import IdentityTransaction
 from .runtime_client import RuntimeProtocolError, validate_request_id
 from .sessions import SessionContext, request_digest, token_hash
 
@@ -214,6 +218,21 @@ class DeviceRevoke(BaseModel):
         return _require_confirm_true(value)
 
 
+class DeviceRenew(BaseModel):
+    """Принимает CSR для продления листа текущего устройства."""
+
+    model_config = _STRICT
+    attempt_id: str = Field(pattern=_UUID4)
+    csr: str = Field(min_length=1, max_length=32768)
+
+
+class DeviceStatus(BaseModel):
+    """Запрашивает состояние продления без повторной выдачи секрета."""
+
+    model_config = _STRICT
+    attempt_id: str = Field(pattern=_UUID4)
+
+
 def device_fingerprint(request: Request) -> bytes:
     """Проверяет один сертификат, переданный шлюзом через закрытый сокет."""
     values = request.headers.getlist("x-client-cert-der")
@@ -223,7 +242,9 @@ def device_fingerprint(request: Request) -> bytes:
         der = b64decode(values[0], validate=True)
     except ValueError as exc:
         raise IdentityError("invalid DER") from exc
-    return verify_device_certificate(der, request.app.state.root)
+    settings = getattr(request.app.state, "settings", None)
+    issuers = settings.trusted_issuers if settings is not None else (request.app.state.root,)
+    return verify_device_certificate(der, issuers)
 
 
 def bearer(request: Request) -> str:
@@ -567,3 +588,37 @@ async def devices_revoke(request: Request) -> dict[str, bool]:
         request_id,
         bound_request_hash(request, ctx.fingerprint, ctx.access_hash),
     )
+
+
+@router.post("/devices/renew", status_code=202)
+async def devices_renew(request: Request) -> dict:
+    """Резервирует authenticated renewal, сохраняя старый лист до успешного входа."""
+    details = _parse(request, DeviceRenew)
+    context = await current_context(request)
+    raw, _csr, key = decode_csr(details.csr)
+    proof = request.headers.get("x-device-proof", "")
+    request_id = request.headers.get("x-request-id", "")
+    verify_device_proof(key, "/user/v1/devices/renew", request_id, request.state.raw_body, proof)
+    attempt = UUID(details.attempt_id)
+    async with request.app.state.user_store.pool.acquire() as db, db.transaction():
+        tx = IdentityTransaction(request.app.state.user_store, db)
+        await tx.start(
+            attempt, "renew", b"", hashlib.sha256(raw).digest(),
+            hashlib.sha256(key.public_bytes(Encoding.DER)).digest(), {},
+            subject=context.subject, version=context.security_version, source=context.fingerprint,
+        )
+    return {"attempt_id": str(attempt), "state": "issuing"}
+
+
+@router.post("/devices/status")
+async def devices_status(request: Request) -> dict:
+    """Возвращает только безопасное состояние собственного продления."""
+    details = _parse(request, DeviceStatus)
+    context = await current_context(request)
+    row = await request.app.state.user_store.pool.fetchrow(
+        "SELECT state,expires_at FROM enrollments WHERE attempt_id=$1 AND subject=$2 AND purpose='renew'",
+        UUID(details.attempt_id), context.subject,
+    )
+    if not row:
+        raise HTTPException(404, "not_found")
+    return {"attempt_id": details.attempt_id, "state": row["state"], "expires_at": row["expires_at"].isoformat()}

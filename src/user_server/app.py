@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
 
-from . import authority, entitlements, issuer, storage
+from . import authority, delivery, entitlements, enrollment, issuer, storage
 from .account import AccountService, ResourceMissing, StateConflict
 from .identity import IdentityError
 from .mobile import current_subject, router
@@ -106,6 +106,8 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             application.state.sessions = SessionService(application.state.user_store)
             application.state.account = AccountService(application.state.user_store, application.state.sessions)
             worker = asyncio.create_task(entitlements.recover(application.state.user_store, config))
+            delivery_stop = asyncio.Event()
+            delivery_worker = asyncio.create_task(delivery.worker(application.state.user_store, config, delivery_stop))
             try:
                 async with issuer.listeners(application.state.user_store):
                     yield
@@ -115,11 +117,15 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
+                delivery_stop.set()
+                with suppress(asyncio.CancelledError):
+                    await delivery_worker
         finally:
             await pool.close()
 
     server = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     server.include_router(router)
+    server.include_router(enrollment.router)
 
     @server.middleware("http")
     async def validate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:

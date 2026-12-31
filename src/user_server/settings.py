@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
@@ -41,6 +42,12 @@ class Settings:
     proof_key_file: Path | None = None
     issue_socket: Path = Path("/app/user-issue/issue.sock")
     check_socket: Path = Path("/app/user-check/check.sock")
+    enroll_socket: Path = Path("/app/user-enroll/enroll.sock")
+    delivery_socket: str | None = "/app/user-delivery/delivery.sock"
+    signer_socket: str = "/app/user-signer/signer.sock"
+    signer_secret: str | None = field(default=None, repr=False)
+    delivery_secret: str | None = field(default=None, repr=False)
+    trusted_ca_files: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         """Отклоняет пустые секреты и несовместимые сроки действия."""
@@ -66,6 +73,22 @@ class Settings:
         ):
             raise ValueError("invalid platform root")
         return root
+
+    @cached_property
+    def trusted_issuers(self) -> tuple[x509.Certificate, ...]:
+        """Загружает явно перечисленные удостоверяющие центры устройств."""
+        paths = (self.ca_file, *self.trusted_ca_files)
+        result: list[x509.Certificate] = []
+        seen: set[bytes] = set()
+        for path in paths:
+            for certificate in x509.load_pem_x509_certificates(path.read_bytes()):
+                marker = certificate.fingerprint(hashes.SHA256())
+                if marker not in seen:
+                    result.append(certificate)
+                    seen.add(marker)
+        if not result:
+            raise ValueError("missing trusted issuer")
+        return tuple(result)
 
     @cached_property
     def runtime_key(self) -> Ed25519PrivateKey | None:
@@ -106,4 +129,12 @@ class Settings:
             runtime_socket=os.getenv("AGENT_RUNTIME_SOCKET", "/app/run/runtime.sock"),
             runtime_key_file=api,
             proof_key_file=proof,
+            enroll_socket=Path(os.getenv("USER_ENROLL_SOCKET", "/app/user-enroll/enroll.sock")),
+            delivery_socket=os.getenv("USER_DELIVERY_SOCKET", "/app/user-delivery/delivery.sock") or None,
+            signer_socket=os.getenv("USER_SIGNER_SOCKET", "/app/user-signer/signer.sock"),
+            signer_secret=os.getenv("USER_SIGNER_SECRET"),
+            delivery_secret=os.getenv("USER_DELIVERY_SECRET"),
+            trusted_ca_files=tuple(
+                Path(value) for value in (os.getenv("USER_CA_CERT", ""), os.getenv("USER_CA_FILE", "")) if value
+            ),
         )
