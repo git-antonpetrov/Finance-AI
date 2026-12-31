@@ -112,6 +112,7 @@ jobs:
           fi
           docker build -t faa-user-server:local -f src/user_server/Dockerfile .
           docker build -t faa-user-edge:local -f src/user_edge/Dockerfile .
+          docker build -t faa-user-delivery:local -f src/user_delivery/Dockerfile .
           docker build -t faa-root-ca-smoke:local -f src/pki/Dockerfile .
 
       - name: Verify isolated PostgreSQL migration and restart
