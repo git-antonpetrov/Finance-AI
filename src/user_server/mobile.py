@@ -2,8 +2,6 @@
 
 from base64 import b64decode
 import re
-import hashlib
-from cryptography.hazmat.primitives.serialization import Encoding
 from typing import Annotated, Any, Literal, TypeVar
 from uuid import UUID
 
@@ -14,8 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from . import entitlements
 from .account import GRANT_ACTIONS
 from .identity import IdentityError, verify_device_certificate
-from .enrollment import decode_csr, verify_device_proof
-from .storage import IdentityTransaction
+from .enrollment import complete_renewal, decode_csr, finish_issuance, verify_device_proof
 from .runtime_client import RuntimeProtocolError, validate_request_id
 from .sessions import SessionContext, request_digest, token_hash
 
@@ -590,35 +587,34 @@ async def devices_revoke(request: Request) -> dict[str, bool]:
     )
 
 
-@router.post("/devices/renew", status_code=202)
-async def devices_renew(request: Request) -> dict:
-    """Резервирует authenticated renewal, сохраняя старый лист до успешного входа."""
+@router.post("/devices/renew")
+async def devices_renew(request: Request) -> JSONResponse:
+    """Продлевает лист текущего устройства и сохраняет прежний сертификат до нового входа."""
     details = _parse(request, DeviceRenew)
     context = await current_context(request)
     raw, _csr, key = decode_csr(details.csr)
     proof = request.headers.get("x-device-proof", "")
-    request_id = request.headers.get("x-request-id", "")
+    request_id = str(require_request_id(request))
     verify_device_proof(key, "/user/v1/devices/renew", request_id, request.state.raw_body, proof)
-    attempt = UUID(details.attempt_id)
-    async with request.app.state.user_store.pool.acquire() as db, db.transaction():
-        tx = IdentityTransaction(request.app.state.user_store, db)
-        await tx.start(
-            attempt, "renew", b"", hashlib.sha256(raw).digest(),
-            hashlib.sha256(key.public_bytes(Encoding.DER)).digest(), {},
-            subject=context.subject, version=context.security_version, source=context.fingerprint,
-        )
-    return {"attempt_id": str(attempt), "state": "issuing"}
+    status, body = await complete_renewal(request, UUID(details.attempt_id), details.csr, request_id)
+    if body.get("state") == "bound" and context.fingerprint:
+        return JSONResponse(body, status_code=status)
+    return JSONResponse(body, status_code=status)
 
 
 @router.post("/devices/status")
 async def devices_status(request: Request) -> dict:
-    """Возвращает только безопасное состояние собственного продления."""
+    """Возвращает состояние собственного продления либо квитанцию bound без токенов."""
     details = _parse(request, DeviceStatus)
     context = await current_context(request)
+    request_id = str(require_request_id(request))
     row = await request.app.state.user_store.pool.fetchrow(
         "SELECT state,expires_at FROM enrollments WHERE attempt_id=$1 AND subject=$2 AND purpose='renew'",
         UUID(details.attempt_id), context.subject,
     )
     if not row:
         raise HTTPException(404, "not_found")
+    if row["state"] in {"issuing", "bound"}:
+        _status, body = await finish_issuance(request, UUID(details.attempt_id), request_id)
+        return body
     return {"attempt_id": details.attempt_id, "state": row["state"], "expires_at": row["expires_at"].isoformat()}

@@ -48,6 +48,7 @@ class Settings:
     signer_secret: str | None = field(default=None, repr=False)
     delivery_secret: str | None = field(default=None, repr=False)
     trusted_ca_files: tuple[Path, ...] = ()
+    device_ca_file: Path | None = None
 
     def __post_init__(self) -> None:
         """Отклоняет пустые секреты и несовместимые сроки действия."""
@@ -77,7 +78,10 @@ class Settings:
     @cached_property
     def trusted_issuers(self) -> tuple[x509.Certificate, ...]:
         """Загружает явно перечисленные удостоверяющие центры устройств."""
-        paths = (self.ca_file, *self.trusted_ca_files)
+        extra = list(self.trusted_ca_files)
+        if self.device_ca_file is not None:
+            extra.append(self.device_ca_file)
+        paths = (self.ca_file, *extra)
         result: list[x509.Certificate] = []
         seen: set[bytes] = set()
         for path in paths:
@@ -134,7 +138,5 @@ class Settings:
             signer_socket=os.getenv("USER_SIGNER_SOCKET", "/app/user-signer/signer.sock"),
             signer_secret=os.getenv("USER_SIGNER_SECRET"),
             delivery_secret=os.getenv("USER_DELIVERY_SECRET"),
-            trusted_ca_files=tuple(
-                Path(value) for value in (os.getenv("USER_CA_CERT", ""), os.getenv("USER_CA_FILE", "")) if value
-            ),
+            device_ca_file=Path(device_ca) if (device_ca := os.getenv("USER_DEVICE_CA_FILE", "").strip()) else None,
         )

@@ -14,7 +14,14 @@ import asyncpg
 from .factors import WebAuthnConfig, active_factor_methods, format_rfc3339, verify_enrolled_factor
 from .identity import IdentityError, login_identifier
 from .settings import Settings
-from .storage import IdentityTransaction, ProofScope, UserStore, fail_locked_challenge, lock_device
+from .storage import (
+    IdentityTransaction,
+    ProofScope,
+    UserStore,
+    close_renewal_overlap,
+    fail_locked_challenge,
+    lock_device,
+)
 
 
 class RegistrationConflict(Exception):
@@ -87,6 +94,7 @@ async def _issue(
     settings: Settings,
 ) -> dict[str, str]:
     """Создаёт пару токенов в транзакции владельца с привязкой к текущей версии защиты."""
+    await close_renewal_overlap(db, fingerprint)
     access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
     await db.execute(
         """INSERT INTO sessions(access_hash, refresh_hash, subject, fingerprint,

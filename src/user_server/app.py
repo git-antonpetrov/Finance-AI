@@ -14,8 +14,9 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
 
-from . import authority, delivery, entitlements, enrollment, issuer, storage
+from . import authority, delivery, entitlements, issuer, storage
 from .account import AccountService, ResourceMissing, StateConflict
+from .enrollment import IssuerUnavailable, create_enroll_app
 from .identity import IdentityError
 from .mobile import current_subject, router
 from .runtime_client import OWNER_ROUTES, RuntimeClient, RuntimeProtocolError, validate_request_id
@@ -33,7 +34,7 @@ from .storage import Throttled, UserStore
 _NEW_IDENTITY_PREFIXES = (
     "/user/v1/session/",
     "/user/v1/account/",
-    "/user/v1/devices/revoke",
+    "/user/v1/devices/",
 )
 
 
@@ -105,15 +106,31 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             application.state.user_store = UserStore(pool, config)
             application.state.sessions = SessionService(application.state.user_store)
             application.state.account = AccountService(application.state.user_store, application.state.sessions)
+            enroll_app = getattr(application.state, "enroll_app", None)
+            if enroll_app is not None:
+                enroll_app.state.parent = application
+                enroll_app.state.settings = config
+                enroll_app.state.user_store = application.state.user_store
+                enroll_app.state.sessions = application.state.sessions
             worker = asyncio.create_task(entitlements.recover(application.state.user_store, config))
             delivery_stop = asyncio.Event()
             delivery_worker = asyncio.create_task(delivery.worker(application.state.user_store, config, delivery_stop))
+            enroll_server = None
+            enroll_task = None
             try:
                 async with issuer.listeners(application.state.user_store):
+                    enroll_server, enroll_task = await _start_enroll_listener(application, config)
                     yield
             finally:
                 if mobile := getattr(application.state, "mobile_socket", None):
                     mobile.unlink(missing_ok=True)
+                if enroll_server is not None:
+                    enroll_server.should_exit = True
+                if enroll_task is not None:
+                    with suppress(asyncio.CancelledError):
+                        await enroll_task
+                if enroll_socket := getattr(application.state, "enroll_socket", None):
+                    enroll_socket.unlink(missing_ok=True)
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
@@ -125,7 +142,9 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
 
     server = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     server.include_router(router)
-    server.include_router(enrollment.router)
+    enroll_app = create_enroll_app()
+    enroll_app.state.parent = server
+    server.state.enroll_app = enroll_app
 
     @server.middleware("http")
     async def validate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -156,6 +175,8 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             response = JSONResponse({"detail": "state_conflict"}, status_code=409)
         except ResourceMissing:
             response = JSONResponse({"detail": "not_found"}, status_code=404)
+        except IssuerUnavailable:
+            response = JSONResponse({"detail": "issuer_unavailable"}, status_code=503)
         except IdentityError:
             detail = "invalid_proof" if path.startswith(_NEW_IDENTITY_PREFIXES) else "authentication failed"
             response = JSONResponse({"detail": detail}, status_code=401)
@@ -181,6 +202,7 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
 _SAFE_ERRORS = {
     "not_found", "conflict", "invalid_request", "invalid_message", "invalid_decision", "idempotency_conflict",
     "queue_full", "thread_busy", "not_cancellable", "request_timeout", "body_too_large", "unavailable",
+    "decision_conflict", "cursor_stale",
 }
 _GATED = {"authority:grant", "authority:revoke", "authority:stop"}
 
@@ -252,6 +274,23 @@ def _owner_handler(scope: str) -> Callable[[Request], Awaitable[Response]]:
             return Response(status_code=502)
 
     return invoke
+
+
+async def _start_enroll_listener(application: FastAPI, config: Settings) -> tuple[object | None, asyncio.Task | None]:
+    """Открывает enroll.sock только при существующем закрытом каталоге тома."""
+    import uvicorn
+
+    directory = config.enroll_socket.parent
+    if not directory.exists():
+        return None, None
+    sock = issuer.private_socket(config.enroll_socket)
+    application.state.enroll_socket = config.enroll_socket
+    enroll_app = application.state.enroll_app
+    server = uvicorn.Server(uvicorn.Config(
+        enroll_app, access_log=False, proxy_headers=False, ws="none", lifespan="off",
+    ))
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    return server, task
 
 
 app = create_app()

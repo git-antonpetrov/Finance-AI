@@ -17,6 +17,15 @@ class IdentityError(ValueError):
     """Обозначает отказ в проверке учётных данных."""
 
 
+def trusted_device_issuers(
+    platform_ca: x509.Certificate, device_ca: x509.Certificate | None = None,
+) -> tuple[x509.Certificate, ...]:
+    """Собирает явный список издателей: корневой CA платформы и выделенный user-ca при наличии."""
+    if device_ca is None or device_ca.fingerprint(hashes.SHA256()) == platform_ca.fingerprint(hashes.SHA256()):
+        return (platform_ca,)
+    return (platform_ca, device_ca)
+
+
 def verify_device_certificate(
     der: bytes, root: x509.Certificate | Sequence[x509.Certificate], *, now: datetime | None = None,
 ) -> bytes:

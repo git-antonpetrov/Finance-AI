@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import pytest
 
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.user_server.identity import IdentityError, verify_device_certificate
+from src.user_server.identity import IdentityError, trusted_device_issuers, verify_device_certificate
 from src.user_server.settings import Settings
 
 
@@ -38,6 +38,31 @@ def test_device_profile_and_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             verify_device_certificate(der, root, now=moment)
     with pytest.raises(IdentityError):
         verify_device_certificate(der[:-1] + bytes([der[-1] ^ 1]), root)
+
+
+def test_trusted_issuer_allowlist_accepts_platform_and_user_ca(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Принимает лист платформенного корня и лист выделенного user-ca только из явного списка."""
+    monkeypatch.setenv("ROOT_CA_PASSPHRASE", secrets.token_hex(20))
+    platform_engine = RootCAEngine(tmp_path / "platform", key_size=2048)
+    platform, _ = platform_engine.initialize()
+    user_engine = RootCAEngine(tmp_path / "user-ca", key_size=2048)
+    user_ca, _ = user_engine.initialize()
+    stranger, _ = RootCAEngine(tmp_path / "stranger", key_size=2048).initialize()
+    now = datetime.now(UTC)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+    platform_leaf = CertificateIssuer(platform_engine).issue_user_device_certificate(key, now)
+    user_leaf = CertificateIssuer(user_engine).issue_user_device_certificate(key, now)
+    allowlist = trusted_device_issuers(platform, user_ca)
+    assert verify_device_certificate(platform_leaf.public_bytes(serialization.Encoding.DER), allowlist)
+    assert verify_device_certificate(user_leaf.public_bytes(serialization.Encoding.DER), allowlist)
+    with pytest.raises(IdentityError):
+        verify_device_certificate(user_leaf.public_bytes(serialization.Encoding.DER), platform)
+    with pytest.raises(IdentityError):
+        verify_device_certificate(
+            user_leaf.public_bytes(serialization.Encoding.DER), trusted_device_issuers(platform, stranger),
+        )
 
 
 def test_settings_require_real_material(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

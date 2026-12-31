@@ -174,6 +174,31 @@ async def lock_owner(db: asyncpg.Connection, subject: UUID) -> None:
         raise ValueError("unknown subject")
 
 
+async def close_renewal_overlap(db: asyncpg.Connection, fingerprint: bytes) -> None:
+    """Отзывает прежний лист того же устройства после первого успешного входа новым сертификатом."""
+    row = await db.fetchrow(
+        "SELECT device_id, subject FROM devices WHERE fingerprint=$1 AND revoked_at IS NULL",
+        fingerprint,
+    )
+    if row is None or row["subject"] is None:
+        return
+    previous = await db.fetch(
+        """UPDATE devices SET revoked_at=clock_timestamp()
+           WHERE device_id=$1 AND subject=$2 AND fingerprint<>$3 AND overlap_until IS NOT NULL
+             AND revoked_at IS NULL
+           RETURNING fingerprint""",
+        row["device_id"],
+        row["subject"],
+        fingerprint,
+    )
+    if previous:
+        await db.execute(
+            """UPDATE sessions SET revoked_at=clock_timestamp()
+               WHERE fingerprint=ANY($1::bytea[]) AND revoked_at IS NULL""",
+            [item["fingerprint"] for item in previous],
+        )
+
+
 async def lock_device(db: asyncpg.Connection, fingerprint: bytes) -> UUID | None:
     """Блокирует устройство перед сессией и возвращает привязку или отказ."""
     subject = await db.fetchval("SELECT subject FROM devices WHERE fingerprint=$1", fingerprint)

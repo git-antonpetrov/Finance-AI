@@ -4,15 +4,18 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from functools import partial
+import json
 import os
 from pathlib import Path
 import socket
 import stat
 import struct
+from uuid import uuid4
 
 import asyncpg
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import httpx
 
 from src.common.wire.connector import MAX_WIRE_BYTES, decode_json
 from src.common.wire.user_issuer import Check, Issue, Lookup, frame
@@ -91,3 +94,42 @@ async def listeners(store: UserStore) -> AsyncIterator[None]:
                 server = await asyncio.start_unix_server(partial(_serve, store, signer), sock=sock)
                 await stack.enter_async_context(server)
         yield
+
+
+class SignerClient:
+    """Вызывает изолированный user-signer по Unix-сокету с секретом и X-Request-ID."""
+
+    def __init__(self, socket_path: str, secret: str, timeout: float = 10.0) -> None:
+        """Сохраняет путь сокета, секрет канала и предел ожидания."""
+        self.socket_path = socket_path
+        self.secret = secret
+        self.timeout = timeout
+
+    async def issue(self, payload: dict, request_id: str) -> tuple[int, dict | None]:
+        """Запрашивает выпуск листа и возвращает HTTP-статус с разобранным телом."""
+        return await self._post("/v1/issue", payload, request_id)
+
+    async def status(self, payload: dict, request_id: str | None = None) -> tuple[int, dict | None]:
+        """Сверяет ранее начатый выпуск по attempt_id и csr_sha256."""
+        return await self._post("/v1/status", payload, request_id or str(uuid4()))
+
+    async def _post(self, path: str, payload: dict, request_id: str) -> tuple[int, dict | None]:
+        """Отправляет один JSON-запрос и не журналирует секрет или сертификат."""
+        headers = {
+            "Authorization": "Bearer " + self.secret,
+            "X-Request-ID": request_id,
+            "Content-Type": "application/json",
+        }
+        transport = httpx.AsyncHTTPTransport(uds=self.socket_path, trust_env=False)
+        try:
+            async with asyncio.timeout(self.timeout), httpx.AsyncClient(transport=transport, trust_env=False) as client:
+                response = await client.post(
+                    "http://user-signer" + path, headers=headers, content=json.dumps(payload).encode(),
+                )
+        except (OSError, httpx.HTTPError, TimeoutError):
+            return 0, None
+        try:
+            data = response.json()
+        except (ValueError, RecursionError):
+            data = None
+        return response.status_code, data if isinstance(data, dict) else None

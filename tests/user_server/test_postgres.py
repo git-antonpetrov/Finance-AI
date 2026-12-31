@@ -285,7 +285,14 @@ def test_owner_retries_over_both_sockets(mobile_chain: tuple) -> None:
     assert client.post(task + "/cancel", headers=headers).json()["status"] == "cancelled"
     headers["X-Request-ID"] = str(uuid4())
     decision = {"operation_id": "sample", "draft_hash": "0" * 64, "approved": False}
-    assert client.post(f"{dialogs}/{thread}/decisions", headers=headers, json=decision).status_code == 202
+    # Схема истории диалогов отклоняет решение без открытого черновика той же редакции.
+    rejected = client.post(f"{dialogs}/{thread}/decisions", headers=headers, json=decision)
+    assert rejected.status_code == 409
+    other_decision = {**second, "X-Request-ID": str(uuid4())}
+    assert client.post(f"{dialogs}/{thread}/decisions", headers=other_decision, json=decision).status_code == 404
+    headers["X-Request-ID"] = str(uuid4())
+    follow = client.post(message_path, headers=headers, json={"message": "После отмены"})
+    assert follow.status_code == 202
     assert client.post("/user/v1/logout", headers=first).status_code == 200
     assert client.get(task, headers=headers).status_code == 401
 
