@@ -8,7 +8,7 @@ Scenarios for a specific environment are described in [docs/development/agents.m
 
 ## Maintaining roles
 
-Edit one Markdown file per role in [roles](roles). The filename stem is the role name. The TOML header between `+++` lines contains a description and an access class (`developer`, `reviewer`, `dev-lead`, `qa-lead` or `coordinator`). The body supplies the identical instructions for all providers. Cursor and Antigravity restrict the reviewer class to read-only work. Cursor also sets `readonly: true` for both coordinators. Antigravity allows delegation for manager, strategist and the two team leads. The coordinator class has sandboxed commands and no file editing tools.
+Edit one Markdown file per role in [roles](roles). The filename stem is the role name. The TOML header between `+++` lines contains a description and an access class (`developer`, `reviewer`, `dev-lead`, `qa-lead` or `coordinator`). The body supplies the identical instructions for all providers. Cursor and Antigravity restrict the reviewer class to read-only work. Cursor also sets `readonly: true` for coordinators. Antigravity allows delegation for manager, strategist, design-lead, dev-lead and qa-lead. The coordinator class has sandboxed commands and no file editing tools.
 
 From the repository root, run the [generator](../scripts/agents/sync_agents.py) with Python 3.11 or newer.
 

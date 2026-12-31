@@ -14,6 +14,10 @@ _MAX_RESPONSE = 4 * 1024 * 1024
 _NO_BODY = {"dialogs:create", "tasks:read", "tasks:cancel"}
 
 OWNER_ROUTES = {
+    ("POST", "/v1/dialogs/list"): "dialogs:read",
+    ("POST", "/v1/dialogs/{thread_id:uuid}/history"): "history:read",
+    ("POST", "/v1/decisions/unresolved"): "decisions:read",
+    ("POST", "/v1/analytics/list"): "analytics:read",
     ("POST", "/v1/dialogs"): "dialogs:create",
     ("POST", "/v1/dialogs/{thread_id:uuid}/messages"): "messages:send",
     ("POST", "/v1/dialogs/{thread_id:uuid}/decisions"): "operations:decide",
@@ -52,6 +56,8 @@ def validate_request_id(value: str) -> str:
 
 def _route(path: str) -> str:
     """Приводит путь отдельной задачи или диалога к разрешённому шаблону."""
+    if path in {"/v1/dialogs/list", "/v1/decisions/unresolved", "/v1/analytics/list"}:
+        return path
     parts = path.split("/")
     if len(parts) in (4, 5) and parts[2] in {"dialogs", "tasks"}:
         validate_request_id(parts[3])

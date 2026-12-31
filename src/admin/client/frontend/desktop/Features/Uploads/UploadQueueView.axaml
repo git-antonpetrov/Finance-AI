@@ -14,7 +14,10 @@
   <StackPanel Spacing="12">
     <TextBlock FontSize="18" Text="{Binding QueueTitle}"/>
     <Border Classes="card" MinHeight="152" IsVisible="{Binding Empty}">
-      <TextBlock Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" Text="{Binding Text.NoFiles}"/>
+      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+        <TextBlock Classes="muted" HorizontalAlignment="Center" Text="{Binding Text.NoFiles}"/>
+        <TextBlock Classes="muted" HorizontalAlignment="Center" Text="{Binding Text.EmptyQueueHint}" TextWrapping="Wrap"/>
+      </StackPanel>
     </Border>
     <ListBox Background="Transparent" BorderThickness="0" SelectedItem="{Binding Selected}" ItemsSource="{Binding Jobs}"
              ScrollViewer.VerticalScrollBarVisibility="Disabled" AutomationProperties.Name="{Binding Text.Queue}">
@@ -42,6 +45,10 @@
         </Style>
         <Style Selector="ListBoxItem:selected:pointerover:focus /template/ ContentPresenter#PART_ContentPresenter">
           <Setter Property="Background" Value="Transparent"/>
+        </Style>
+        <Style Selector="ListBoxItem:focus">
+          <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+          <Setter Property="BorderThickness" Value="2"/>
         </Style>
       </ListBox.Styles>
       <ListBox.ItemTemplate>

@@ -10,12 +10,10 @@
     <Grid Grid.Column="1" ColumnDefinitions="Auto,Auto" ColumnSpacing="8" VerticalAlignment="Center">
       <Button x:Name="RepeatButton" Content="{Binding Retry}" Click="Diagnose" IsEnabled="{Binding !Busy}" Height="38" MinWidth="114" HorizontalContentAlignment="Center"/>
       <Border x:Name="StatusBadge" Grid.Column="1" Padding="14,0" Height="38" CornerRadius="5" IsVisible="{Binding Measured}"
-              Classes.passed="{Binding Passed}">
+              Background="{DynamicResource PanelSurface}" Classes.passed="{Binding Passed}">
         <Border.Styles>
-          <Style Selector="Border"><Setter Property="Background" Value="#382121"/></Style>
-          <Style Selector="Border.passed"><Setter Property="Background" Value="#1E3528"/></Style>
-          <Style Selector="Border TextBlock"><Setter Property="Foreground" Value="#FFABA6"/></Style>
-          <Style Selector="Border.passed TextBlock"><Setter Property="Foreground" Value="#B6E4B0"/></Style>
+          <Style Selector="Border TextBlock"><Setter Property="Foreground" Value="{DynamicResource FailureBrush}"/></Style>
+          <Style Selector="Border.passed TextBlock"><Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/></Style>
         </Border.Styles>
         <TextBlock Text="{Binding Status}" VerticalAlignment="Center"/>
       </Border>

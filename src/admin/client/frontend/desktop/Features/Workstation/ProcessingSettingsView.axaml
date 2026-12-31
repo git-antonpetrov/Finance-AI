@@ -9,39 +9,47 @@
       <Setter Property="SmallChange" Value="1"/>
       <Setter Property="LargeChange" Value="1"/>
       <Setter Property="IsSnapToTickEnabled" Value="True"/>
+      <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Template">
         <ControlTemplate>
-          <Grid Background="Transparent">
-            <ui:SegmentStrip Rail="{DynamicResource Outline}" Fill="{DynamicResource AccentBrush}" Level="{TemplateBinding Value}"
-                             Min="{TemplateBinding Minimum}" Max="{TemplateBinding Maximum}"
-                             Margin="8,10,8,0" Height="16" VerticalAlignment="Center"/>
-            <Track x:Name="PART_Track" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
-                   Value="{TemplateBinding Value, Mode=TwoWay}" Orientation="Horizontal">
-              <Track.DecreaseButton>
-                <RepeatButton x:Name="PART_DecreaseButton" Focusable="False" Opacity="0" HorizontalAlignment="Stretch"/>
-              </Track.DecreaseButton>
-              <Track.IncreaseButton>
-                <RepeatButton x:Name="PART_IncreaseButton" Focusable="False" Opacity="0" HorizontalAlignment="Stretch"/>
-              </Track.IncreaseButton>
-              <Track.Thumb>
-                <Thumb Width="16" Height="34">
-                  <Thumb.Template>
-                    <ControlTemplate>
-                      <Border Background="Transparent">
-                        <Path Data="M0 0 L16 0 L8 9 Z" Fill="{DynamicResource Ink}" VerticalAlignment="Top" Margin="0,3,0,0"/>
-                      </Border>
-                    </ControlTemplate>
-                  </Thumb.Template>
-                </Thumb>
-              </Track.Thumb>
-            </Track>
-          </Grid>
+          <Border BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                  CornerRadius="4" Padding="2">
+            <Grid Background="Transparent">
+              <ui:SegmentStrip Rail="{DynamicResource Outline}" Fill="{DynamicResource AccentBrush}" Level="{TemplateBinding Value}"
+                               Min="{TemplateBinding Minimum}" Max="{TemplateBinding Maximum}"
+                               Margin="8,10,8,0" Height="16" VerticalAlignment="Center"/>
+              <Track x:Name="PART_Track" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                     Value="{TemplateBinding Value, Mode=TwoWay}" Orientation="Horizontal">
+                <Track.DecreaseButton>
+                  <RepeatButton x:Name="PART_DecreaseButton" Focusable="False" Opacity="0" HorizontalAlignment="Stretch"/>
+                </Track.DecreaseButton>
+                <Track.IncreaseButton>
+                  <RepeatButton x:Name="PART_IncreaseButton" Focusable="False" Opacity="0" HorizontalAlignment="Stretch"/>
+                </Track.IncreaseButton>
+                <Track.Thumb>
+                  <Thumb Width="16" Height="34">
+                    <Thumb.Template>
+                      <ControlTemplate>
+                        <Border Background="Transparent">
+                          <Path Data="M0 0 L16 0 L8 9 Z" Fill="{DynamicResource Ink}" VerticalAlignment="Top" Margin="0,3,0,0"/>
+                        </Border>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </Border>
         </ControlTemplate>
       </Setter>
     </ControlTheme>
   </UserControl.Resources>
   <UserControl.Styles>
     <Style Selector="Slider:disabled"><Setter Property="Opacity" Value="0.55"/></Style>
+    <Style Selector="Slider:focus">
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+      <Setter Property="BorderThickness" Value="2"/>
+    </Style>
     <Style Selector="Border.value">
       <Setter Property="Background" Value="{DynamicResource ButtonSurface}"/>
       <Setter Property="CornerRadius" Value="4"/>

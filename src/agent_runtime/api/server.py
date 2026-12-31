@@ -29,6 +29,7 @@ from ..jobs.events import ProviderSignal, publish
 from ..jobs.proactive import DelegatedDispatch
 from ..jobs.scheduler import Scheduler
 from ..jobs.queue import DispatchReconciliationPending, JobError, Jobs
+from ..jobs.dialog_history import HistoryError
 from ..jobs.worker import GramineWorker
 from ..privacy import PrivacyEngine, PrivacyError, PrivacyKeyError, PrivacyPrincipal, PrivacyScope, PrivacyStorageError
 from ..agents.knowledge.rag.reporting import RagReportingClient
@@ -78,6 +79,40 @@ class StateRequest(BaseModel):
     def execute(self, path: str, owner: str) -> dict:
         """Выполняет операцию в рабочем потоке с отдельным соединением."""
         raise NotImplementedError
+
+
+class HistoryPage(BaseModel):
+    """Принимает обязательные границы страницы без неявных преобразований."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    limit: int = Field(ge=1, le=50)
+    cursor: str | None = Field(max_length=512, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class AnalyticsList(HistoryPage):
+    """Проверяет фильтры по валюте и времени формирования отчёта."""
+
+    from_at: str | None = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
+    to_at: str | None = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
+    currency: str | None = Field(pattern=r"^[A-Z]{3}$")
+
+
+async def _history_page(request: Request, scope: str, route: str, thread: str | None = None) -> dict:
+    """Проверяет подпись исходного тела до разбора параметров чтения."""
+    user, body = await _authorize(request, scope, payload=True)
+    try:
+        model = AnalyticsList if route == "analytics" else HistoryPage
+        params = model.model_validate(_parse(body))
+        if isinstance(params, AnalyticsList):
+            start = datetime.fromisoformat(params.from_at) if params.from_at else None
+            end = datetime.fromisoformat(params.to_at) if params.to_at else None
+            if start and end and start >= end:
+                raise ValueError
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "invalid_request") from None
+    return await asyncio.to_thread(
+        request.app.state.jobs.history_page, user.client_id, route, thread=thread, **params.model_dump(),
+    )
 
 
 class IngestEvent(StateRequest, ProviderSignal):
@@ -619,6 +654,7 @@ def _create_app(
     app.state.worker = worker
     app.state.delegated_executor = delegated_executor
 
+    @app.exception_handler(HistoryError)
     @app.exception_handler(JobError)
     async def job_error(request: Request, error: JobError) -> JSONResponse:
         """Возвращает согласованный код без внутренних деталей."""
@@ -696,6 +732,27 @@ def _create_app(
         return await asyncio.to_thread(request.app.state.jobs.cancel, user.client_id, str(task_id))
 
     app.post("/v1/events/ingest")(_state_endpoint("events:ingest", IngestEvent))
+
+    @app.post("/v1/dialogs/list")
+    async def list_dialogs(request: Request) -> dict:
+        """Возвращает диалоги текущего владельца."""
+        return await _history_page(request, "dialogs:read", "dialogs")
+
+    @app.post("/v1/dialogs/{thread_id:uuid}/history")
+    async def read_dialog_history(request: Request, thread_id: UUID) -> dict:
+        """Возвращает сообщения выбранного диалога."""
+        return await _history_page(request, "history:read", "history", str(thread_id))
+
+    @app.post("/v1/analytics/list")
+    async def list_analytics(request: Request) -> dict:
+        """Возвращает сохранённые карточки аналитики."""
+        return await _history_page(request, "analytics:read", "analytics")
+
+    @app.post("/v1/decisions/unresolved")
+    async def list_unresolved(request: Request) -> dict:
+        """Возвращает решения, ожидающие выбора или сверки."""
+        return await _history_page(request, "decisions:read", "unresolved")
+
     app.post("/v1/schedules/list")(_state_endpoint("schedules:read", ListSchedules))
     app.post("/v1/schedules/cancel")(_state_endpoint("schedules:cancel", CancelSchedule))
     app.post("/v1/authority/grants")(_state_endpoint("authority:grant", IssueGrant))

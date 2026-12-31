@@ -164,13 +164,22 @@ public sealed class NetworkTests
             window.MouseUp(grab + shift, MouseButton.Left);
             Assert.True((map.Offset - start - shift).Length <= 0.001);
 
+            var strip = map.FindControl<Border>("SelectionStrip")!;
+            Assert.Equal(72, strip.Height);
+            Assert.Equal(72, strip.Bounds.Height, 1);
+            Vector zoomBeforeSelect = map.Offset;
+            double scaleBeforeSelect = map.Zoom;
             window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
             window.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.None);
             Assert.Contains("api", map.Details ?? "");
+            Assert.Equal(72, strip.Bounds.Height, 1);
 
             window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
             window.KeyReleaseQwerty(PhysicalKey.Escape, RawInputModifiers.None);
             Assert.Null(map.Details);
+            Assert.Equal(scaleBeforeSelect, map.Zoom);
+            Assert.Equal(zoomBeforeSelect, map.Offset);
+            Assert.Equal(72, strip.Bounds.Height, 1);
 
             Vector offset = map.Offset;
             double zoom = map.Zoom;
@@ -249,6 +258,30 @@ public sealed class NetworkTests
                 shell.Close();
             }
         }));
+
+    [Fact]
+    /// <summary>Проверяет, что полоса выбора карты сохраняет высоту 72 в минимальном окне.</summary>
+    public Task SelectionStripKeepsReservedHeightAtMinimumWindow() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        JsonElement report = JsonSerializer.Deserialize<JsonElement>(SampleTopologyJson);
+        var map = new NetworkView();
+        var window = new Window { Width = 700, Height = 490, Content = map };
+        try
+        {
+            window.Show();
+            map.SetLanguage(false);
+            map.UpdateReport(report);
+            window.UpdateLayout();
+            var strip = map.FindControl<Border>("SelectionStrip")!;
+            Assert.True(strip.IsVisible);
+            Assert.Equal(72, strip.Height);
+            Assert.Equal(72, strip.Bounds.Height, 1);
+            Assert.Null(map.Details);
+            Assert.Null(map.FindControl<Border>("SelectionPanel"));
+        }
+        finally { window.Close(); }
+        await Task.CompletedTask;
+    });
 
     /// <summary>Проверяет отсутствие Stamp, выравнивание панели управления картой и фоновое обновление без Busy.</summary>
     [Fact]

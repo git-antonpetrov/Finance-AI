@@ -20,9 +20,22 @@ PROFILES = {
     "P": "Platform",
     "U": "Tools",
     "T": "Tests",
+    "M": "UserClient",
 }
 PYTHON_TYPE = "888888a0-9f3d-457c-b088-3a5042f75d52"
 DOTNET_EXTENSIONS = {".cs", ".xaml", ".axaml", ".ico"}
+MAUI_RESOURCES = {
+    "Platforms/Android/AndroidManifest.xml",
+    "Platforms/Android/Resources/values/colors.xml",
+    "Platforms/MacCatalyst/Entitlements.plist",
+    "Platforms/MacCatalyst/Info.plist",
+    "Platforms/Windows/Package.appxmanifest",
+    "Platforms/iOS/Info.plist",
+    "Platforms/iOS/Resources/PrivacyInfo.xcprivacy",
+    "Properties/launchSettings.json",
+    "Resources/AppIcon/appicon.svg",
+    "Resources/Splash/splash.svg",
+}
 # Сохраняет имена и GUID проектов независимо от имени репозитория.
 PYTHON_PROJECTS = {
     "Admin.Api": ("Admin API", "a69e2f3d-4ff6-5de5-975a-b23f0423cab2"),
@@ -43,6 +56,7 @@ PYTHON_PROJECTS = {
     "Solutions": ("Solution Generator", "d0ab2f42-3de7-5929-a59c-7666b9e7e550"),
     "Tests": ("Python Tests", "dad6a15e-4858-568a-9517-9ff3847f65e1"),
     "Tools": ("Repository Tools", "79e2cb27-37de-522b-84be-d4adbb9130fe"),
+    "UserDelivery": ("User Delivery", "36da8a59-10b9-545d-9676-701cceb50dbc"),
     "UserEdge": ("User Edge", "baf654cb-9ec2-5182-9ef6-71f5bfe232b2"),
     "UserServer": ("User Server", "ac18bec4-9f79-5032-b3af-3e5ca0673236"),
     "Workstation": ("Workstation Tools", "baf516b5-7ee9-5fb4-a03d-97aa51096a85"),
@@ -102,7 +116,9 @@ def assign(groups: list[Group], files: set[str]) -> dict[Group, list[str]]:
                 if path.endswith(".csproj") and (group.kind != "csproj" or path != group.project):
                     raise ValueError(f"Нет проекта .NET: {path}")
                 if group.kind == "csproj" and path not in {group.project, f"{group.source}/packages.lock.json"}:
-                    if PurePosixPath(path).suffix.lower() not in DOTNET_EXTENSIONS:
+                    relative = PurePosixPath(path).relative_to(group.source)
+                    maui_resource = group.source == "src/user_client" and str(relative) in MAUI_RESOURCES
+                    if relative.suffix.lower() not in DOTNET_EXTENSIONS and not maui_resource:
                         raise ValueError(f"Не определён способ подключения файла к проекту .NET: {path}")
                 result[group].append(path)
                 break

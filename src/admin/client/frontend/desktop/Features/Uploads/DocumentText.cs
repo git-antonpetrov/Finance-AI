@@ -113,6 +113,18 @@ internal sealed class DocumentText(bool english)
     public string Retry => english ? "Retry" : "Повторить";
     public string New => english ? "New upload" : "Новая загрузка";
     public string Empty => english ? "No records" : "Нет записей";
+    public string EmptyCatalog => english
+        ? "The catalog is empty. Upload documents to add the first entries."
+        : "Каталог пуст. Загрузи документы, чтобы появились первые записи.";
+    public string EmptyFilter => english
+        ? "No documents match the current filters. Change the query or reset the filters."
+        : "По текущим фильтрам ничего не найдено. Измени запрос или сбрось фильтры.";
+    public string EmptyAudit => english
+        ? "The audit log is empty. New administrator actions will appear here."
+        : "Журнал аудита пуст. Здесь появятся новые действия администраторов.";
+    public string EmptyQueueHint => english
+        ? "Choose files, add an optional reason, then upload."
+        : "Выбери файлы, при необходимости укажи основание и отправь загрузку.";
     public string Failed => english ? "Operation failed" : "Ошибка операции";
     public string Selected => english ? "Selected" : "Выбрано";
     public string Approve => english ? "Approve" : "Одобрить";

@@ -1,8 +1,9 @@
 """Проверяет ограничения ролей PostgreSQL и порядок перехода с существующего кластера."""
 
 import os
-from pathlib import Path
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -61,11 +62,11 @@ def test_migration_privileges_and_password_handling() -> None:
     assert "REVOKE INSERT, UPDATE, DELETE ON security.schema_migrations FROM runtime_app" in sql
     assert "REVOKE UPDATE, DELETE ON security.sqlite_imports FROM runtime_app" in sql
     runtime = sql.split("\\connect runtime_db", 1)[1]
-    assert "version NOT IN (1, 2, 3, 4)" in runtime
+    assert "version NOT IN (1, 2, 3, 4, 5)" in runtime
     assert "count(*) <> coalesce(max(version), 0)" in runtime
     assert runtime.count("COMMIT;") == 1
     previous = runtime.index("BEGIN;")
-    files = ("001_initial.sql", "002_domains.sql", "003_core.sql", "004_entitlements.sql")
+    files = ("001_initial.sql", "002_domains.sql", "003_core.sql", "004_entitlements.sql", "005_dialog_history.sql")
     for version, filename in enumerate(files, 1):
         guard = runtime.index(f"WHERE version = {version}) AS apply_")
         migration = runtime.index(f"\\i /runtime-migrations/{filename}")
@@ -78,6 +79,16 @@ def test_migration_privileges_and_password_handling() -> None:
         "    jobs.task_events, analytics.usage_records FROM runtime_app;"
     )
     restrictions = runtime.index("REVOKE UPDATE, DELETE ON operations.entitlement_versions")
+    history = runtime.index(
+        "REVOKE UPDATE, DELETE ON conversations.dialog_history,\n"
+        "    operations.unresolved_decisions, analytics.cards FROM runtime_app;"
+    )
+    transition = "GRANT UPDATE (status, task_id, payload) ON operations.unresolved_decisions TO runtime_app;"
+    assert grant < history < runtime.index(transition) < runtime.index("COMMIT;")
+    protected = ("conversations.dialog_history", "operations.unresolved_decisions", "analytics.cards")
+    grants = re.findall(r"(?i)\bGRANT\s+[^;]+;", runtime[history:])
+    assert [statement for statement in grants if any(table in statement.lower() for table in protected)] == [transition]
+    assert not any("ON ALL TABLES" in statement.upper() for statement in grants)
     counters = runtime.index("GRANT UPDATE (reserved, consumed) ON analytics.consultation_counters TO runtime_app")
     reservations = runtime.index("GRANT UPDATE (fence, status) ON analytics.consultation_reservations TO runtime_app")
     assert previous < grant < revoke < restrictions < counters < reservations < runtime.index("COMMIT;")

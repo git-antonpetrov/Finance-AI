@@ -11,7 +11,7 @@
       <Button Content="{Binding Text.Reindex}" Click="Reindex" Margin="0,0,8,8"/>
       <Button Content="{Binding Text.Requests}" Click="Requests" Margin="0,0,8,8"/>
     </WrapPanel>
-    <TextBlock Grid.Row="1" Text="{Binding Filename}" FontSize="24" FontWeight="SemiBold" TextWrapping="Wrap"/>
+    <TextBlock Grid.Row="1" Classes="heading" Text="{Binding Filename}" TextWrapping="Wrap"/>
     <Border Grid.Row="2" Classes="card" Padding="20,16">
       <StackPanel Spacing="10">
         <ItemsControl ItemsSource="{Binding StatusRows}">

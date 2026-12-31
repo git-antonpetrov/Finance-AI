@@ -7,6 +7,7 @@
 - **Финансовый ИИ-агент** — обработка пользовательских запросов через LangGraph с подключаемыми внешними инструментами (API, Browser, MCP) без пересборки ядра.
 - **База знаний (RAG) и документы** — загрузка, распознавание (OCR), локальная коррекция, индексация и версионированный поиск по нормативным и справочным документам.
 - **Безопасность и приватность** — защита персональных данных, шифрование при хранении и передаче, ролевой доступ (RBAC), аудит действий и двухфакторная аутентификация.
+- **Пользовательский клиент** на [.NET MAUI](src/user_client/) для Android, iOS, macOS (Mac Catalyst) и Windows использует общую библиотеку `FinanceAI.Core`.
 - **Рабочая станция администратора** — настольное приложение на `.NET 10` (Avalonia) с локальным Python API для управления базой знаний, документами, пользователями, заявками и мониторингом.
 - **Автоматизация** — локальный запуск через Docker Compose, проверки в `CI Pipeline` и развёртывание на VPS через `CD Pipeline`.
 
@@ -16,9 +17,10 @@
 
 - **Административный и RAG-контур**: `app-server` (административный API, RBAC, аудит, реестр документов и мониторинг), `rag-api` (подписанный системный RAG API для поиска, отчётов и заявок), `document-worker` (серверный конвейер извлечения текста, OCR и коррекции) и `vector-worker` (векторизация и публикация поколений индекса).
 - **Периметр, PKI и исходящий шлюз**: `caddy-app` (публичный mTLS-шлюз административного API), `caddy-rag` (внутренний mTLS-шлюз для `rag-api`), `admin-device-renewal` (изолированный сервис продления сертификатов рабочих станций без доступа к сетям Docker) и `vertex-egress` (исходящий TLS-шлюз к Vertex AI и OAuth). Однократный `root-ca` выпускает внутренние сертификаты в выделенные тома.
+- **[Пользовательский контур](docs/architecture/user-server.md)** включается профилем Compose `user`. Caddy передаёт запросы через `user-edge` в `user-server`, который управляет сессиями и подписывает запросы к ядру. Изолированный `user-signer` выпускает сертификаты устройств, а `user-delivery` отправляет коды подтверждения по email и SMS.
 - **Ядро агента (`agent-runtime`)**: работает в **Gramine Direct** на Linux x86-64. Аппаратные **Intel SGX** и **HSM** ещё не подключены — подписи запросов, квитанций и каталогов проверяются в Python разными открытыми ключами, а закрытый ключ анклава в процесс API не передаётся.
 - **Внешние коннекторы**: сервисы профилей `connectors` (`rag-connector`, `connector-api`, `connector-browser`, `connector-mcp`) и `web` (`tavily-driver`) запускаются опциональными профилями Compose и требуют подписанных каталогов (`AGENT_RUNTIME_CONNECTOR_KEY`).
-- **Хранилища**: `PostgreSQL` (отдельные базы `admin_db` и `runtime_db` с ролями минимальных привилегий и TLS `verify-full`), `Redis` (сессии, отзыв сертификатов, защита от повторов и очередь обработки с TLS), `MinIO` (оригиналы и артефакты документов по HTTPS с SSE) и `ChromaDB` (векторы и метаданные поколений индекса).
+- **Хранилища**: `PostgreSQL` (отдельные базы `admin_db`, `runtime_db` и при включённом пользовательском контуре `user_db` с ролями минимальных привилегий и TLS `verify-full`), `Redis` (сессии, отзыв сертификатов, защита от повторов и очередь обработки с TLS), `MinIO` (оригиналы и артефакты документов по HTTPS с SSE) и `ChromaDB` (векторы и метаданные поколений индекса).
 
 Подробная карта модулей, сетей и хранилищ приведена в [docs/architecture/src.md](docs/architecture/src.md), [docs/security/network.md](docs/security/network.md) и [docs/architecture/storage.md](docs/architecture/storage.md).
 
@@ -26,9 +28,9 @@
 
 ### Visual Studio на Windows
 
-Через **Open a project or solution** открой [Finance-AI.slnx](Finance-AI.slnx) для всего репозитория или одно из [профильных решений](solutions/). Например, [Admin.Client.slnx](solutions/Admin.Client.slnx) объединяет клиент и его проверки. Оба представления используют одни и те же исходники и проекты. [Таблица охвата](docs/development/visual-studio.md) указывает рабочий каталог, зависимости и команды для каждой группы.
+Через **Open a project or solution** открой [Finance-AI.slnx](Finance-AI.slnx) для всего репозитория или одно из [профильных решений](solutions/). Например, [Admin.Client.slnx](solutions/Admin.Client.slnx) объединяет административный клиент и его проверки, а [UserClient.slnx](solutions/UserClient.slnx) — приложение MAUI, библиотеку и тесты. Оба представления используют одни и те же исходники и проекты. [Таблица охвата](docs/development/visual-studio.md) указывает рабочий каталог, зависимости и команды для каждой группы.
 
-- Для `.slnx` нужна Visual Studio с поддержкой этого формата. Конфигурация для проверки — Visual Studio Enterprise 18.13.12514.329. Для `.csproj` нужны **.NET desktop development** и SDK .NET 10, для `.pyproj` — **Python development**.
+- Для `.slnx` нужна Visual Studio с поддержкой этого формата. Конфигурация для проверки — Visual Studio Enterprise 18.13.12514.329. Для Avalonia нужны **.NET desktop development** и SDK .NET 10, для приложения MAUI — SDK .NET 11 и рабочая нагрузка .NET MAUI, для `.pyproj` — **Python development**.
 - Если проект помечен как несовместимый, посмотри причину в **Output** и проверь компоненты в Visual Studio Installer. Список доступных SDK показывает `dotnet --list-sdks`. Смешанные решения открывай в Visual Studio. В терминале и CI запускай `dotnet` для конкретного проекта.
 - В **Python Environments** выбери локальный интерпретатор с зависимостями нужного сервиса. Используй отдельные окружения для сервисов. Для общего pytest в CI используется Python 3.11. Выполняй команды с импортами `src.*` из корня репозитория. Если импорт не найден, сверь выбранный интерпретатор, рабочий каталог и установленные пакеты.
 - Для отладки интерфейса на учебных данных выбери `FinancialAdmin.Tests` как **Startup Project** и нажми F5. Для полноценного запуска клиента нужен [комплект с локальным API](src/admin/client/README.md). Скрипты выпуска, миграции, управление ключами и развёртывание выполняются отдельно от сборки решений.
@@ -122,6 +124,9 @@ dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release
 
 | Каталог | Назначение |
 | --- | --- |
+| [`src/user_client`](src/user_client/) | Приложение .NET MAUI и библиотека FinanceAI.Core |
+| [`src/user_edge`](src/user_edge/), [`src/user_server`](src/user_server/) | Подключение устройств, учётные записи и доступ к ядру |
+| [`user-signer`](src/pki/user_device_issuer.py), [`src/user_delivery`](src/user_delivery/) | Выпуск сертификатов и доставка кодов |
 | [`src/admin`](src/admin) | Административный контур: сервер (`servers`), настольный клиент (`client`) и обработка документов (`document_processing`) |
 | [`src/agent_runtime`](src/agent_runtime) | Ядро финансового агента, защита ПДн и среда запуска |
 | [`src/connectors`](src/connectors) | Сервисы подключения внешних инструментов и источников данных |

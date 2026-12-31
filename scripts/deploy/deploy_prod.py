@@ -540,7 +540,7 @@ def release_services(config: dict, profiles: list[str]) -> list[str]:
     """Проверяет состав разрешённой модели Compose до запуска контейнеров."""
     services = set(config["services"])
     required = ONE_SHOTS | {"document-worker", "caddy-app", "caddy-rag", "agent-runtime"}
-    user = {"user-server", "user-edge"}
+    user = {"user-signer", "user-delivery", "user-server", "user-edge"}
     if not required <= services or services & user != (user if "user" in profiles else set()):
         sys.exit("Состав сервисов Compose не соответствует профилям выпуска")
     expected = "true" if "user" in profiles else "false"

@@ -77,6 +77,8 @@ def test_jobs_idempotency_isolation_and_encryption(tmp_path: Path) -> None:
             jobs.cancel("other", task_id)
         done = _wait(jobs, task_id, "succeeded")
         assert done["result"]["data"]["message"] == text
+        page = jobs.history_page("client", "history", thread=thread, limit=50, cursor=None)
+        assert [item["text"] for item in page["items"]] == [text]
         assert text.encode() not in pg_support.dump_bytes(path)
         assert not path.exists()
     with _running(path) as jobs:
@@ -113,7 +115,7 @@ def test_jobs_shutdown_recovery_and_limits(tmp_path: Path) -> None:
         cancelled = jobs.cancel("client", queued)
         assert cancelled["status"] == "cancelled"
         assert jobs.cancel("client", queued) == cancelled
-        decision = jobs.submit("client", "decision", second, approved=False, operation_id="op")["task_id"]
+        decision = jobs.submit("client", "decision", second, message="after restart")["task_id"]
     with _running(path, enabled=False) as jobs:
         assert jobs.healthy()
         assert jobs.metrics()["authorized_api"] is False
@@ -133,9 +135,11 @@ def test_jobs_shutdown_recovery_and_limits(tmp_path: Path) -> None:
         interrupted = jobs.get("client", running)
         assert interrupted["status"] == "interrupted"
         assert interrupted["error"] == "reconciliation_required"
+        item, = jobs.history_page("client", "history", thread=first, limit=50, cursor=None)["items"]
+        assert (item["text"], item["task_id"], item["status"]) == ("wait", running, "interrupted")
         assert jobs.submit("client", "run", first, message="wait") == interrupted
         data = _wait(jobs, decision, "succeeded")["result"]["data"]
-        assert data["client_id"] == "client" and data["approved"] is False and data["operation_id"] == "op"
+        assert data["client_id"] == "client" and data["message"] == "after restart"
 
 
 def test_jobs_reject_modified_payload(tmp_path: Path) -> None:

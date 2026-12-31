@@ -19,6 +19,12 @@ internal sealed class OverviewViewModel : PageViewModel
     public bool Connected { get; private set; }
     public ActivityRow[] Pending { get; private set; } = [];
     public ActivityRow[] Recent { get; private set; } = [];
+    private bool pendingReady;
+    private bool recentReady;
+    public bool ShowPendingEmpty => pendingReady && !Busy && Pending.Length == 0;
+    public bool ShowRecentEmpty => recentReady && !Busy && Recent.Length == 0;
+    public string PendingEmpty => English ? "No pending requests in latest 50" : "Среди последних 50 заявок нет ожидающих";
+    public string RecentEmpty => English ? "No recent events" : "Событий пока нет";
     public string Tooltip { get; private set; } = "";
     public DesktopText Text => DesktopText.For(English);
     public string Account { get; private set; } = "";
@@ -91,10 +97,7 @@ internal sealed class OverviewViewModel : PageViewModel
                 : data.GetProperty("items").EnumerateArray().Take(5)
                     .Select(item => new ActivityRow($"{item.GetProperty("action")}   ·   {item.GetProperty("actor")}",
                         ReportRows.Date(item.GetProperty("timestamp").GetString())));
-            string empty = requests
-                ? English ? "No pending requests in latest 50" : "Среди последних 50 заявок нет ожидающих"
-                : English ? "No recent events" : "Событий пока нет";
-            result = rows.DefaultIfEmpty(new ActivityRow(empty, "")).ToArray();
+            result = rows.ToArray();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -106,9 +109,20 @@ internal sealed class OverviewViewModel : PageViewModel
             result = [new ActivityRow(Text.Unavailable, "")];
         }
         if (Token.IsCancellationRequested || cancellationToken.IsCancellationRequested) return;
-        if (requests) Pending = result;
-        else Recent = result;
-        Changed(requests ? nameof(Pending) : nameof(Recent));
+        if (requests)
+        {
+            Pending = result;
+            pendingReady = true;
+            Changed(nameof(Pending));
+            Changed(nameof(ShowPendingEmpty));
+        }
+        else
+        {
+            Recent = result;
+            recentReady = true;
+            Changed(nameof(Recent));
+            Changed(nameof(ShowRecentEmpty));
+        }
     }
 
     public override void Dispose()

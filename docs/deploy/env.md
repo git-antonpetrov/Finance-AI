@@ -65,19 +65,30 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 
 ### Пользовательский контур
 
-Переменные относятся к [мобильному API](../architecture/user-server.md). Отдельной переменной для домена нет: API доступен на `ADMIN_DOMAIN` и `ADMIN_LOCAL_DOMAIN` под путём `/user/v1/`.
+Переменные относятся к [мобильному API](../architecture/user-server.md). При `USER_API_ENABLED=true` Caddy открывает отдельные имена `USER_DOMAIN` и `ENROLL_DOMAIN`. Совместимый путь `/user/v1/` на `ADMIN_DOMAIN` и `ADMIN_LOCAL_DOMAIN` сохраняется для прежних пользовательских сертификатов.
 
 | Переменная | Назначение |
 | --- | --- |
-| `USER_API_ENABLED` | `true` открывает маршрут Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения отклоняют `setup_env.py` и инициализация PostgreSQL. При `true` выпуск автоматически включает профиль `user` и проверяет [ключи оператора](../architecture/user-server.md#ключи-оператора) |
+| `USER_API_ENABLED` | `true` открывает маршруты Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения отклоняют `setup_env.py` и инициализация PostgreSQL. При `true` выпуск автоматически включает профиль `user` и проверяет [ключи оператора](../architecture/user-server.md#ключи-оператора) |
 | `COMPOSE_PROFILES` | Список профилей в `.env` через запятую, по умолчанию пуст. Допустимы `tools`, `connectors` и вместе с `connectors` явно выбранные `web`, `tinvest`, `tbank`, `sber`, `alfa`, `vtb`. Явный `user` допустим только при `USER_API_ENABLED=true`. Подстановка `*` запрещена |
-| `PROXY_USER_SECRET` | Внутренний секрет между `caddy-app` и `user-edge`. Не менее 32 символов ASCII, из них не менее 16 разных. `setup_env.py` заполняет пустое значение и отклоняет совпадение с `PROXY_APP_SECRET` или `PROXY_RAG_SECRET` |
+| `USER_DOMAIN` | Публичное DNS-имя мобильного API с клиентским сертификатом. В примере `user.finance-ai.site`. `setup_env.py` требует DNS-имя и отклоняет совпадение с `ENROLL_DOMAIN`, `ADMIN_DOMAIN` или `ADMIN_LOCAL_DOMAIN` |
+| `ENROLL_DOMAIN` | Публичное DNS-имя самостоятельной регистрации без клиентского сертификата. В примере `enroll.finance-ai.site`. Те же правила уникальности, что у `USER_DOMAIN` |
+| `PROXY_USER_SECRET` | Внутренний секрет между `caddy-app` и `user-edge` для `/user/v1/*`. Не менее 32 символов ASCII, из них не менее 16 разных. `setup_env.py` заполняет пустое значение |
+| `PROXY_ENROLL_SECRET` | Внутренний секрет между `caddy-app` и `user-edge` для входа `ENROLL_DOMAIN`. Те же требования к длине и алфавиту |
+| `USER_SIGNER_SECRET` | Секрет Unix-сокета `user-signer`. Те же требования к длине и алфавиту |
+| `USER_DELIVERY_SECRET` | Секрет Unix-сокета `user-delivery`. Те же требования к длине и алфавиту. `setup_env.py` заполняет пустые значения `PROXY_USER_SECRET`, `PROXY_ENROLL_SECRET`, `USER_SIGNER_SECRET` и `USER_DELIVERY_SECRET` и отклоняет совпадение любых из `PROXY_APP_SECRET`, `PROXY_RAG_SECRET`, `PROXY_USER_SECRET`, `PROXY_ENROLL_SECRET`, `USER_SIGNER_SECRET` и `USER_DELIVERY_SECRET` |
 | `USER_DB_PASSWORD` | Пароль роли `user_app`, отличный от паролей других ролей PostgreSQL. `setup_env.py` заполняет пустое значение и отклоняет повтор пароля или шаблон `change_this_*` |
-| `USER_CA_FILE` | Корневой сертификат для проверки PostgreSQL и устройств, `/app/certs/ca.crt` |
+| `USER_DELIVERY_EMAIL_FROM` | Адрес отправителя Cloudflare Email Sending. Пустое значение закрывает канал почты |
+| `USER_DELIVERY_CLOUDFLARE_ACCOUNT_ID` | Идентификатор аккаунта Cloudflare, 32 шестнадцатеричных символа. Пустое значение закрывает канал почты |
+| `USER_DELIVERY_CLOUDFLARE_TOKEN` | Токен Cloudflare Email Sending. Пустое значение закрывает канал почты. Канал открывается только при всех трёх заполненных почтовых переменных |
+| `USER_DELIVERY_SMSRU_API_ID` | Ключ API SMS.RU. Пустое значение закрывает канал SMS |
+| `USER_DELIVERY_SMSRU_FROM` | Имя отправителя SMS.RU. Пустое значение закрывает канал SMS. Канал открывается только при обоих заполненных SMS-переменных |
+| `USER_CA_FILE` | Корневой сертификат платформы для проверки PostgreSQL и прежних устройств, `/app/certs/ca.crt` |
+| `USER_DEVICE_CA_FILE` | Открытый сертификат изолированного `user-ca`, `/app/user-ca/ca.crt` |
 | `USER_API_KEY_FILE`, `USER_PROOF_KEY_FILE` | Закрытые ключи подписи запросов и доказательств, `/app/keys/api.key` и `/app/keys/proof.key` |
 | `USER_STATE_KEY_FILE` | Ключ шифрования `user_db`, `/app/state/user.key` |
 
-Пути к файлам Compose задаёт сам, поэтому изменение этих строк в `.env` не влияет на контейнер. [Файлы ключей](../architecture/user-server.md#ключи-оператора) создаёт оператор.
+Пути к файлам Compose задаёт сам, поэтому изменение этих строк в `.env` не влияет на контейнер. [Файлы ключей](../architecture/user-server.md#ключи-оператора) создаёт оператор. Каналы доставки по умолчанию выключены: `setup_env.py` не заполняет `USER_DELIVERY_*`, а пустые значения оставляют соответствующий канал закрытым.
 
 ## 2. PostgreSQL и pgAdmin
 
@@ -128,7 +139,7 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 | `PROXY_APP_SECRET` | Внутренний секрет между `caddy-app` и `app-server` |
 | `PROXY_RAG_SECRET` | Внутренний секрет между `caddy-rag` и `rag-api` |
 | `RAG_API_DB_PASSWORD` | Пароль минимальной роли PostgreSQL `rag_api_app` для сервиса `rag-api` |
-| `ADMIN_DOMAIN` | Публичное DNS-имя входа. Шаблон для нового VPS задаёт `admin.finance-ai.site`. При пустом значении применяется совместимый резервный адрес `admin.fin-ai-agent.ru`. До 64 символов для `CN`. Обслуживает административный вход и мобильный API. Управляет сайтом Caddy, `CN` и `SAN` его сертификата, `SAN` сертификата административного API и CORS обоих API |
+| `ADMIN_DOMAIN` | Публичное DNS-имя входа. Шаблон для нового VPS задаёт `admin.finance-ai.site`. При пустом значении применяется совместимый резервный адрес `admin.fin-ai-agent.ru`. До 64 символов для `CN`. Обслуживает административный вход и совместимый путь `/user/v1/` для прежних пользовательских сертификатов. Управляет сайтом Caddy, `CN` и `SAN` его сертификата, `SAN` сертификата административного API и CORS обоих API |
 | `ADMIN_LOCAL_DOMAIN` | Локальное DNS-имя входа. По умолчанию `admin.fin-ai-agent.local`. Входит в конфигурацию Caddy, SAN сертификатов Caddy и административного API, а также в CORS обоих API |
 | `CORS_ALLOWED_ORIGINS` | Дополнительные точные origin административного API. Пути, credentials и wildcard отклоняются |
 

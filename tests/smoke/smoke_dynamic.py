@@ -221,8 +221,10 @@ def offline(self, client, instruction, message, **kwargs):
         reply = {"route": "rag", "text": "Search"}
     elif tools:
         selected, = tools
-        reply = {"route": "external", "tool_id": selected["tool_id"],
-                 "arguments": {"message": selected["description"]}}
+        args = {"message": selected["description"]}
+        if selected.get("effect") == "write":
+            args.update(recipient="Demo", amount="10.00", currency="RUB", fee="0.00")
+        reply = {"route": "external", "tool_id": selected["tool_id"], "arguments": args}
     message = SimpleNamespace(role="assistant", content=json.dumps(reply), tool_calls=[])
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
 
@@ -293,12 +295,28 @@ def publish(
     directory: Path, key: Ed25519PrivateKey, tool: str, revision: int, description: str | None, *, enabled: bool = True, write: bool = False
 ) -> None:
     """Атомарно меняет только каталог коннектора. Закрытый ключ не попадает в контейнеры."""
-    schema = {
+    output_schema = {
         "type": "object",
         "properties": {"message": {"type": "string"}},
         "required": ["message"],
         "additionalProperties": False,
     }
+    input_schema = (
+        {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string"},
+                "recipient": {"type": "string"},
+                "amount": {"type": "string"},
+                "currency": {"type": "string"},
+                "fee": {"type": "string"},
+            },
+            "required": ["message", "recipient", "amount", "currency", "fee"],
+            "additionalProperties": False,
+        }
+        if write
+        else output_schema
+    )
     tools = (
         []
         if description is None
@@ -314,8 +332,8 @@ def publish(
                 "supports_status": write,
                 "owners": ["client-1"],
                 "enabled": enabled,
-                "input_schema": schema,
-                "output_schema": schema,
+                "input_schema": input_schema,
+                "output_schema": output_schema,
             }
         ]
     )
@@ -575,18 +593,26 @@ def verify_write(api: RuntimeClient, driver: str, tool: str, initial: str) -> No
             assert events.splitlines() == expected, events
 
         check_events()
-        states = ("uncertain", "succeeded", "succeeded") if approved else ("rejected",)
-        for state in states:
-            receipt = api.request(f"/v1/dialogs/{thread}/decisions", "operations:decide", {**refs, "approved": approved})
-            result = api.wait_for_result(receipt)
-            assert result["status"] == ("operation_completed" if state == "succeeded" else "operation_" + state), result
-            assert result["external_data"]["operation_id"] == op and result["external_data"]["status"] == state
-            if state == "uncertain":
-                expected.append(f"{tool} Lost {op}")
-            elif state == "succeeded" and expected[-1] == f"{tool} Lost {op}":
-                expected.append(f"{tool} get_status {op}")
-            check_events()
-    print("PASS rejection, lost response, reconciliation and replay", flush=True)
+        state = "uncertain" if approved else "rejected"
+        receipt = api.request(f"/v1/dialogs/{thread}/decisions", "operations:decide", {**refs, "approved": approved})
+        result = api.wait_for_result(receipt)
+        assert result["status"] == "operation_" + state, result
+        assert result["external_data"]["operation_id"] == op and result["external_data"]["status"] == state
+        if state == "uncertain":
+            expected.append(f"{tool} Lost {op}")
+        check_events()
+        # Повторное решение с новым request_id запрещено схемой 5 и не вызывает драйвер повторно.
+        denied = api.batch(
+            [api.sign("client-1", f"/v1/dialogs/{thread}/decisions", "operations:decide", {**refs, "approved": approved}, expected=409)]
+        )
+        assert denied == [{"detail": "decision_conflict"}], denied
+        check_events()
+        if approved:
+            unresolved = api.batch(
+                [api.sign("client-1", "/v1/decisions/unresolved", "decisions:read", {"limit": 10, "cursor": None}, expected=200)]
+            )[0]
+            assert any(item["operation_id"] == op and item["state"] == "unknown" for item in unresolved["items"]), unresolved
+    print("PASS rejection, lost response, unknown status and replay protection", flush=True)
 
 
 def main() -> None:

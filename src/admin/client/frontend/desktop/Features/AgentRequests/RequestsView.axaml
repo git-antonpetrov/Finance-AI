@@ -29,6 +29,11 @@
         <Style Selector="ListBoxItem">
           <Setter Property="Padding" Value="0"/>
           <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+          <Setter Property="Background" Value="Transparent"/>
+        </Style>
+        <Style Selector="ListBoxItem:focus">
+          <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+          <Setter Property="BorderThickness" Value="2"/>
         </Style>
       </ListBox.Styles>
       <ListBox.ItemTemplate>

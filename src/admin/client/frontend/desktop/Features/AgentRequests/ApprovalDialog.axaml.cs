@@ -8,15 +8,11 @@ namespace FinancialAdmin.Desktop;
 /// <summary>Связывает разметку с моделью раздела и системными диалогами.</summary>
 internal sealed partial class ApprovalDialog : UserControl
 {
-    private CancellationTokenSource? toastCts;
-
     public ApprovalDialog() => InitializeComponent();
 
     internal Action? Return { get; init; }
-    internal TimeSpan ToastDuration { get; set; } = TimeSpan.FromMilliseconds(2500);
-    internal TimeSpan ToastFadeDuration { get; set; } = TimeSpan.FromMilliseconds(170);
 
-    /// <summary>Показывает верхний тост ошибки в диалоге с плавным появлением и автоскрытием.</summary>
+    /// <summary>Показывает ошибку в закреплённой полосе состояния диалога без сдвига содержимого.</summary>
     internal void ShowToast(string text)
     {
         if (string.IsNullOrEmpty(text))
@@ -24,61 +20,17 @@ internal sealed partial class ApprovalDialog : UserControl
             HideToast();
             return;
         }
-        CancelToast();
-        var cts = new CancellationTokenSource();
-        toastCts = cts;
         Warning.Text = text;
-        _ = RunToastAsync(cts);
+        ApprovalNotice.Classes.Set("error", true);
+        ApprovalNotice.Height = 96;
     }
 
-    /// <summary>Управляет жизненным циклом тоста в диалоге: fade-in, удержание и fade-out.</summary>
-    private async Task RunToastAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            ApprovalNotice.IsHitTestVisible = true;
-            await Shell.FadeAsync(ApprovalNotice, ApprovalNotice.Opacity, 1, ToastFadeDuration, cts.Token);
-            if (ToastDuration > TimeSpan.Zero)
-                await Task.Delay(ToastDuration, cts.Token);
-            ApprovalNotice.IsHitTestVisible = false;
-            await Shell.FadeAsync(ApprovalNotice, ApprovalNotice.Opacity, 0, ToastFadeDuration, cts.Token);
-        }
-        catch (OperationCanceledException) { }
-        finally
-        {
-            if (toastCts == cts)
-            {
-                ApprovalNotice.IsHitTestVisible = false;
-                ApprovalNotice.Opacity = 0;
-                toastCts = null;
-            }
-            cts.Dispose();
-        }
-    }
-
-    /// <summary>Скрывает тост диалога и останавливает активный таймер.</summary>
+    /// <summary>Очищает текст полосы состояния и сохраняет зарезервированную высоту.</summary>
     private void HideToast()
     {
-        CancelToast();
-        ApprovalNotice.IsHitTestVisible = false;
-        ApprovalNotice.Opacity = 0;
-    }
-
-    /// <summary>Отменяет активный таймер или анимацию тоста.</summary>
-    private void CancelToast()
-    {
-        var previous = toastCts;
-        toastCts = null;
-        if (previous == null) return;
-        try { previous.Cancel(); }
-        catch (ObjectDisposedException) { }
-    }
-
-    /// <summary>Останавливает таймер тоста при отсоединении диалога от визуального дерева.</summary>
-    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
-    {
-        HideToast();
-        base.OnDetachedFromVisualTree(e);
+        Warning.Text = "";
+        ApprovalNotice.Classes.Set("error", false);
+        ApprovalNotice.Height = 96;
     }
 
     /// <summary>Выбирает локальный файл только для текущей страницы.</summary>

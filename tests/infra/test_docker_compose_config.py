@@ -8,6 +8,7 @@ import subprocess
 import pytest
 import yaml
 
+from scripts.deploy.setup_env import setup_vps
 from src.connectors.browser.banks import ORIGINS
 
 
@@ -444,7 +445,7 @@ def test_user_services_share_only_dedicated_networks() -> None:
     assert mount.startswith("/tmp:") and "noexec" in mount and "mode=700" in mount
     assert {"user_server_keys:/app/keys:ro", "user_state:/app/state:ro"} <= set(services["user-server"]["volumes"])
     probe = services["user-server"]["healthcheck"]["test"][-1]
-    for path in ("user-mobile/mobile", "user-issue/issue", "user-check/check", "run/runtime"):
+    for path in ("user-mobile/mobile", "user-issue/issue", "user-check/check", "run/runtime", "user-delivery/delivery"):
         assert f"test -S /app/{path}.sock" in probe
     probe = services["user-edge"]["healthcheck"]["test"][-1]
     assert "('127.0.0.1', 8080)" in probe and "/app/user-mobile/mobile.sock" in probe
@@ -468,6 +469,14 @@ def test_user_build_context_is_an_allowlist(service: str) -> None:
     path = Path(__file__).resolve().parents[2] / "src" / service / "Dockerfile.dockerignore"
     assert path.read_text(encoding="utf-8").splitlines() == [
         "**", "!src/common/**/*.py", f"!src/{service}/**/*.py", f"!src/{service}/requirements.txt", "**/__pycache__/",
+    ]
+
+
+def test_user_delivery_build_context_is_an_allowlist() -> None:
+    """Передаёт сборке доставки только её код и список зависимостей."""
+    path = Path(__file__).resolve().parents[2] / "src" / "user_delivery" / "Dockerfile.dockerignore"
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        "**", "!src/user_delivery/**/*.py", "!src/user_delivery/requirements.txt", "**/__pycache__/",
     ]
 
 
@@ -601,10 +610,28 @@ def test_vector_worker_does_not_receive_proxy_secret():
     ):
         assert any(required in item for item in worker_env), required
 
-    for name, secret in (("app", "PROXY_APP_SECRET"), ("rag", "PROXY_RAG_SECRET")):
-        for service in (f"caddy-{name}", "app-server" if name == "app" else "rag-api"):
-            env = services[service]["environment"]
-            assert {item.split("=")[0] for item in env if item.startswith("PROXY_")} == ({secret, "PROXY_USER_SECRET"} if service == "caddy-app" else {secret})
+    recipients = {
+        "PROXY_APP_SECRET": {"app-server", "caddy-app"},
+        "PROXY_RAG_SECRET": {"rag-api", "caddy-rag"},
+        "PROXY_USER_SECRET": {"user-edge", "caddy-app"},
+        "PROXY_ENROLL_SECRET": {"user-edge", "caddy-app"},
+        "USER_SIGNER_SECRET": {"user-server", "user-signer"},
+        "USER_DELIVERY_SECRET": {"user-server", "user-delivery"},
+    }
+    for service, spec in services.items():
+        assert "env_file" not in spec
+        env = spec.get("environment", {})
+        entries = env.items() if isinstance(env, dict) else (item.split("=", 1) for item in env)
+        received = {
+            key: value
+            for key, value in entries
+            if key.startswith("PROXY_") or key in {"USER_SIGNER_SECRET", "USER_DELIVERY_SECRET"}
+        }
+        assert set(received) == {key for key, names in recipients.items() if service in names}, service
+        for key, value in received.items():
+            assert value.startswith("${" + key + ":"), service
+        for key, names in recipients.items():
+            assert (("${" + key + ":") in str(spec)) == (service in names)
     assert "rag_api_certs:/certs:ro" in services["rag-api"]["volumes"]
     admin_env = services["app-server"]["environment"]
     assert any("PROXY_APP_SECRET" in item for item in admin_env)
@@ -971,3 +998,85 @@ def test_app_server_and_vector_worker_hardening_and_minio_least_privilege() -> N
     assert "mc admin user add storage vector-worker" in setup_text
     assert "mc admin policy attach storage vector-worker --user vector-worker" in setup_text
 
+
+
+def test_user_signer_has_private_storage_and_restricted_socket() -> None:
+    """Проверяет владельцев томов, отсутствие сети и зависимость запуска от подписанта."""
+    services = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_bytes())["services"]
+    signer = services["user-signer"]
+    assert signer["profiles"] == ["user"] and signer["network_mode"] == "none"
+    assert "networks" not in signer and "ports" not in signer
+    assert signer["read_only"] and signer["user"] == "10001:10001" and signer["cap_drop"] == ["ALL"]
+    assert signer["entrypoint"] == ["python", "user_device_issuer.py"]
+    assert set(signer["volumes"]) == {
+        "user_signer_data:/var/lib/user-signer", "user_signer_socket:/run/user-signer", "user_ca_public:/export/user-ca",
+    }
+    for volume, owners in {
+        "user_signer_data": {"user-signer"},
+        "user_signer_socket": {"user-signer", "user-server"},
+        "user_ca_public": {"user-signer", "user-server", "caddy-app"},
+        "user_enroll_socket": {"user-edge", "user-server"},
+    }.items():
+        mounts = {name: mount for name, spec in services.items() for mount in spec.get("volumes", [])
+                  if isinstance(mount, str) and mount.startswith(volume + ":")}
+        assert set(mounts) == owners
+        for owner, mount in mounts.items():
+            if owner != ("user-server" if volume == "user_enroll_socket" else "user-signer"):
+                assert mount.endswith(":ro")
+    assert services["user-server"]["depends_on"]["user-signer"] == {"condition": "service_healthy"}
+    assert services["caddy-app"]["depends_on"]["user-signer"] == {"condition": "service_healthy", "required": False}
+
+
+def test_user_delivery_has_private_storage_restricted_socket_and_egress() -> None:
+    """Проверяет изоляцию доставки: свой том, сокет только с user-server и исходящая сеть."""
+    compose = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_bytes())
+    services, networks = compose["services"], compose["networks"]
+    delivery = services["user-delivery"]
+    assert delivery["profiles"] == ["user"] and delivery["networks"] == ["user_delivery_net"]
+    assert "ports" not in delivery and not networks["user_delivery_net"].get("internal")
+    assert delivery["read_only"] and delivery["user"] == "10001:10001" and delivery["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in delivery["security_opt"]
+    assert delivery["environment"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert set(delivery["volumes"]) == {
+        "user_delivery_data:/var/lib/user-delivery", "user_delivery_socket:/app/user-delivery",
+    }
+    forbidden_volumes = {
+        "postgres_data", "redis_data", "minio_data", "root_ca_data", "certs_data", "user_signer_socket",
+        "user_signer_data", "user_server_keys", "user_state", "agent_runtime_socket",
+    }
+    mounted = {mount.split(":")[0] for spec in (delivery,) for mount in spec.get("volumes", [])}
+    assert mounted.isdisjoint(forbidden_volumes)
+    env = delivery["environment"]
+    assert "USER_DELIVERY_SECRET" in env and "USER_SIGNER_SECRET" not in env
+    assert "USER_DB_PASSWORD" not in env and "POSTGRES_PASSWORD" not in env
+    for volume, owners in {
+        "user_delivery_data": {"user-delivery"},
+        "user_delivery_socket": {"user-delivery", "user-server"},
+    }.items():
+        mounts = {name: mount for name, spec in services.items() for mount in spec.get("volumes", [])
+                  if isinstance(mount, str) and mount.startswith(volume + ":")}
+        assert set(mounts) == owners
+        for owner, mount in mounts.items():
+            if owner != "user-delivery":
+                assert mount.endswith(":ro")
+    members = {name for name, spec in services.items() if "user_delivery_net" in spec.get("networks", ())}
+    assert members == {"user-delivery"}
+    assert services["user-server"]["depends_on"]["user-delivery"] == {"condition": "service_healthy"}
+    assert "user_delivery_socket:/app/user-delivery:ro" in services["user-server"]["volumes"]
+
+
+@pytest.mark.parametrize("settings", [
+    "ADMIN_LOCAL_DOMAIN=admin.example.org\nUSER_DOMAIN=ADMIN.EXAMPLE.ORG",
+    "ADMIN_DOMAIN=admin.example.org\nENROLL_DOMAIN=admin.example.org",
+    "USER_DOMAIN=user.example.org\nENROLL_DOMAIN=USER.example.org",
+    "PROXY_ENROLL_SECRET=duplicate\nPROXY_USER_SECRET=duplicate",
+    "PROXY_ENROLL_SECRET=duplicate\nUSER_SIGNER_SECRET=duplicate",
+    "PROXY_ENROLL_SECRET=duplicate\nUSER_DELIVERY_SECRET=duplicate",
+])
+def test_setup_rejects_shared_mobile_authority(tmp_path: Path, settings: str) -> None:
+    """Не сохраняет конфигурацию, смешивающую домены или полномочия сервисов."""
+    path = tmp_path / ".env"
+    path.write_text(settings, encoding="utf-8")
+    with pytest.raises(ValueError, match="USER_DOMAIN|PROXY_ENROLL_SECRET"):
+        setup_vps(str(tmp_path))
+    assert path.read_text(encoding="utf-8") == settings

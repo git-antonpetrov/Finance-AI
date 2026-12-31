@@ -29,7 +29,7 @@
                                 <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="ui:FilterOption">
-                                        <Button Margin="0,0,8,0" FontSize="13" Padding="10,5" Content="{Binding Label}" Classes.accent="{Binding Selected}" MinHeight="27" Click="Filter" Tag="level"/>
+                                        <Button Margin="0,0,8,0" FontSize="13" Padding="10,5" Content="{Binding Label}" Classes.accent="{Binding Selected}" MinHeight="36" Click="Filter" Tag="level"/>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>

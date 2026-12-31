@@ -1,0 +1,159 @@
+<Solution>
+  <Folder Name="/Configuration/" />
+  <Folder Name="/Configuration/Code Quality/">
+    <File Path="../.flake8" />
+    <File Path="../pyproject.toml" />
+    <File Path="../pyrightconfig.json" />
+  </Folder>
+  <Folder Name="/Configuration/Containers/">
+    <File Path="../docker-compose.yml" />
+    <File Path="../.dockerignore" />
+  </Folder>
+  <Folder Name="/Configuration/Development/">
+    <File Path="../.env.example" />
+    <File Path="../requirements.txt" />
+  </Folder>
+  <Folder Name="/Configuration/Development/Visual Studio/">
+    <File Path="coverage.csv" />
+  </Folder>
+  <Folder Name="/Configuration/Git/">
+    <File Path="../.gitattributes" />
+    <File Path="../.gitignore" />
+  </Folder>
+  <Folder Name="/Configuration/Local/">
+    <File Path="../.env" />
+  </Folder>
+  <Folder Name="/Configuration/Local/Data/">
+    <File Path="../data/gcp-service-account.json" />
+  </Folder>
+  <Folder Name="/Configuration/Testing/">
+    <File Path="../pytest.ini" />
+  </Folder>
+  <Folder Name="/Documentation/">
+    <File Path="../docs/README.md" />
+  </Folder>
+  <Folder Name="/Documentation/Architecture/">
+    <File Path="../docs/architecture/admin-api.md" />
+    <File Path="../docs/architecture/connectors.md" />
+    <File Path="../docs/architecture/gramine.md" />
+    <File Path="../docs/architecture/runtime-api.md" />
+    <File Path="../docs/architecture/runtime.md" />
+    <File Path="../docs/architecture/src.md" />
+    <File Path="../docs/architecture/storage.md" />
+    <File Path="../docs/architecture/tools.md" />
+    <File Path="../docs/architecture/user-client.md" />
+    <File Path="../docs/architecture/user-server.md" />
+  </Folder>
+  <Folder Name="/Documentation/Deployment/">
+    <File Path="../docs/deploy/env.md" />
+    <File Path="../docs/deploy/local.md" />
+    <File Path="../docs/deploy/monitoring.md" />
+    <File Path="../docs/deploy/vps.md" />
+  </Folder>
+  <Folder Name="/Documentation/Development/">
+    <File Path="../docs/development/agents.md" />
+    <File Path="../docs/development/client-acceptance.md" />
+    <File Path="../docs/development/visual-studio.md" />
+  </Folder>
+  <Folder Name="/Documentation/Development/Client Baseline/">
+    <File Path="../docs/development/client-baseline/README.md" />
+    <File Path="../docs/development/client-baseline/api.md" />
+    <File Path="../docs/development/client-baseline/files.txt" />
+    <File Path="../docs/development/client-baseline/lifecycle.md" />
+  </Folder>
+  <Folder Name="/Documentation/Development/Client Baseline/Screens/">
+    <File Path="../docs/development/client-baseline/screens/README.md" />
+  </Folder>
+  <Folder Name="/Documentation/Development/Client Baseline/Screens/EN/">
+    <File Path="../docs/development/client-baseline/screens/en/audit.png" />
+    <File Path="../docs/development/client-baseline/screens/en/catalog.png" />
+    <File Path="../docs/development/client-baseline/screens/en/checks.png" />
+    <File Path="../docs/development/client-baseline/screens/en/containers.png" />
+    <File Path="../docs/development/client-baseline/screens/en/documents.png" />
+    <File Path="../docs/development/client-baseline/screens/en/empty.png" />
+    <File Path="../docs/development/client-baseline/screens/en/enclave.png" />
+    <File Path="../docs/development/client-baseline/screens/en/error.png" />
+    <File Path="../docs/development/client-baseline/screens/en/forbidden.png" />
+    <File Path="../docs/development/client-baseline/screens/en/home.png" />
+    <File Path="../docs/development/client-baseline/screens/en/loading.png" />
+    <File Path="../docs/development/client-baseline/screens/en/login.png" />
+    <File Path="../docs/development/client-baseline/screens/en/logs.png" />
+    <File Path="../docs/development/client-baseline/screens/en/network.png" />
+    <File Path="../docs/development/client-baseline/screens/en/offline.png" />
+    <File Path="../docs/development/client-baseline/screens/en/reconnected.png" />
+    <File Path="../docs/development/client-baseline/screens/en/requests.png" />
+    <File Path="../docs/development/client-baseline/screens/en/resources.png" />
+    <File Path="../docs/development/client-baseline/screens/en/scale-125.png" />
+    <File Path="../docs/development/client-baseline/screens/en/scale-150.png" />
+    <File Path="../docs/development/client-baseline/screens/en/scale-200.png" />
+    <File Path="../docs/development/client-baseline/screens/en/settings.png" />
+    <File Path="../docs/development/client-baseline/screens/en/small.png" />
+  </Folder>
+  <Folder Name="/Documentation/Development/Client Baseline/Screens/RU/">
+    <File Path="../docs/development/client-baseline/screens/ru/audit.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/catalog.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/checks.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/containers.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/documents.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/empty.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/enclave.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/error.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/forbidden.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/home.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/loading.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/login.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/logs.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/network.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/offline.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/reconnected.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/requests.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/resources.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/scale-125.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/scale-150.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/scale-200.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/settings.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/setup.png" />
+    <File Path="../docs/development/client-baseline/screens/ru/small.png" />
+  </Folder>
+  <Folder Name="/Documentation/RAG/">
+    <File Path="../docs/rag/document-processing.md" />
+    <File Path="../docs/rag/rag.md" />
+  </Folder>
+  <Folder Name="/Documentation/Repository/">
+    <File Path="../README.md" />
+    <File Path="../LICENSE" />
+  </Folder>
+  <Folder Name="/Documentation/Security/">
+    <File Path="../docs/security/docker-links.json" />
+    <File Path="../docs/security/network.md" />
+    <File Path="../docs/security/pki.md" />
+    <File Path="../docs/security/privacy.md" />
+  </Folder>
+  <Folder Name="/Source Code/" />
+  <Folder Name="/Source Code/Common/">
+    <Project Path="python/Shared Libraries.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="60cd0ace-7519-5d2e-ae32-c711e084e5d0">
+      <Build Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Source Code/User Client/">
+    <File Path="../src/user_client/.gitignore" />
+    <Project Path="../src/user_client/FinanceAI.csproj" />
+  </Folder>
+  <Folder Name="/Source Code/User Client/Core/">
+    <Project Path="../src/user_client/Core/FinanceAI.Core.csproj" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <File Path="../tests/README.md" />
+    <Project Path="python/Python Tests.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="dad6a15e-4858-568a-9517-9ff3847f65e1">
+      <Build Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Tests/Contracts/" />
+  <Folder Name="/Tests/Contracts/User Client/">
+    <File Path="../tests/contracts/user-client/wire.json" />
+  </Folder>
+  <Folder Name="/Tests/User Client/">
+    <File Path="../tests/user_client/.gitignore" />
+    <Project Path="../tests/user_client/FinanceAI.Tests.csproj" />
+  </Folder>
+</Solution>

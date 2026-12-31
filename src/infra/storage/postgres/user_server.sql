@@ -34,15 +34,20 @@ REVOKE ALL ON DATABASE admin_db, runtime_db FROM user_app;
 REVOKE ALL ON DATABASE user_db FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
 GRANT CONNECT ON DATABASE user_db TO user_app;
 REVOKE ALL ON SCHEMA public FROM PUBLIC, user_app;
+SELECT to_regnamespace('user_service') IS NOT NULL AS existing_users \gset
 CREATE SCHEMA IF NOT EXISTS user_service;
 CREATE TABLE IF NOT EXISTS user_service.schema_migrations (version integer PRIMARY KEY);
+LOCK TABLE user_service.schema_migrations IN EXCLUSIVE MODE;
+\if :existing_users
 DO $$
 BEGIN
-    IF EXISTS (SELECT FROM user_service.schema_migrations WHERE version <> 1) THEN
+    IF ARRAY(SELECT version FROM user_service.schema_migrations ORDER BY version)
+        NOT IN (ARRAY[1], ARRAY[1, 2]) THEN
         RAISE EXCEPTION 'Несовместимая версия схемы user_db';
     END IF;
 END
 $$;
+\endif
 SELECT NOT EXISTS (SELECT FROM user_service.schema_migrations WHERE version = 1) AS apply_users \gset
 \if :apply_users
 CREATE TABLE user_service.profiles (
@@ -108,12 +113,238 @@ CREATE TABLE user_service.outbox (
 CREATE INDEX outbox_pending ON user_service.outbox (next_attempt_at) WHERE completed_at IS NULL;
 INSERT INTO user_service.schema_migrations (version) VALUES (1);
 \endif
+SELECT NOT EXISTS (SELECT FROM user_service.schema_migrations WHERE version = 2) AS apply_identity \gset
+\if :apply_identity
+ALTER TABLE user_service.profiles
+    ADD COLUMN security_version bigint NOT NULL DEFAULT 1 CHECK (security_version > 0),
+    ADD COLUMN login_ciphertext bytea,
+    ADD COLUMN consent_version text,
+    ADD COLUMN consent_at timestamptz,
+    ADD CHECK ((consent_at IS NULL) = (consent_version IS NULL));
+ALTER TABLE user_service.sessions
+    ADD COLUMN security_version bigint NOT NULL DEFAULT 1 CHECK (security_version > 0);
+CREATE INDEX sessions_owner ON user_service.sessions (subject) WHERE revoked_at IS NULL;
+
+-- При продлении сохраняет логический идентификатор для обоих листов одного устройства.
+ALTER TABLE user_service.devices
+    ADD COLUMN device_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    ADD COLUMN not_after timestamptz,
+    ADD COLUMN overlap_until timestamptz,
+    ADD CHECK (overlap_until IS NULL OR not_after IS NULL OR overlap_until <= not_after);
+CREATE INDEX devices_owner ON user_service.devices (subject, device_id);
+
+CREATE TABLE user_service.verified_contacts (
+    subject uuid NOT NULL REFERENCES user_service.profiles,
+    channel text NOT NULL CHECK (channel IN ('email', 'sms')),
+    contact_hash bytea NOT NULL UNIQUE CHECK (octet_length(contact_hash) = 32),
+    contact_ciphertext bytea NOT NULL,
+    verified_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (subject, channel)
+);
+
+-- До регистрации и для фиктивной попытки профиль может отсутствовать.
+CREATE TABLE user_service.enrollments (
+    attempt_id uuid PRIMARY KEY,
+    purpose text NOT NULL CHECK (purpose IN ('register', 'add', 'recover', 'renew')),
+    subject uuid REFERENCES user_service.profiles,
+    security_version bigint CHECK (security_version > 0),
+    login_hash bytea NOT NULL CHECK (octet_length(login_hash) = 32),
+    contact_hash bytea CHECK (octet_length(contact_hash) = 32),
+    csr_sha256 bytea NOT NULL CHECK (octet_length(csr_sha256) = 32),
+    key_hash bytea NOT NULL CHECK (octet_length(key_hash) = 32),
+    source_fingerprint bytea,
+    is_decoy boolean NOT NULL DEFAULT false,
+    state text NOT NULL CHECK (state IN ('contact', 'password', 'factor', 'replacement', 'setup',
+        'backup_pending', 'ready', 'issuing', 'bound', 'cancelled', 'expired', 'conflict')),
+    payload_ciphertext bytea,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    resend_at timestamptz,
+    UNIQUE (attempt_id, subject),
+    UNIQUE (attempt_id, csr_sha256),
+    FOREIGN KEY (source_fingerprint, subject) REFERENCES user_service.devices (fingerprint, subject),
+    CHECK ((subject IS NULL) = (security_version IS NULL)),
+    CHECK ((purpose IN ('register', 'recover')) = (contact_hash IS NOT NULL)),
+    CHECK ((purpose = 'renew') = (source_fingerprint IS NOT NULL)),
+    CHECK (purpose <> 'renew' OR subject IS NOT NULL),
+    CHECK (expires_at > created_at AND expires_at <= created_at + interval '15 minutes'),
+    CHECK (state NOT IN ('issuing', 'bound') OR
+           (NOT is_decoy AND (purpose = 'register' OR subject IS NOT NULL))),
+    CHECK (state <> 'bound' OR subject IS NOT NULL)
+);
+CREATE INDEX enrollments_expiry ON user_service.enrollments (expires_at);
+CREATE UNIQUE INDEX reserved_login ON user_service.enrollments (login_hash)
+    WHERE purpose = 'register' AND state = 'issuing';
+CREATE UNIQUE INDEX reserved_contact ON user_service.enrollments (contact_hash)
+    WHERE purpose = 'register' AND state = 'issuing';
+CREATE UNIQUE INDEX issued_key ON user_service.enrollments (key_hash) WHERE state IN ('issuing', 'bound');
+
+CREATE TABLE user_service.issuance_admissions (
+    attempt_id uuid PRIMARY KEY,
+    csr_sha256 bytea NOT NULL,
+    request_id uuid NOT NULL UNIQUE,
+    mode text NOT NULL CHECK (mode IN ('first', 'add', 'replace', 'recover', 'renew')),
+    replace_device_id uuid,
+    payload_ciphertext bytea,
+    admitted_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    consumed_at timestamptz,
+    FOREIGN KEY (attempt_id, csr_sha256) REFERENCES user_service.enrollments (attempt_id, csr_sha256),
+    CHECK ((mode = 'replace') = (replace_device_id IS NOT NULL)),
+    CHECK (expires_at > admitted_at)
+);
+CREATE TABLE user_service.issuance_receipts (
+    attempt_id uuid PRIMARY KEY REFERENCES user_service.issuance_admissions,
+    fingerprint bytea NOT NULL UNIQUE CHECK (octet_length(fingerprint) = 32),
+    certificate bytea NOT NULL CHECK (octet_length(certificate) > 0),
+    not_after timestamptz NOT NULL,
+    received_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Связывает одноразовое доказательство с попыткой либо с листом и контекстом входа.
+CREATE TABLE user_service.challenges (
+    challenge_id uuid PRIMARY KEY,
+    purpose text NOT NULL CHECK (purpose IN ('register', 'recover', 'add', 'session', 'reauth',
+        'grant', 'contact', 'setup', 'backup')),
+    action text,
+    attempt_id uuid REFERENCES user_service.enrollments,
+    subject uuid REFERENCES user_service.profiles,
+    security_version bigint CHECK (security_version > 0),
+    fingerprint bytea,
+    access_hash bytea CHECK (octet_length(access_hash) = 32),
+    contact_hash bytea CHECK (octet_length(contact_hash) = 32),
+    verifier_hash bytea CHECK (octet_length(verifier_hash) = 32),
+    payload_ciphertext bytea,
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    consumed_at timestamptz,
+    cancelled_at timestamptz,
+    UNIQUE (challenge_id, subject),
+    FOREIGN KEY (fingerprint, subject) REFERENCES user_service.devices (fingerprint, subject),
+    FOREIGN KEY (attempt_id, subject) REFERENCES user_service.enrollments (attempt_id, subject),
+    CHECK ((attempt_id IS NOT NULL AND fingerprint IS NULL AND access_hash IS NULL
+            AND purpose IN ('register', 'recover', 'add', 'setup', 'backup'))
+        OR (attempt_id IS NULL AND subject IS NOT NULL AND security_version IS NOT NULL
+            AND fingerprint IS NOT NULL AND purpose NOT IN ('register', 'recover', 'add')
+            AND (purpose = 'session') = (access_hash IS NULL))),
+    CHECK (purpose NOT IN ('reauth', 'grant') OR action IS NOT NULL),
+    CHECK (purpose <> 'contact' OR contact_hash IS NOT NULL),
+    CHECK (consumed_at IS NULL OR cancelled_at IS NULL),
+    CHECK (expires_at > created_at AND expires_at <= created_at +
+           CASE WHEN purpose = 'backup' THEN interval '10 minutes' ELSE interval '5 minutes' END)
+);
+CREATE INDEX challenges_expiry ON user_service.challenges (expires_at);
+CREATE INDEX challenges_attempt ON user_service.challenges (attempt_id) WHERE attempt_id IS NOT NULL;
+CREATE TABLE user_service.delivery_outbox (
+    delivery_id uuid PRIMARY KEY,
+    challenge_id uuid NOT NULL UNIQUE REFERENCES user_service.challenges,
+    payload_ciphertext bytea,
+    state text NOT NULL DEFAULT 'queued' CHECK (state IN
+        ('queued', 'pending', 'unknown', 'accepted', 'rejected', 'expired', 'cancelled')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    attempted_at timestamptz,
+    CHECK (expires_at > created_at),
+    CHECK (state <> 'queued' OR payload_ciphertext IS NOT NULL),
+    CHECK (state IN ('queued', 'pending', 'unknown') OR payload_ciphertext IS NULL)
+);
+CREATE INDEX delivery_queued ON user_service.delivery_outbox (created_at) WHERE state = 'queued';
+
+CREATE TABLE user_service.factors (
+    factor_id uuid PRIMARY KEY,
+    subject uuid NOT NULL REFERENCES user_service.profiles,
+    setup_id uuid NOT NULL UNIQUE,
+    method text NOT NULL CHECK (method IN ('totp', 'passkey')),
+    credential_hash bytea CHECK (octet_length(credential_hash) = 32),
+    payload_ciphertext bytea,
+    last_step bigint CHECK (last_step >= 0),
+    sign_count bigint CHECK (sign_count >= 0),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    activated_at timestamptz,
+    revoked_at timestamptz,
+    FOREIGN KEY (setup_id, subject) REFERENCES user_service.challenges (challenge_id, subject),
+    CHECK ((method = 'passkey') = (credential_hash IS NOT NULL)),
+    CHECK (revoked_at IS NOT NULL OR payload_ciphertext IS NOT NULL)
+);
+CREATE UNIQUE INDEX factor_credential ON user_service.factors (credential_hash) WHERE revoked_at IS NULL;
+CREATE INDEX factors_owner ON user_service.factors (subject) WHERE revoked_at IS NULL;
+CREATE TABLE user_service.backup_sets (
+    set_id uuid PRIMARY KEY,
+    subject uuid NOT NULL REFERENCES user_service.profiles,
+    verify_number smallint NOT NULL CHECK (verify_number BETWEEN 1 AND 10),
+    confirmed_at timestamptz,
+    activated_at timestamptz,
+    revoked_at timestamptz,
+    UNIQUE (set_id, subject),
+    FOREIGN KEY (set_id, subject) REFERENCES user_service.challenges (challenge_id, subject),
+    CHECK (activated_at IS NULL OR confirmed_at IS NOT NULL)
+);
+CREATE UNIQUE INDEX active_backup_set ON user_service.backup_sets (subject)
+    WHERE activated_at IS NOT NULL AND revoked_at IS NULL;
+CREATE TABLE user_service.backup_codes (
+    set_id uuid NOT NULL,
+    subject uuid NOT NULL,
+    number smallint NOT NULL CHECK (number BETWEEN 1 AND 10),
+    verifier_hash bytea NOT NULL CHECK (octet_length(verifier_hash) = 32),
+    consumed_at timestamptz,
+    attempt_id uuid UNIQUE,
+    PRIMARY KEY (set_id, number),
+    FOREIGN KEY (set_id, subject) REFERENCES user_service.backup_sets (set_id, subject),
+    FOREIGN KEY (attempt_id, subject) REFERENCES user_service.enrollments (attempt_id, subject),
+    CHECK (attempt_id IS NULL OR consumed_at IS NOT NULL)
+);
+
+-- Сохраняет хеш контекста и запроса для сверки повторов без повторной выдачи секрета.
+CREATE TABLE user_service.request_receipts (
+    request_id uuid PRIMARY KEY,
+    request_hash bytea NOT NULL CHECK (octet_length(request_hash) = 32),
+    secret_issued boolean NOT NULL DEFAULT false,
+    response_ciphertext bytea,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (NOT secret_issued OR response_ciphertext IS NULL)
+);
+-- Сохраняет выбор до отправки в ядро независимо от жизненного цикла сессии.
+CREATE TABLE user_service.decision_submissions (
+    subject uuid NOT NULL REFERENCES user_service.profiles,
+    revision_hash bytea NOT NULL CHECK (octet_length(revision_hash) = 32),
+    request_id uuid NOT NULL,
+    request_hash bytea NOT NULL CHECK (octet_length(request_hash) = 32),
+    payload_ciphertext bytea NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    task_id uuid,
+    receipt_ciphertext bytea,
+    reconciled_at timestamptz,
+    PRIMARY KEY (subject, revision_hash),
+    UNIQUE (subject, request_id),
+    CHECK ((task_id IS NULL) = (receipt_ciphertext IS NULL))
+);
+INSERT INTO user_service.schema_migrations (version) VALUES (2);
+\endif
 REVOKE ALL ON SCHEMA user_service FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
 REVOKE ALL ON ALL TABLES IN SCHEMA user_service
     FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
 GRANT USAGE ON SCHEMA user_service TO user_app;
 GRANT SELECT ON user_service.schema_migrations TO user_app;
-GRANT SELECT, INSERT, UPDATE ON user_service.profiles, user_service.devices, user_service.connections,
-    user_service.owner_state, user_service.outbox TO user_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON user_service.sessions, user_service.throttles TO user_app;
+GRANT SELECT, INSERT, UPDATE ON user_service.connections, user_service.owner_state, user_service.outbox TO user_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON user_service.throttles TO user_app;
+GRANT SELECT, INSERT ON user_service.profiles, user_service.devices, user_service.sessions TO user_app;
+GRANT UPDATE (password_salt, password_hash, profile_ciphertext, security_version, login_ciphertext,
+    consent_version, consent_at) ON user_service.profiles TO user_app;
+GRANT UPDATE (subject, revoked_at, not_after, overlap_until) ON user_service.devices TO user_app;
+GRANT UPDATE (revoked_at, security_version) ON user_service.sessions TO user_app;
+GRANT SELECT, INSERT ON user_service.verified_contacts, user_service.enrollments,
+    user_service.issuance_admissions, user_service.issuance_receipts, user_service.challenges,
+    user_service.delivery_outbox, user_service.factors, user_service.backup_sets,
+    user_service.backup_codes, user_service.request_receipts, user_service.decision_submissions TO user_app;
+GRANT UPDATE (contact_hash, contact_ciphertext, verified_at) ON user_service.verified_contacts TO user_app;
+GRANT UPDATE (subject, security_version, state, payload_ciphertext, resend_at) ON user_service.enrollments TO user_app;
+GRANT UPDATE (consumed_at, payload_ciphertext) ON user_service.issuance_admissions TO user_app;
+GRANT UPDATE (attempts, consumed_at, cancelled_at, payload_ciphertext) ON user_service.challenges TO user_app;
+GRANT UPDATE (state, attempted_at, payload_ciphertext) ON user_service.delivery_outbox TO user_app;
+GRANT UPDATE (last_step, sign_count, activated_at, revoked_at, payload_ciphertext) ON user_service.factors TO user_app;
+GRANT UPDATE (confirmed_at, activated_at, revoked_at) ON user_service.backup_sets TO user_app;
+GRANT UPDATE (consumed_at, attempt_id) ON user_service.backup_codes TO user_app;
+GRANT UPDATE (secret_issued, response_ciphertext) ON user_service.request_receipts TO user_app;
+GRANT UPDATE (task_id, receipt_ciphertext, reconciled_at) ON user_service.decision_submissions TO user_app;
 COMMIT;

@@ -1,0 +1,4 @@
+**
+!src/user_delivery/**/*.py
+!src/user_delivery/requirements.txt
+**/__pycache__/

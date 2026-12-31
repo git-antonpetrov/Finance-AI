@@ -174,7 +174,10 @@ class _Gateway:
         assert tool == self.tool and client_id == "alice"
         assert confirmed == (tool.effect == "write" and method != "get_status")
         if method == "execute":
-            assert arguments == {"message": "+79991112233" if tool.disclose else "test"}
+            if tool.tool_id == "test.payment":
+                assert arguments == {"recipient": "Demo", "amount": "10.00", "currency": "RUB", "fee": "0.00"}
+            else:
+                assert arguments == {"message": "+79991112233" if tool.disclose else "test"}
         else:
             assert not arguments
         with self.path.open("a") as log:
@@ -237,13 +240,28 @@ class _Model:
         assert "external" in instruction and "external" in str(response_schema)
         assert "alice" not in message and "client-bank" not in message
         tool, = json.loads(message)["tools"]
-        return json.dumps({"route": "external", "tool_id": tool["tool_id"], "arguments": {"message": "test"}})
+        if tool["tool_id"] == "test.payment":
+            args = {"recipient": "Demo", "amount": "10.00", "currency": "RUB", "fee": "0.00"}
+        else:
+            args = {"message": "test"}
+        return json.dumps({"route": "external", "tool_id": tool["tool_id"], "arguments": args})
 
 
 def _execute(**kwargs: object) -> dict:
     """Заменяет платную модель и удалённый провайдер внутри дочернего процесса."""
     path = Path(os.environ["TEST_RUNTIME_STATE"]).with_suffix(".calls")
-    tool = _tool().model_copy(update={"tool_id": "test.payment"})
+    payment_schema = {
+        "type": "object",
+        "properties": {
+            "recipient": {"type": "string"},
+            "amount": {"type": "string"},
+            "currency": {"type": "string"},
+            "fee": {"type": "string"},
+        },
+        "required": ["recipient", "amount", "currency", "fee"],
+        "additionalProperties": False,
+    }
+    tool = _tool().model_copy(update={"tool_id": "test.payment", "input_schema": payment_schema})
     with (
         patch.object(execution, "VertexModel", return_value=_Model()),
         patch.object(execution.ExternalGateway, "from_env", return_value=_Gateway(path, tool)),
@@ -290,34 +308,52 @@ def test_signed_decision_across_restart(
     refs = {name: draft["confirmation"][name] for name in ("operation_id", "draft_hash")}
     path = f"{_DIALOGS}/{thread}/decisions"
     body = json.dumps({**refs, "approved": True}).encode()
-    for index, expected in enumerate(("operation_uncertain", "operation_completed", "operation_completed")):
-        with TestClient(service._create_app()) as client:
-            if index == downgrade:
-                _sync_entitlements(client, issuer, tier="Free", version=2)
-            if downgrade == 0:
-                expected = "operation_uncertain" if index == 1 else "operation_completed"
-                if index == 1:
-                    _sync_entitlements(client, issuer, tier="Pro", modes={"payment": "manual"}, version=3)
-            if downgrade == 1:
-                expected = "operation_uncertain"
-            receipt = client.post(path, headers=_signed(issuer, path, "operations:decide", body), content=body)
-            if downgrade == 0 and index == 0:
-                task_path = "/v1/tasks/" + receipt.json()["task_id"]
-                deadline = time.monotonic() + 40
-                while True:
-                    task = client.get(task_path, headers=_signed(issuer, task_path, "tasks:read")).json()
-                    if task["status"] not in {"queued", "running"}:
-                        break
-                    assert time.monotonic() < deadline
-                    time.sleep(0.1)
-                assert task["status"] == "failed" and task["error"] == "access_denied"
-                assert not calls.exists()
-                continue
+    with TestClient(service._create_app()) as client:
+        if downgrade == 0:
+            _sync_entitlements(client, issuer, tier="Free", version=2)
+        receipt = client.post(path, headers=_signed(issuer, path, "operations:decide", body), content=body)
+        assert receipt.status_code == 202, receipt.text
+        if downgrade == 0:
+            task_path = "/v1/tasks/" + receipt.json()["task_id"]
+            deadline = time.monotonic() + 40
+            while True:
+                task = client.get(task_path, headers=_signed(issuer, task_path, "tasks:read")).json()
+                if task["status"] not in {"queued", "running"}:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            assert task["status"] == "failed" and task["error"] == "access_denied"
+            assert not calls.exists()
+        else:
             result = _result(client, issuer, receipt.json()["task_id"])
-            assert result["status"] == expected, result
+            assert result["status"] == "operation_uncertain", result
             assert "79991112233" not in str(result)
-            if downgrade == 1 and index:
-                assert result["requires_manual_review"]
+        # Повторное решение с новым request_id запрещено схемой 5 (409 decision_conflict).
+        repeat = client.post(path, headers=_signed(issuer, path, "operations:decide", body), content=body)
+        assert repeat.status_code == 409 and repeat.json()["detail"] == "decision_conflict"
+    for index, expected in ((1, "operation_completed"), (2, "operation_completed")):
+        state_path = Path(os.environ["TEST_RUNTIME_STATE"])
+        if downgrade == 0:
+            expected = "operation_uncertain" if index == 1 else "operation_completed"
+            job_context = _seed_entitlement_and_job(
+                state_path, "alice", tier="Pro", modes={"payment": "manual"}, version=3,
+            )
+        elif downgrade == 1:
+            expected = "operation_uncertain"
+            job_context = _seed_entitlement_and_job(state_path, "alice", tier="Free", version=2)
+        elif downgrade == 2 and index == 2:
+            job_context = _seed_entitlement_and_job(state_path, "alice", tier="Free", version=2)
+        else:
+            job_context = _seed_entitlement_and_job(
+                state_path, "alice", tier="Pro", modes={"payment": "manual"}, version=1,
+            )
+        result = _execute(
+            client_id="alice", thread_id=thread, message=None, approved=True, job_context=job_context, **refs,
+        )
+        assert result["status"] == expected, result
+        assert "79991112233" not in str(result)
+        if downgrade == 1:
+            assert result["requires_manual_review"]
     methods = ("execute",) if downgrade == 1 else ("execute", "get_status")
     assert calls.read_text().splitlines() == [f"{method} {refs['operation_id']}" for method in methods]
 

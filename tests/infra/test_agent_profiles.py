@@ -10,9 +10,14 @@ import yaml
 
 from scripts.agents.sync_agents import ROOT, sync
 
-REVIEWERS = {"architect", "plan-reviewer", "bank-auditor", "deploy-auditor", "security-auditor", "code-reviewer"}
-LEADS = {"manager", "strategist", "dev-lead", "qa-lead"}
-WRITERS = {"backend-developer", "desktop-developer", "enclave-developer", "platform-developer", "test-author"}
+REVIEWERS = {
+    "ui-designer", "ux-designer", "design-reviewer",
+    "architect", "plan-reviewer", "bank-auditor", "deploy-auditor", "security-auditor", "code-reviewer",
+}
+LEADS = {"design-lead", "manager", "strategist", "dev-lead", "qa-lead"}
+WRITERS = {
+    "backend-developer", "desktop-developer", "enclave-developer", "mobile-developer", "platform-developer", "test-author",
+}
 
 
 def read_markdown(path: Path) -> tuple[dict, str]:
@@ -41,7 +46,7 @@ def test_role_discovery_and_permissions() -> None:
         for profile in (codex, cursor, gemini):
             assert profile["name"] == name
             assert profile["description"] == description
-        assert cursor.get("readonly", False) is (name in REVIEWERS | {"manager", "strategist"})
+        assert cursor.get("readonly", False) is (name in REVIEWERS | {"manager", "strategist", "design-lead"})
         assert cursor["model"] == gemini["model"] == "inherit"
         assert gemini["subagent"] and not gemini["mainAgent"]
         tools = set(gemini["tools"])

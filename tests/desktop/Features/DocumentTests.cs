@@ -270,7 +270,7 @@ public sealed class DocumentTests
         finally { window.Close(); }
     });
 
-    /// <summary>Проверяет отсутствие локального баннера в RequestsView и автоскрытие верхнего тоста в ApprovalDialog без сдвига контента.</summary>
+    /// <summary>Проверяет закреплённую полосу согласования: высота 96, живой текст и отсутствие сдвига содержимого.</summary>
     [Fact]
     public Task RequestsAndApprovalErrorBannersDoNotShiftContent() => AvaloniaHeadlessFixture.RunAsync(async () =>
     {
@@ -295,28 +295,28 @@ public sealed class DocumentTests
 
             requests.Batch = [requests.Rows[0]];
             var dialog = new ApprovalDialog { DataContext = requests };
-            Assert.Equal(TimeSpan.FromMilliseconds(2500), dialog.ToastDuration);
-            dialog.ToastDuration = TimeSpan.FromMilliseconds(120);
-            dialog.ToastFadeDuration = TimeSpan.FromMilliseconds(35);
             window.Content = dialog;
             window.UpdateLayout();
 
             var approvalContent = dialog.FindControl<Grid>("ApprovalContent")!;
             var approvalNotice = dialog.FindControl<Border>("ApprovalNotice")!;
             var warning = dialog.FindControl<TextBlock>("Warning")!;
+            var comment = dialog.FindControl<TextBox>("Comment")!;
+            Assert.Equal(96, approvalNotice.Height);
+            Assert.Equal(0, approvalNotice.ZIndex);
+            Assert.Contains(dialog.GetVisualDescendants().OfType<TextBlock>(),
+                block => block.Text == requests.Text.Comment);
+            Assert.Equal(requests.Text.Comment, Avalonia.Automation.AutomationProperties.GetName(comment));
             double dialogBeforeY = approvalContent.TranslatePoint(new Point(0, 0), window)!.Value.Y;
 
             dialog.ShowToast("Ошибка согласования");
-            await AvaloniaHeadlessFixture.WaitOpacityAsync(approvalNotice, 1);
             window.UpdateLayout();
             Assert.Equal("Ошибка согласования", warning.Text);
-            Assert.Equal(1, approvalNotice.Opacity, 2);
-            Assert.True(approvalNotice.IsHitTestVisible);
+            Assert.Contains("error", approvalNotice.Classes);
+            Assert.Equal(96, approvalNotice.Bounds.Height, 1);
             Assert.Equal(dialogBeforeY, approvalContent.TranslatePoint(new Point(0, 0), window)!.Value.Y, 1);
-
-            await AvaloniaHeadlessFixture.WaitOpacityAsync(approvalNotice, 0);
-            Assert.Equal(0, approvalNotice.Opacity, 2);
-            Assert.False(approvalNotice.IsHitTestVisible);
+            Assert.Equal(Avalonia.Automation.AutomationLiveSetting.Polite,
+                Avalonia.Automation.AutomationProperties.GetLiveSetting(warning));
         }
         finally { window.Close(); }
     });
@@ -1478,7 +1478,9 @@ public sealed class DocumentTests
                 window.UpdateLayout();
 
                 var filters = catalogView.FindControl<WrapPanel>("RegistryFiltersPanel")!;
-                foreach (var combo in filters.Children.OfType<ComboBox>())
+                Assert.Equal(7, filters.Children.Count);
+                Assert.All(filters.Children.OfType<Control>(), control => Assert.True(control.MinWidth >= 156));
+                foreach (var combo in filters.GetVisualDescendants().OfType<ComboBox>())
                 {
                     Assert.True(combo.Bounds.Width >= 150, $"Фильтр слишком узкий: {combo.Bounds.Width:F1}.");
                     var label = combo.GetVisualDescendants().OfType<TextBlock>()
@@ -1487,7 +1489,7 @@ public sealed class DocumentTests
                         Assert.True(label.Bounds.Width + 1 >= Math.Min(label.DesiredSize.Width, combo.Bounds.Width - 36),
                             $"Текст фильтра обрезан: '{label.Text}'.");
                 }
-                foreach (var box in filters.Children.OfType<TextBox>())
+                foreach (var box in filters.GetVisualDescendants().OfType<TextBox>().Where(box => box.MinWidth >= 156))
                     Assert.True(box.Bounds.Width >= 150, $"Поле фильтра слишком узкое: {box.Bounds.Width:F1}.");
 
                 AssertNoOverlapOrClip(catalogView, catalogView);
@@ -2056,6 +2058,166 @@ public sealed class DocumentTests
             if (stopwatch.ElapsedMilliseconds > 10_000) throw new TimeoutException(timeoutMessage);
             await Task.Delay(5);
         }
+    }
+
+    /// <summary>Проверяет, что шаблон StationSlider рисует рамку фокуса по BorderBrush и BorderThickness.</summary>
+    [Fact]
+    public Task StationSliderTemplateRendersFocusBorder() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        using var api = new LocalApi(12456, "test-secret", () => true, new ResourceHandler());
+        using var model = new ProcessingSettingsViewModel(false, api, () => { });
+        var view = new ProcessingSettingsView { DataContext = model };
+        var window = new Window { Width = 1100, Height = 860, Content = view };
+        try
+        {
+            window.Show();
+            await model.RefreshAsync();
+            window.UpdateLayout();
+            var slider = view.FindControl<Slider>("FilesSlider")!;
+            var ring = slider.GetVisualDescendants().OfType<Border>()
+                .Single(border => border.CornerRadius == new CornerRadius(4));
+            Assert.Equal(slider.BorderBrush, ring.BorderBrush);
+            Assert.Equal(slider.BorderThickness, ring.BorderThickness);
+
+            Assert.True(slider.Focus());
+            window.UpdateLayout();
+            Assert.True(window.TryFindResource("AccentBrush", window.ActualThemeVariant, out object? accentObj));
+            Assert.Equal(2, slider.BorderThickness.Left);
+            Assert.Equal(2, ring.BorderThickness.Left);
+            Assert.Equal(Assert.IsAssignableFrom<ISolidColorBrush>(accentObj).Color,
+                Assert.IsAssignableFrom<ISolidColorBrush>(ring.BorderBrush).Color);
+        }
+        finally { window.Close(); }
+    });
+
+    /// <summary>Проверяет контраст FailureBrush в обеих темах на трёх поверхностях.</summary>
+    [Fact]
+    public Task FailureBrushMeetsContrastOnBothThemes() => AvaloniaHeadlessFixture.RunAsync(() =>
+    {
+        var window = new Window { Width = 400, Height = 240 };
+        try
+        {
+            window.Show();
+            foreach (var theme in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+            {
+                window.RequestedThemeVariant = theme;
+                Assert.True(window.TryFindResource("FailureBrush", theme, out object? failObj));
+                Assert.True(window.TryFindResource("Surface", theme, out object? surfaceObj));
+                Assert.True(window.TryFindResource("PanelSurface", theme, out object? panelObj));
+                Assert.True(window.TryFindResource("ButtonSurface", theme, out object? buttonObj));
+                var fail = Assert.IsAssignableFrom<ISolidColorBrush>(failObj).Color;
+                foreach (var surface in new[] { surfaceObj, panelObj, buttonObj })
+                {
+                    var background = Assert.IsAssignableFrom<ISolidColorBrush>(surface).Color;
+                    Assert.True(Contrast(fail, background) >= 4.5,
+                        $"Контраст {fail} на {background} ниже 4.5:1 в теме {theme}.");
+                }
+            }
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    });
+
+    /// <summary>Проверяет, что бейдж диагностики берёт цвета из ресурсов темы.</summary>
+    [Fact]
+    public Task DiagnosticsBadgeUsesThemeFailureAndAccentBrushes() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        using var api = new LocalApi(12456, "test-secret", () => true, new ResourceHandler());
+        using var model = new ProcessingSettingsViewModel(false, api, () => { });
+        var view = new ProcessingSettingsView { DataContext = model };
+        var window = new Window { Width = 1100, Height = 860, Content = view };
+        try
+        {
+            window.Show();
+            await model.RefreshAsync();
+            window.UpdateLayout();
+            var badge = view.FindControl<DiagnosticsView>("DiagnosticsHeader")!.FindControl<Border>("StatusBadge")!;
+            var label = badge.GetVisualDescendants().OfType<TextBlock>().Single();
+            foreach (var theme in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+            {
+                window.RequestedThemeVariant = theme;
+                window.UpdateLayout();
+                Assert.True(window.TryFindResource("FailureBrush", theme, out object? failObj));
+                Assert.True(window.TryFindResource("AccentBrush", theme, out object? accentObj));
+                Assert.True(window.TryFindResource("PanelSurface", theme, out object? panelObj));
+                var expected = model.Passed
+                    ? Assert.IsAssignableFrom<ISolidColorBrush>(accentObj).Color
+                    : Assert.IsAssignableFrom<ISolidColorBrush>(failObj).Color;
+                Assert.Equal(expected, Assert.IsAssignableFrom<ISolidColorBrush>(label.Foreground).Color);
+                Assert.Equal(Assert.IsAssignableFrom<ISolidColorBrush>(panelObj).Color,
+                    Assert.IsAssignableFrom<ISolidColorBrush>(badge.Background).Color);
+                Assert.True(Contrast(expected, Assert.IsAssignableFrom<ISolidColorBrush>(panelObj).Color) >= 4.5);
+            }
+        }
+        finally { window.Close(); }
+    });
+
+    /// <summary>Проверяет пустое состояние каталога и отличие фильтра от действительно пустого списка.</summary>
+    [Fact]
+    public Task CatalogEmptyAndFilteredStatesStayInPage() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        using var handler = new DelegateHandler(_ => """{"total":0,"items":[]}""");
+        using var api = new LocalApi(12456, "test-secret", () => true, handler);
+        using var catalog = new CatalogViewModel(false, api);
+        var view = new CatalogView { DataContext = catalog };
+        var window = new Window { Width = 900, Height = 640, Content = view };
+        try
+        {
+            window.Show();
+            Assert.False(catalog.ShowEmpty);
+            await catalog.LoadAsync(CatalogMode.Catalog);
+            window.UpdateLayout();
+            Assert.True(catalog.ShowEmpty);
+            Assert.Equal(catalog.Text.EmptyCatalog, catalog.EmptyMessage);
+            Assert.NotEqual(catalog.Text.Empty, catalog.Message);
+
+            catalog.Query = "missing";
+            await catalog.LoadAsync(CatalogMode.Catalog);
+            window.UpdateLayout();
+            Assert.True(catalog.ShowEmpty);
+            Assert.Equal(catalog.Text.EmptyFilter, catalog.EmptyMessage);
+        }
+        finally { window.Close(); }
+    });
+
+    /// <summary>Проверяет, что выбор файлов не запускает передачу до явной команды отправки.</summary>
+    [Fact]
+    public Task UploadWaitsForExplicitSendAfterFilePick() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    {
+        using var handler = new DocumentsHandler();
+        using var api = new LocalApi(12456, "test-secret", () => true, handler);
+        using var uploads = new UploadFormViewModel(false, api);
+        string file = Path.GetTempFileName();
+        try
+        {
+            uploads.Select([file]);
+            Assert.True(uploads.HasFiles);
+            Assert.Empty(handler.Uploads);
+            var view = new UploadFormView { DataContext = uploads };
+            var window = new Window { Width = 800, Height = 600, Content = view };
+            window.Show();
+            window.UpdateLayout();
+            var upload = view.GetVisualDescendants().OfType<Button>()
+                .Single(button => button.IsEffectivelyVisible && button.Content?.ToString() == uploads.Text.Upload);
+            Assert.Contains("accent", upload.Classes);
+            window.Close();
+        }
+        finally { File.Delete(file); }
+    });
+
+    /// <summary>Считает контраст WCAG по относительной яркости двух цветов.</summary>
+    private static double Contrast(Color first, Color second)
+    {
+        static double Channel(byte value)
+        {
+            double scaled = value / 255d;
+            return scaled <= 0.04045 ? scaled / 12.92 : Math.Pow((scaled + 0.055) / 1.055, 2.4);
+        }
+        static double Luminance(Color color) =>
+            0.2126 * Channel(color.R) + 0.7152 * Channel(color.G) + 0.0722 * Channel(color.B);
+        double lighter = Math.Max(Luminance(first), Luminance(second));
+        double darker = Math.Min(Luminance(first), Luminance(second));
+        return (lighter + 0.05) / (darker + 0.05);
     }
 
     /// <summary>Возвращает фиксированный JSON по пути локального API.</summary>

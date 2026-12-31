@@ -22,6 +22,9 @@
     <Compile Include="..\..\src\user_server\__init__.py">
       <Link>__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\user_server\account.py">
+      <Link>account.py</Link>
+    </Compile>
     <Compile Include="..\..\src\user_server\app.py">
       <Link>app.py</Link>
     </Compile>
@@ -34,6 +37,12 @@
     <Compile Include="..\..\src\user_server\delegation.py">
       <Link>delegation.py</Link>
     </Compile>
+    <Compile Include="..\..\src\user_server\delivery.py">
+      <Link>delivery.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\enrollment.py">
+      <Link>enrollment.py</Link>
+    </Compile>
     <Compile Include="..\..\src\user_server\entitlements.py">
       <Link>entitlements.py</Link>
     </Compile>
@@ -42,6 +51,9 @@
     </Compile>
     <Compile Include="..\..\src\user_server\evidence.py">
       <Link>evidence.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\factors.py">
+      <Link>factors.py</Link>
     </Compile>
     <Compile Include="..\..\src\user_server\identity.py">
       <Link>identity.py</Link>
@@ -54,6 +66,9 @@
     </Compile>
     <Compile Include="..\..\src\user_server\operator.py">
       <Link>operator.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user_server\recovery.py">
+      <Link>recovery.py</Link>
     </Compile>
     <Compile Include="..\..\src\user_server\runtime_client.py">
       <Link>runtime_client.py</Link>

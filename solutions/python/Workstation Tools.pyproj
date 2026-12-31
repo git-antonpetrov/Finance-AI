@@ -43,6 +43,9 @@
     <Compile Include="..\..\scripts\workstation\processor.py">
       <Link>processor.py</Link>
     </Compile>
+    <Compile Include="..\..\scripts\workstation\verify_client_signatures.py">
+      <Link>verify_client_signatures.py</Link>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Apache POI\" />

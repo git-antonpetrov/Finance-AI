@@ -2,7 +2,8 @@
 
 Стенд собирается из штатного docker-compose.yml с готовыми образами. Подменяются три внешние
 стороны: ответ модели, драйвер банка и app-server, который возвращает полученные заголовки.
-Caddy, user-edge, user-server, PostgreSQL, Gramine и шлюз коннектора работают без изменений.
+Caddy, user-edge, user-server, user-signer, user-delivery, PostgreSQL, Gramine и шлюз коннектора
+работают без изменений.
 """
 
 from __future__ import annotations
@@ -40,12 +41,17 @@ _RUNTIME = "faa-runtime-smoke:local"
 _IMAGES = {
     "root-ca": "faa-root-ca-smoke:local",
     "admin-device-renewal": "faa-root-ca-smoke:local",
+    "user-signer": "faa-root-ca-smoke:local",
+    "user-delivery": "faa-user-delivery:local",
     "user-server": "faa-user-server:local",
     "user-edge": "faa-user-edge:local",
     "connector-api": "faa-connector-smoke:local",
 }
 _SERVICES = (*_IMAGES, "postgres-db", "caddy-app", "agent-runtime")
 _HOST = "admin.fin-ai-agent.local"
+_ENROLL_HOST = "enroll.finance-ai.site"
+_USER_SERVICES = ("user-signer", "user-delivery", "user-server", "user-edge")
+_PAGE = {"limit": 10, "cursor": None}
 _PASSWORD = "smoke-password-" + secrets.token_hex(8)
 _PLAN = {"goal_id": "goal-1", "plan_version": 1, "source_task": "task-1"}
 _GRANT = {
@@ -216,8 +222,15 @@ class UserStack:
         self.admin = Device(())
         self.headers: dict[str, str] = {}
         self.api, self.proof, self.catalog = (Ed25519PrivateKey.generate() for _ in range(3))
-        self.proxy_secret = secrets.token_urlsafe(32)
-        self.app_secret = secrets.token_urlsafe(32)
+        self.proxy_secret = _strong_secret()
+        self.enroll_secret = _strong_secret()
+        self.signer_secret = _strong_secret()
+        self.delivery_secret = _strong_secret()
+        self.app_secret = _strong_secret()
+        contour = (
+            self.proxy_secret, self.enroll_secret, self.signer_secret, self.delivery_secret, self.app_secret,
+        )
+        assert len(set(contour)) == len(contour)
         self.env = {key: os.environ[key] for key in _HOST_KEYS if key in os.environ}
         passwords = ("POSTGRES", "RUNTIME_DB", "ADMIN_DB", "VECTOR_DB", "DOCUMENT_DB", "RAG_API_DB")
         self.env.update({f"{name}_PASSWORD": secrets.token_hex(24) for name in passwords})
@@ -262,7 +275,7 @@ class UserStack:
         shipped = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
         published = {name: item["ports"] for name, item in shipped["services"].items() if item.get("ports")}
         assert published == {"caddy-app": ["80:80", "443:443"]}, published
-        for name in ("user-server", "user-edge"):
+        for name in _USER_SERVICES:
             assert shipped["services"][name]["profiles"] == ["user"]
         services = {name: shipped["services"][name] for name in _SERVICES}
         for folder in ("data", "catalog", "devices", "model"):
@@ -321,7 +334,8 @@ class UserStack:
             # Root нужен только для чтения выпущенных ключей с их исходными правами.
             "client": {
                 "image": client, "entrypoint": ["python", "-c", "import signal; signal.pause()"], "user": "0:0",
-                "init": True, "networks": ["edge_net"], "extra_hosts": [f"{_HOST}=10.90.10.10"],
+                "init": True, "networks": ["edge_net"],
+                "extra_hosts": [f"{_HOST}=10.90.10.10", f"{_ENROLL_HOST}=10.90.10.10"],
                 "depends_on": {"root-ca": {"condition": "service_completed_successfully"}},
                 "volumes": [
                     "ca_public:/ca:ro", "agent_runtime_rag_certs:/service:ro", "./devices:/devices:ro",
@@ -372,7 +386,9 @@ class UserStack:
         print(status, file=sys.stderr, flush=True)
         for line in status.splitlines():
             service = line.split()[0]
-            if "(healthy)" not in line and service in ("user-server", "user-edge", "agent-runtime", "caddy-app"):
+            if "(healthy)" not in line and service in (
+                "user-signer", "user-delivery", "user-server", "user-edge", "agent-runtime", "caddy-app",
+            ):
                 log = self.compose("--profile", "*", "logs", "--no-log-prefix", "--tail", "25", service, check=False)
                 print(f"--- {service}\n{log}", file=sys.stderr, flush=True)
 
@@ -426,7 +442,7 @@ class UserStack:
 
     def call(
         self, device: Device | None, method: str, path: str, body: dict | None = None, *,
-        token: str = "", headers: dict[str, str] | None = None, request_id: bool = True,
+        token: str = "", headers: dict[str, str] | None = None, request_id: bool = True, host: str = _HOST,
     ) -> tuple[int, Any]:
         """Отправляет один HTTPS-запрос из публичной сети. Код 0 означает разрыв соединения."""
         fields = {"X-Request-ID": str(uuid4())} if request_id else {}
@@ -436,7 +452,7 @@ class UserStack:
             fields["Authorization"] = "Bearer " + token
         fields.update(headers or {})
         call = {
-            "cert": device.path if device else None, "method": method, "url": f"https://{_HOST}{path}",
+            "cert": device.path if device else None, "method": method, "url": f"https://{host}{path}",
             "headers": fields, "body": json.dumps(body) if body is not None else "",
         }
         (status, text, self.headers), = json.loads(self.python("client", _HTTP, [call]))
@@ -472,29 +488,48 @@ class Owner:
         return data
 
 
+def _strong_secret() -> str:
+    """Создаёт одноразовый секрет, который проходит проверку длины и разнообразия алфавита."""
+    while True:
+        value = secrets.token_urlsafe(32)
+        if value.isascii() and value.isprintable() and len(value) >= 32 and len(set(value)) >= 16:
+            return value
+
+
 def _expect(actual: tuple[int, Any], *statuses: int) -> None:
     """Сравнивает статус и показывает фактический ответ при расхождении."""
     assert actual[0] in statuses, actual
 
 
 def verify_edge_secret(stack: UserStack) -> None:
-    """Проверяет причину отказа user-edge при слабом секрете и продолжение работы при случайном."""
-    options = ("--network", "none", "--read-only", "--cap-drop", "ALL", "-e", "USER_API_ENABLED=true")
+    """Проверяет отказ user-edge при слабом или совпадающем секрете прокси."""
+    options = (
+        "--network", "none", "--read-only", "--cap-drop", "ALL", "-e", "USER_API_ENABLED=true",
+        "-e", "PROXY_USER_SECRET", "-e", "PROXY_ENROLL_SECRET",
+    )
     image = _IMAGES["user-edge"]
-    for weak in ("", "weak-secret", "a" * 64, "секрет" * 8):
+    strong_user, strong_enroll = _strong_secret(), _strong_secret()
+    cases = (
+        ("", strong_enroll), ("weak-secret", strong_enroll), ("a" * 64, strong_enroll), ("секрет" * 8, strong_enroll),
+        (strong_user, ""), (strong_user, "weak-secret"), (strong_user, "a" * 64), (strong_user, "секрет" * 8),
+        (strong_user, strong_user),
+    )
+    for user_secret, enroll_secret in cases:
         name = f"{stack.project}-weak"
-        stack.env["PROXY_USER_SECRET"] = weak
+        stack.env["PROXY_USER_SECRET"] = user_secret
+        stack.env["PROXY_ENROLL_SECRET"] = enroll_secret
         try:
             result = subprocess.run(
-                ["docker", "run", "--name", name, *options, "-e", "PROXY_USER_SECRET", image],
+                ["docker", "run", "--name", name, *options, image],
                 env=stack.env, capture_output=True, timeout=60,
             )
-            assert result.returncode == 1 and b"must be a high-entropy ASCII value" in result.stderr
+            assert result.returncode == 1 and b"must be distinct high-entropy ASCII values" in result.stderr
             assert b"Uvicorn running" not in result.stderr
         finally:
             stack.docker("rm", "-f", name, check=False)
             stack.env.pop("PROXY_USER_SECRET", None)
-    print("PASS user-edge refuses empty, short, repetitive and non-ASCII secrets", flush=True)
+            stack.env.pop("PROXY_ENROLL_SECRET", None)
+    print("PASS user-edge refuses empty, short, repetitive, non-ASCII and duplicated secrets", flush=True)
 
 
 def _assert_admin_headers(stack: UserStack) -> None:
@@ -525,16 +560,20 @@ def _assert_security_headers(stack: UserStack) -> None:
 
 def verify_disabled(stack: UserStack, device: Device) -> None:
     """Проверяет отказ префикса без секрета, пользовательских сервисов и базы."""
-    assert "PROXY_USER_SECRET" not in stack.env and "USER_DB_PASSWORD" not in stack.env
+    missing = ("PROXY_USER_SECRET", "PROXY_ENROLL_SECRET", "USER_SIGNER_SECRET", "USER_DELIVERY_SECRET", "USER_DB_PASSWORD")
+    assert not set(missing) & stack.env.keys()
     running = stack.compose("--profile", "user", "ps", "-a", "--services").split()
-    assert "caddy-app" in running and not {"user-server", "user-edge"} & set(running), running
-    secret = stack.compose("exec", "-T", "caddy-app", "sh", "-c", 'printf %s "${#PROXY_USER_SECRET}"')
-    assert secret == "0"
+    assert "caddy-app" in running and not set(_USER_SERVICES) & set(running), running
+    lengths = stack.compose(
+        "exec", "-T", "caddy-app", "sh", "-c", 'printf %s:%s "${#PROXY_USER_SECRET}" "${#PROXY_ENROLL_SECRET}"',
+    )
+    assert lengths == "0:0"
     for client in (device, stack.admin, _SERVICE_DEVICE):
         for method, path in (("GET", "/user/v1/profile"), ("POST", "/user/v1/register"), ("GET", "/user/v1/health")):
             actual = stack.call(client, method, path)
             assert actual == (404, "Not Found"), (client.path, path, actual)
             _assert_security_headers(stack)
+    _expect(stack.call(None, "GET", "/.well-known/assetlinks.json", host=_ENROLL_HOST, request_id=False), 0)
     _assert_admin_headers(stack)
     assert stack.sql("postgres", "SELECT count(*) FROM pg_database WHERE datname='user_db'") == "0"
     print("PASS disabled mode returns 404 without a proxy secret, services or user_db", flush=True)
@@ -558,7 +597,9 @@ def verify_perimeter(stack: UserStack, device: Device) -> None:
         "health", "ready", "docs", "openapi.json", "issue", "check", "entitlements/sync", "events/ingest", "metrics",
     ):
         for method in ("GET", "POST"):
-            _expect(stack.call(device, method, "/user/v1/" + path), 404)
+            actual = stack.call(device, method, "/user/v1/" + path)
+            # Caddy обрывает URI с точкой; остальные закрытые пути user-edge отвечает 404.
+            _expect(actual, 0 if "." in path else 404)
     print("PASS certificate roles, forged headers and private routes", flush=True)
 
     targets = [["10.90.10.10", port] for port in (443, 2019, 8000, 8080)]
@@ -591,6 +632,55 @@ def verify_perimeter(stack: UserStack, device: Device) -> None:
     print("PASS no published, health, issuer or extra ports", flush=True)
 
 
+def verify_contour(stack: UserStack, device: Device) -> None:
+    """Проверяет готовность signer/delivery, изоляцию UDS и закрытый документ ассоциации."""
+    status = stack.compose("--profile", "user", "ps", "--format", "{{.Service}} {{.Status}}")
+    healthy = {line.split()[0] for line in status.splitlines() if "(healthy)" in line}
+    assert {"user-signer", "user-delivery", "user-server", "user-edge"} <= healthy, status
+    assert stack.python(
+        "user-signer", "import os,stat; print(stat.S_ISSOCK(os.stat('/run/user-signer/signer.sock').st_mode))",
+    ) == "True"
+    assert stack.python(
+        "user-delivery", "import os,stat; print(stat.S_ISSOCK(os.stat('/app/user-delivery/delivery.sock').st_mode))",
+    ) == "True"
+    assert stack.python(
+        "user-server",
+        "import os,stat; print([stat.S_ISSOCK(os.stat(path).st_mode) for path in "
+        "('/app/user-signer/signer.sock','/app/user-delivery/delivery.sock')])",
+    ) == "[True, True]"
+    assert stack.python("user-signer", _LISTENERS) == "[]"
+    assert stack.python("user-delivery", _LISTENERS) == "[]"
+    signer_mode = stack.docker(
+        "inspect", "--format", "{{.HostConfig.NetworkMode}}",
+        stack.compose("--profile", "user", "ps", "-q", "user-signer"),
+    )
+    assert signer_mode == "none", signer_mode
+    delivery_nets = json.loads(stack.docker(
+        "inspect", "--format", "{{json .NetworkSettings.Networks}}",
+        stack.compose("--profile", "user", "ps", "-q", "user-delivery"),
+    ))
+    assert len(delivery_nets) == 1 and next(iter(delivery_nets)).endswith("user_delivery_net"), delivery_nets
+    ports = json.loads(stack.python("client", _PORTS, [["user-signer", 8080], ["user-delivery", 8080]]))
+    assert "open" not in ports.values(), ports
+    association = stack.call(None, "GET", "/.well-known/assetlinks.json", host=_ENROLL_HOST, request_id=False)
+    # Документ отдаётся только при заданной конфигурации; иначе маршрут закрыт 404 или обрывом TLS.
+    assert association[0] in (0, 200, 404), association
+    if association[0] == 200:
+        assert isinstance(association[1], (dict, list)), association
+        _assert_security_headers(stack)
+    elif association[0] == 404:
+        _assert_security_headers(stack)
+    _expect(stack.call(device, "GET", "/.well-known/assetlinks.json", request_id=False), 0)
+    secrets_in_caddy = stack.compose(
+        "exec", "-T", "caddy-app", "sh", "-c",
+        'printf "%s\\n%s\\n" "$PROXY_USER_SECRET" "$PROXY_ENROLL_SECRET"',
+    ).splitlines()
+    assert secrets_in_caddy == [stack.proxy_secret, stack.enroll_secret]
+    contour = (stack.proxy_secret, stack.enroll_secret, stack.signer_secret, stack.delivery_secret, stack.app_secret)
+    assert len(set(contour)) == len(contour)
+    print("PASS signer and delivery health, UDS isolation, association and secret separation", flush=True)
+
+
 def verify_sessions(stack: UserStack, first: Device, second: Device) -> tuple[Owner, Owner]:
     """Проверяет регистрацию, привязку к устройству, ротацию, выход и повторный вход."""
     owners = Owner(stack, first, "alice-smoke@example.test"), Owner(stack, second, "bob-smoke@example.test")
@@ -612,7 +702,8 @@ def verify_sessions(stack: UserStack, first: Device, second: Device) -> tuple[Ow
         "X-Client-Cert-Subject": "CN=forged", "X-Edge-Client-Subject": "CN=forged",
     })
     assert status == 200 and data["subject"] == alice.subject, status
-    _expect(alice.call("GET", "/profile", headers={"X-Owner-ID": bob.subject}), 400)
+    status, data = alice.call("GET", "/profile", headers={"X-Owner-ID": bob.subject})
+    assert status == 200 and data["subject"] == alice.subject, status
     old = alice.access, alice.refresh
     alice.session("refresh", {"refresh_token": alice.refresh})
     _expect(alice.call("GET", "/profile", token=old[0]), 401)
@@ -659,6 +750,26 @@ def verify_runtime(stack: UserStack, alice: Owner, bob: Owner) -> None:
         assert bob.call(method, path, body) == (404, {"detail": "not_found"}), path
     _expect(bob.call("GET", task, token=alice.access), 401)
     print("PASS dialog through Gramine and cross-owner denial", flush=True)
+    listed = alice.ok("POST", "/dialogs/list", _PAGE)
+    assert set(listed) == {"items", "next_cursor"} and any(item["thread_id"] == thread for item in listed["items"]), listed
+    history = alice.ok("POST", f"/dialogs/{thread}/history", _PAGE)
+    assert set(history) == {"items", "next_cursor"}
+    assert any(item.get("text") == marker for item in history["items"]), history
+    unresolved = alice.ok("POST", "/decisions/unresolved", _PAGE)
+    assert set(unresolved) == {"items", "next_cursor"}
+    analytics = alice.ok("POST", "/analytics/list", {**_PAGE, "from_at": None, "to_at": None, "currency": None})
+    assert set(analytics) == {"items", "next_cursor"}
+    for path, body in (
+        ("/dialogs/list", _PAGE), (f"/dialogs/{thread}/history", _PAGE),
+        ("/decisions/unresolved", _PAGE), ("/analytics/list", {**_PAGE, "from_at": None, "to_at": None, "currency": None}),
+    ):
+        foreign = bob.call("POST", path, body)
+        if path.endswith("/history"):
+            assert foreign == (404, {"detail": "not_found"}), (path, foreign)
+        else:
+            assert foreign[0] == 200 and foreign[1]["items"] == [], (path, foreign)
+        _expect(bob.call("POST", path, body, token=alice.access), 401)
+    print("PASS signed runtime reads through Caddy, user-edge and user-server", flush=True)
 
 
 class Delegation:
@@ -810,7 +921,10 @@ def verify_revoked_device(stack: UserStack, alice: Owner, bob: Owner) -> None:
     assert bob.ok("GET", "/profile")["subject"] == bob.subject
     bob.ok("POST", "/dialogs", expected=201)
     logs = stack.compose("--profile", "user", "logs", "--no-log-prefix")
-    for value in (stack.proxy_secret, stack.app_secret, _PASSWORD, bob.access, bob.refresh, alice.login, "Smokeprofile"):
+    for value in (
+        stack.proxy_secret, stack.enroll_secret, stack.signer_secret, stack.delivery_secret, stack.app_secret,
+        _PASSWORD, bob.access, bob.refresh, alice.login, "Smokeprofile",
+    ):
         assert value not in logs, "Секрет или данные профиля попали в журнал"
     print("PASS restart persistence, revoked device denial and clean logs", flush=True)
 
@@ -844,10 +958,13 @@ def main() -> None:
         verify_disabled(stack, first)
         stack.provision_keys()
         stack.env.update(
-            USER_API_ENABLED="true", PROXY_USER_SECRET=stack.proxy_secret, USER_DB_PASSWORD=secrets.token_hex(24),
+            USER_API_ENABLED="true", PROXY_USER_SECRET=stack.proxy_secret, PROXY_ENROLL_SECRET=stack.enroll_secret,
+            USER_SIGNER_SECRET=stack.signer_secret, USER_DELIVERY_SECRET=stack.delivery_secret,
+            USER_DB_PASSWORD=secrets.token_hex(24),
         )
         stack.up("--profile", "user")
         verify_perimeter(stack, first)
+        verify_contour(stack, first)
         alice, bob = verify_sessions(stack, first, second)
         verify_runtime(stack, alice, bob)
         verify_delegation(stack, alice, bob)

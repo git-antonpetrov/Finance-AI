@@ -15,16 +15,21 @@
     <File Path="../.codex/agents/bank-auditor.toml" />
     <File Path="../.codex/agents/code-reviewer.toml" />
     <File Path="../.codex/agents/deploy-auditor.toml" />
+    <File Path="../.codex/agents/design-lead.toml" />
+    <File Path="../.codex/agents/design-reviewer.toml" />
     <File Path="../.codex/agents/desktop-developer.toml" />
     <File Path="../.codex/agents/dev-lead.toml" />
     <File Path="../.codex/agents/enclave-developer.toml" />
     <File Path="../.codex/agents/manager.toml" />
+    <File Path="../.codex/agents/mobile-developer.toml" />
     <File Path="../.codex/agents/plan-reviewer.toml" />
     <File Path="../.codex/agents/platform-developer.toml" />
     <File Path="../.codex/agents/qa-lead.toml" />
     <File Path="../.codex/agents/security-auditor.toml" />
     <File Path="../.codex/agents/strategist.toml" />
     <File Path="../.codex/agents/test-author.toml" />
+    <File Path="../.codex/agents/ui-designer.toml" />
+    <File Path="../.codex/agents/ux-designer.toml" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Cursor/">
     <File Path="../.cursor/README.md" />
@@ -35,16 +40,21 @@
     <File Path="../.cursor/agents/bank-auditor.md" />
     <File Path="../.cursor/agents/code-reviewer.md" />
     <File Path="../.cursor/agents/deploy-auditor.md" />
+    <File Path="../.cursor/agents/design-lead.md" />
+    <File Path="../.cursor/agents/design-reviewer.md" />
     <File Path="../.cursor/agents/desktop-developer.md" />
     <File Path="../.cursor/agents/dev-lead.md" />
     <File Path="../.cursor/agents/enclave-developer.md" />
     <File Path="../.cursor/agents/manager.md" />
+    <File Path="../.cursor/agents/mobile-developer.md" />
     <File Path="../.cursor/agents/plan-reviewer.md" />
     <File Path="../.cursor/agents/platform-developer.md" />
     <File Path="../.cursor/agents/qa-lead.md" />
     <File Path="../.cursor/agents/security-auditor.md" />
     <File Path="../.cursor/agents/strategist.md" />
     <File Path="../.cursor/agents/test-author.md" />
+    <File Path="../.cursor/agents/ui-designer.md" />
+    <File Path="../.cursor/agents/ux-designer.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Cursor/Rules/">
     <File Path="../.cursor/rules/project.mdc" />
@@ -58,16 +68,21 @@
     <File Path="../.gemini/agents/bank-auditor.md" />
     <File Path="../.gemini/agents/code-reviewer.md" />
     <File Path="../.gemini/agents/deploy-auditor.md" />
+    <File Path="../.gemini/agents/design-lead.md" />
+    <File Path="../.gemini/agents/design-reviewer.md" />
     <File Path="../.gemini/agents/desktop-developer.md" />
     <File Path="../.gemini/agents/dev-lead.md" />
     <File Path="../.gemini/agents/enclave-developer.md" />
     <File Path="../.gemini/agents/manager.md" />
+    <File Path="../.gemini/agents/mobile-developer.md" />
     <File Path="../.gemini/agents/plan-reviewer.md" />
     <File Path="../.gemini/agents/platform-developer.md" />
     <File Path="../.gemini/agents/qa-lead.md" />
     <File Path="../.gemini/agents/security-auditor.md" />
     <File Path="../.gemini/agents/strategist.md" />
     <File Path="../.gemini/agents/test-author.md" />
+    <File Path="../.gemini/agents/ui-designer.md" />
+    <File Path="../.gemini/agents/ux-designer.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Roles/">
     <File Path="../.agents/roles/architect.md" />
@@ -75,16 +90,21 @@
     <File Path="../.agents/roles/bank-auditor.md" />
     <File Path="../.agents/roles/code-reviewer.md" />
     <File Path="../.agents/roles/deploy-auditor.md" />
+    <File Path="../.agents/roles/design-lead.md" />
+    <File Path="../.agents/roles/design-reviewer.md" />
     <File Path="../.agents/roles/desktop-developer.md" />
     <File Path="../.agents/roles/dev-lead.md" />
     <File Path="../.agents/roles/enclave-developer.md" />
     <File Path="../.agents/roles/manager.md" />
+    <File Path="../.agents/roles/mobile-developer.md" />
     <File Path="../.agents/roles/plan-reviewer.md" />
     <File Path="../.agents/roles/platform-developer.md" />
     <File Path="../.agents/roles/qa-lead.md" />
     <File Path="../.agents/roles/security-auditor.md" />
     <File Path="../.agents/roles/strategist.md" />
     <File Path="../.agents/roles/test-author.md" />
+    <File Path="../.agents/roles/ui-designer.md" />
+    <File Path="../.agents/roles/ux-designer.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/" />
   <Folder Name="/Automation/AI Agents/Skills/Dependencies/">
@@ -95,6 +115,10 @@
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Desktop Client/">
     <File Path="../.agents/skills/desktop-client/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Deslop Ui/">
+    <File Path="../.agents/skills/deslop-ui/LICENSE" />
+    <File Path="../.agents/skills/deslop-ui/SKILL.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Documentation Sync/">
     <File Path="../.agents/skills/docs-sync/SKILL.md" />
@@ -108,11 +132,25 @@
   <Folder Name="/Automation/AI Agents/Skills/Finance AI Code Style/">
     <File Path="../.agents/skills/finance-ai-code-style/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Hallmark/">
+    <File Path="../.agents/skills/hallmark/LICENSE" />
+    <File Path="../.agents/skills/hallmark/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Impeccable/">
+    <File Path="../.agents/skills/impeccable/LICENSE" />
+    <File Path="../.agents/skills/impeccable/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Interface Design/">
+    <File Path="../.agents/skills/interface-design/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Ledger/">
     <File Path="../.agents/skills/ledger/SKILL.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Local Run/">
     <File Path="../.agents/skills/local-run/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Mobile Client/">
+    <File Path="../.agents/skills/mobile-client/SKILL.md" />
   </Folder>
   <Folder Name="/Automation/AI Agents/Skills/PKI and TLS/">
     <File Path="../.agents/skills/pki-and-tls/SKILL.md" />
@@ -135,6 +173,10 @@
   <Folder Name="/Automation/AI Agents/Skills/Service Boundaries/">
     <File Path="../.agents/skills/service-boundaries/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Signs Of AI Design/">
+    <File Path="../.agents/skills/signs-of-ai-design/LICENSE" />
+    <File Path="../.agents/skills/signs-of-ai-design/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Software Architect/">
     <File Path="../.agents/skills/software-architect/SKILL.md" />
   </Folder>
@@ -147,6 +189,21 @@
   <Folder Name="/Automation/AI Agents/Skills/Testing/">
     <File Path="../.agents/skills/testing/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Una Unslop Ui/">
+    <File Path="../.agents/skills/una-unslop-ui/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Unslop Anything/">
+    <File Path="../.agents/skills/unslop-anything/LICENSE" />
+    <File Path="../.agents/skills/unslop-anything/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Unslop Ui/">
+    <File Path="../.agents/skills/unslop-ui/LICENSE" />
+    <File Path="../.agents/skills/unslop-ui/SKILL.md" />
+  </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Unslop/">
+    <File Path="../.agents/skills/unslop/LICENSE" />
+    <File Path="../.agents/skills/unslop/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Visual Studio/">
     <File Path="../.agents/skills/visual-studio/SKILL.md" />
   </Folder>
@@ -157,6 +214,7 @@
     <File Path="../.github/workflows/cd.yml" />
     <File Path="../.github/workflows/ci.yml" />
     <File Path="../.github/workflows/client-platforms.yml" />
+    <File Path="../.github/workflows/sign-clients.yml" />
   </Folder>
   <Folder Name="/Automation/GitHub/">
     <File Path="../.github/dependabot.yml" />
@@ -206,6 +264,7 @@
     <File Path="../docs/architecture/src.md" />
     <File Path="../docs/architecture/storage.md" />
     <File Path="../docs/architecture/tools.md" />
+    <File Path="../docs/architecture/user-client.md" />
     <File Path="../docs/architecture/user-server.md" />
   </Folder>
   <Folder Name="/Documentation/Deployment/">
@@ -365,5 +424,9 @@
     <Project Path="python/Python Tests.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="dad6a15e-4858-568a-9517-9ff3847f65e1">
       <Build Project="false" />
     </Project>
+  </Folder>
+  <Folder Name="/Tests/Contracts/" />
+  <Folder Name="/Tests/Contracts/User Client/">
+    <File Path="../tests/contracts/user-client/wire.json" />
   </Folder>
 </Solution>

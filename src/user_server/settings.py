@@ -3,11 +3,13 @@
 from base64 import b64decode
 from dataclasses import dataclass, field
 from functools import cached_property
+import hmac
 import os
 from pathlib import Path
 import stat
 
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
@@ -40,6 +42,13 @@ class Settings:
     proof_key_file: Path | None = None
     issue_socket: Path = Path("/app/user-issue/issue.sock")
     check_socket: Path = Path("/app/user-check/check.sock")
+    enroll_socket: Path = Path("/app/user-enroll/enroll.sock")
+    delivery_socket: str | None = "/app/user-delivery/delivery.sock"
+    signer_socket: str = "/app/user-signer/signer.sock"
+    signer_secret: str | None = field(default=None, repr=False)
+    delivery_secret: str | None = field(default=None, repr=False)
+    trusted_ca_files: tuple[Path, ...] = ()
+    device_ca_file: Path | None = None
 
     def __post_init__(self) -> None:
         """Отклоняет пустые секреты и несовместимые сроки действия."""
@@ -49,6 +58,11 @@ class Settings:
             raise ValueError("invalid user state key")
         if not 0 < self.access_ttl_seconds < self.refresh_ttl_seconds:
             raise ValueError("invalid session lifetime")
+
+    @cached_property
+    def verifier_key(self) -> bytes:
+        """Выводит отдельный ключ для проверочных значений и индексов пользовательского сервера."""
+        return hmac.digest(self.state_key, b"user-service:v2:verifiers", "sha256")
 
     @property
     def root(self) -> x509.Certificate:
@@ -60,6 +74,32 @@ class Settings:
         ):
             raise ValueError("invalid platform root")
         return root
+
+    @cached_property
+    def trusted_issuers(self) -> tuple[x509.Certificate, ...]:
+        """Загружает явно перечисленные удостоверяющие центры устройств."""
+        extra = list(self.trusted_ca_files)
+        if self.device_ca_file is not None:
+            extra.append(self.device_ca_file)
+        paths = (self.ca_file, *extra)
+        result: list[x509.Certificate] = []
+        seen: set[bytes] = set()
+        for path in paths:
+            for certificate in x509.load_pem_x509_certificates(path.read_bytes()):
+                try:
+                    is_ca = certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                    can_sign = certificate.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign
+                except x509.ExtensionNotFound as exc:
+                    raise ValueError("invalid trusted issuer") from exc
+                if not is_ca or not can_sign:
+                    raise ValueError("invalid trusted issuer")
+                marker = certificate.fingerprint(hashes.SHA256())
+                if marker not in seen:
+                    result.append(certificate)
+                    seen.add(marker)
+        if not result:
+            raise ValueError("missing trusted issuer")
+        return tuple(result)
 
     @cached_property
     def runtime_key(self) -> Ed25519PrivateKey | None:
@@ -100,4 +140,10 @@ class Settings:
             runtime_socket=os.getenv("AGENT_RUNTIME_SOCKET", "/app/run/runtime.sock"),
             runtime_key_file=api,
             proof_key_file=proof,
+            enroll_socket=Path(os.getenv("USER_ENROLL_SOCKET", "/app/user-enroll/enroll.sock")),
+            delivery_socket=os.getenv("USER_DELIVERY_SOCKET", "/app/user-delivery/delivery.sock") or None,
+            signer_socket=os.getenv("USER_SIGNER_SOCKET", "/app/user-signer/signer.sock"),
+            signer_secret=os.getenv("USER_SIGNER_SECRET"),
+            delivery_secret=os.getenv("USER_DELIVERY_SECRET"),
+            device_ca_file=Path(device_ca) if (device_ca := os.getenv("USER_DEVICE_CA_FILE", "").strip()) else None,
         )

@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 import hashlib
 import re
+from collections.abc import Sequence
 from uuid import UUID
 
 from cryptography import x509
@@ -16,14 +17,28 @@ class IdentityError(ValueError):
     """Обозначает отказ в проверке учётных данных."""
 
 
-def verify_device_certificate(der: bytes, root: x509.Certificate, *, now: datetime | None = None) -> bytes:
+def trusted_device_issuers(
+    platform_ca: x509.Certificate, device_ca: x509.Certificate | None = None,
+) -> tuple[x509.Certificate, ...]:
+    """Собирает явный список издателей: корневой CA платформы и выделенный user-ca при наличии."""
+    if device_ca is None or device_ca.fingerprint(hashes.SHA256()) == platform_ca.fingerprint(hashes.SHA256()):
+        return (platform_ca,)
+    return (platform_ca, device_ca)
+
+
+def verify_device_certificate(
+    der: bytes, root: x509.Certificate | Sequence[x509.Certificate], *, now: datetime | None = None,
+) -> bytes:
     """Сверяет подпись, профиль и срок действия листа и возвращает его SHA-256."""
     current = now or datetime.now(UTC)
     if not 0 < len(der) <= 32768:
         raise IdentityError("invalid device")
     try:
         leaf = x509.load_der_x509_certificate(der)
-        leaf.verify_directly_issued_by(root)
+        issuers = root if isinstance(root, Sequence) else (root,)
+        issuer = next((candidate for candidate in issuers if _directly_issued(leaf, candidate)), None)
+        if issuer is None:
+            raise IdentityError("untrusted issuer")
         cn, = leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         name = x509.Name([
             x509.NameAttribute(NameOID.COUNTRY_NAME, "RU"),
@@ -35,8 +50,8 @@ def verify_device_certificate(der: bytes, root: x509.Certificate, *, now: dateti
         expected_usage = x509.KeyUsage(True, False, False, False, False, False, False, False, False)
         extensions = leaf.extensions
         if (
-            not root.not_valid_before_utc <= current < root.not_valid_after_utc
-            or not leaf.not_valid_before_utc <= current < leaf.not_valid_after_utc <= root.not_valid_after_utc
+            not issuer.not_valid_before_utc <= current < issuer.not_valid_after_utc
+            or not leaf.not_valid_before_utc <= current < leaf.not_valid_after_utc <= issuer.not_valid_after_utc
             or leaf.not_valid_after_utc - leaf.not_valid_before_utc > timedelta(days=90)
             or leaf.subject != name
             or not re.fullmatch(r"user-[0-9a-f-]{36}", cn.value)
@@ -58,6 +73,15 @@ def verify_device_certificate(der: bytes, root: x509.Certificate, *, now: dateti
             x509.DuplicateExtension) as exc:
         raise IdentityError("invalid device") from exc
     return leaf.fingerprint(hashes.SHA256())
+
+
+def _directly_issued(leaf: x509.Certificate, issuer: x509.Certificate) -> bool:
+    """Проверяет прямую подпись листа указанным издателем."""
+    try:
+        leaf.verify_directly_issued_by(issuer)
+    except (ValueError, InvalidSignature, UnsupportedAlgorithm):
+        return False
+    return True
 
 
 def login_identifier(value: str) -> bytes:

@@ -23,7 +23,7 @@ internal sealed class ResourceChartsViewModel : ReportRows
         }
 
         bool hasMetrics = host.CpuPercent.HasValue || host.MemoryPercent.HasValue || host.DiskPercent.HasValue;
-        HighLoad = host.CpuPercent > 85 || host.MemoryPercent > 85 || host.DiskPercent > 85;
+        HighLoad = host.CpuPercent >= 85 || host.MemoryPercent >= 85 || host.DiskPercent >= 85;
         Normal = hasMetrics && !HighLoad;
 
         string Format(double? number, string key)
@@ -101,4 +101,7 @@ internal sealed record ChartPair(string Title, ResourceSeries First, ResourceSer
     public string Caption => HasSamples ? Range : NoSamples;
     public bool HasSamples => First.HasSamples || Second.HasSamples;
     public int Columns => Math.Max(30, Hints.Length);
+    public string ScaleCaption => First.Scale == Second.Scale
+        ? $"0 – {First.Scale}"
+        : $"0 – {First.Scale} · 0 – {Second.Scale}";
 }

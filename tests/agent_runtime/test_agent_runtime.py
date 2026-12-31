@@ -647,7 +647,7 @@ def test_missing_migration_004_disables_consultations_and_keeps_basic_analytics(
     finally:
         store.close()
     with closing(pg_support.connect(db_path)) as db:
-        db.execute("DELETE FROM schema_migrations WHERE version = 4")
+        db.execute("DELETE FROM schema_migrations WHERE version >= 4")
     model = StubModel('{"route":"answer","text":"Не должно вызваться"}')
     monkeypatch.setattr(execution, "VertexModel", lambda _: model)
 

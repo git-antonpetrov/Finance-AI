@@ -3,10 +3,10 @@
              xmlns:ui="using:FinancialAdmin.Desktop" x:ClassModifier="internal"
              x:Class="FinancialAdmin.Desktop.SignInView" x:DataType="ui:SignInViewModel">
     <ScrollViewer>
-        <StackPanel VerticalAlignment="Center" Width="428" Margin="0,12" Spacing="12">
+        <StackPanel VerticalAlignment="Center" MaxWidth="428" HorizontalAlignment="Stretch" Margin="0,12" Spacing="12">
           <Border Classes="card" x:Name="LoginCard">
             <StackPanel Spacing="12">
-                <TextBlock FontSize="25" FontWeight="SemiBold" Text="{Binding Text.AdministratorLogin}"/>
+                <TextBlock Classes="heading" Text="{Binding Text.AdministratorLogin}"/>
                 <StackPanel Spacing="5">
                     <TextBlock Classes="muted" FontSize="13" Text="{Binding Text.Password}"/>
                     <Grid ColumnDefinitions="*,40" ColumnSpacing="8">
@@ -20,7 +20,7 @@
                 </StackPanel>
                 <ui:SecondFactorView x:Name="Factor"/>
                 <Button x:Name="SignIn" Classes="accent" HorizontalAlignment="Stretch" MinHeight="42"
-                        Content="{Binding Text.ConnectButton}" Click="Submit" IsDefault="True" IsEnabled="{Binding !Busy}"/>
+                        Content="{Binding Text.Login}" Click="Submit" IsDefault="True" IsEnabled="{Binding !Busy}"/>
                 <Grid ColumnDefinitions="3*,5*" ColumnSpacing="10">
                     <Button x:Name="Pair" HorizontalAlignment="Stretch" Content="{Binding Text.Pair}" Click="StartPairing" IsEnabled="{Binding !Busy}"/>
                     <Button x:Name="Certificate" Grid.Column="1" HorizontalAlignment="Stretch" Content="{Binding Text.Enrollment}" Click="Enroll" IsEnabled="{Binding !Busy}"/>

@@ -130,6 +130,77 @@ services:
     cpus: 0.5
     pids_limit: 25
 
+  user-signer:
+    profiles: ["user"]
+    build:
+      context: .
+      dockerfile: src/pki/Dockerfile
+    container_name: user-signer
+    entrypoint: ["python", "user_device_issuer.py"]
+    user: "10001:10001"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      USER_SIGNER_DATA: /var/lib/user-signer
+      USER_SIGNER_SOCKET: /run/user-signer/signer.sock
+      USER_CA_PUBLIC_DIR: /export/user-ca
+      USER_SIGNER_SECRET: ${USER_SIGNER_SECRET:-}
+      USER_SIGNER_ALLOWED_UID: "10001"
+    volumes:
+      - user_signer_data:/var/lib/user-signer
+      - user_signer_socket:/run/user-signer
+      - user_ca_public:/export/user-ca
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/user-signer/signer.sock'); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+
+  user-delivery:
+    profiles: ["user"]
+    build:
+      context: .
+      dockerfile: src/user_delivery/Dockerfile
+    container_name: user-delivery
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=700"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      USER_DELIVERY_DATA: /var/lib/user-delivery
+      USER_DELIVERY_SOCKET: /app/user-delivery/delivery.sock
+      USER_DELIVERY_SECRET: ${USER_DELIVERY_SECRET:-}
+      USER_DELIVERY_ALLOWED_UID: "10001"
+      USER_DELIVERY_EMAIL_FROM: ${USER_DELIVERY_EMAIL_FROM:-}
+      USER_DELIVERY_CLOUDFLARE_ACCOUNT_ID: ${USER_DELIVERY_CLOUDFLARE_ACCOUNT_ID:-}
+      USER_DELIVERY_CLOUDFLARE_TOKEN: ${USER_DELIVERY_CLOUDFLARE_TOKEN:-}
+      USER_DELIVERY_SMSRU_API_ID: ${USER_DELIVERY_SMSRU_API_ID:-}
+      USER_DELIVERY_SMSRU_FROM: ${USER_DELIVERY_SMSRU_FROM:-}
+    volumes:
+      - user_delivery_data:/var/lib/user-delivery
+      - user_delivery_socket:/app/user-delivery
+    networks: [user_delivery_net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/app/user-delivery/delivery.sock'); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 32
+
   postgres-db:
     image: postgres:15-alpine
     container_name: financial-postgres
@@ -703,6 +774,8 @@ services:
     container_name: user-server
     depends_on:
       root-ca: {condition: service_completed_successfully}
+      user-signer: {condition: service_healthy}
+      user-delivery: {condition: service_healthy}
       postgres-db: {condition: service_healthy}
       agent-runtime: {condition: service_healthy}
     user: "10001:10001"
@@ -713,6 +786,12 @@ services:
     environment:
       USER_DB_PASSWORD: ${USER_DB_PASSWORD:-}
       USER_CA_FILE: /app/certs/ca.crt
+      USER_SIGNER_SECRET: ${USER_SIGNER_SECRET:-}
+      USER_SIGNER_SOCKET: /app/user-signer/signer.sock
+      USER_DELIVERY_SECRET: ${USER_DELIVERY_SECRET:-}
+      USER_DELIVERY_SOCKET: /app/user-delivery/delivery.sock
+      USER_ENROLL_SOCKET: /app/user-enroll/enroll.sock
+      USER_DEVICE_CA_FILE: /app/user-ca/ca.crt
       USER_STATE_KEY_FILE: /app/state/user.key
       USER_API_KEY_FILE: /app/keys/api.key
       USER_PROOF_KEY_FILE: /app/keys/proof.key
@@ -724,14 +803,18 @@ services:
       - user_server_keys:/app/keys:ro
       - user_state:/app/state:ro
       - user_mobile_socket:/app/user-mobile
+      - user_enroll_socket:/app/user-enroll
       - user_issue_socket:/app/user-issue
       - user_check_socket:/app/user-check
+      - user_signer_socket:/app/user-signer:ro
+      - user_delivery_socket:/app/user-delivery:ro
       - agent_runtime_socket:/app/run:ro
       - ca_public:/app/certs:ro
+      - user_ca_public:/app/user-ca:ro
     networks: [user_pg_net]
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "test -S /app/user-mobile/mobile.sock && test -S /app/user-issue/issue.sock && test -S /app/user-check/check.sock && test -S /app/run/runtime.sock"]
+      test: ["CMD-SHELL", "test -S /app/user-mobile/mobile.sock && test -S /app/user-issue/issue.sock && test -S /app/user-check/check.sock && test -S /app/run/runtime.sock && test -S /app/user-delivery/delivery.sock"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -753,11 +836,14 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
+      PROXY_ENROLL_SECRET: ${PROXY_ENROLL_SECRET:-}
+      USER_ENROLL_SOCKET: /app/user-enroll/enroll.sock
       PROXY_USER_SECRET: ${PROXY_USER_SECRET:-}
       USER_API_ENABLED: ${USER_API_ENABLED:-false}
       USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
     volumes:
       - user_mobile_socket:/app/user-mobile:ro
+      - user_enroll_socket:/app/user-enroll:ro
     networks: [user_net]
     restart: unless-stopped
     healthcheck:
@@ -783,6 +869,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     depends_on:
+      user-signer: {condition: service_healthy, required: false}
       root-ca:
         condition: service_completed_successfully
       app-server:
@@ -794,12 +881,16 @@ services:
       - CADDY_CLIENT_AUTH_MODE=require_and_verify
       - ADMIN_DOMAIN=${ADMIN_DOMAIN:-admin.fin-ai-agent.ru}
       - ADMIN_LOCAL_DOMAIN=${ADMIN_LOCAL_DOMAIN:-admin.fin-ai-agent.local}
+      - USER_DOMAIN=${USER_DOMAIN:-user.finance-ai.site}
+      - ENROLL_DOMAIN=${ENROLL_DOMAIN:-enroll.finance-ai.site}
       - PROXY_APP_SECRET=${PROXY_APP_SECRET:?PROXY_APP_SECRET is required}
       - USER_API_ENABLED=${USER_API_ENABLED:-false}
       - PROXY_USER_SECRET=${PROXY_USER_SECRET:-}
+      - PROXY_ENROLL_SECRET=${PROXY_ENROLL_SECRET:-}
     volumes:
       - ./src/infra/caddy/Caddyfile.app:/etc/caddy/Caddyfile:ro
       - ca_public:/etc/caddy/certs:ro
+      - user_ca_public:/etc/caddy/user-ca:ro
       - edge_certs:/etc/caddy/edge:ro
       - admin_device_renewal_ca:/etc/caddy/admin-device-renewal:ro
       - caddy_data:/data
@@ -1222,6 +1313,7 @@ services:
 # 9. vertex_net: Выход к Vertex для шлюза, API и индексации.
 # 10. user_net: Изолированная сеть между caddy-app и user-edge.
 # 11. user_pg_net: Только user-server и PostgreSQL. Подсеть согласована с pg_hba.conf.
+# 12. user_delivery_net: Исходящий HTTPS user-delivery к фиксированным API провайдеров.
 networks:
   pki_net:
     driver: bridge
@@ -1292,6 +1384,8 @@ networks:
     ipam:
       config:
         - subnet: 10.90.80.0/24
+  user_delivery_net:
+    driver: bridge
 
 volumes:
   root_ca_data:
@@ -1342,3 +1436,9 @@ volumes:
   user_mobile_socket:
   user_issue_socket:
   user_check_socket:
+  user_enroll_socket:
+  user_signer_data:
+  user_signer_socket:
+  user_ca_public:
+  user_delivery_data:
+  user_delivery_socket:

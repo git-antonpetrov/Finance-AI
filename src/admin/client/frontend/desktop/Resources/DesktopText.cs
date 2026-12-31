@@ -150,4 +150,12 @@ internal sealed record DesktopText(bool English)
     public string SessionDenied => English ? "Access denied. Sign in again." : "Доступ закрыт. Выполни вход повторно.";
     public string PermissionDenied => English ? "Permission denied." : "Недостаточно прав.";
     public string RetryOperation => English ? "Operation failed. Refresh to retry." : "Операция не выполнена. Обнови раздел.";
+    public string RecoveryTitle => English ? "Local service unavailable" : "Локальная служба недоступна";
+    public string RecoveryHint => English
+        ? "Refresh to retry the connection. Sign-in fields stay cleared until the workstation reconnects."
+        : "Нажми «Обновить», чтобы повторить подключение. Поля входа остаются очищенными до восстановления связи.";
+    public string Dismiss => English ? "Dismiss" : "Скрыть";
+    public string StatusStrip => English ? "Status" : "Состояние";
+    public string BusyStatus => English ? "Updating…" : "Обновление…";
+    public string MapSelectionHint => English ? "Select a node or link to see details." : "Выбери узел или связь, чтобы увидеть подробности.";
 }

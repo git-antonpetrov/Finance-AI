@@ -3,6 +3,10 @@ Unicode true
 RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "x64.nsh"
+; Доверенный выпуск подписывает готовый установщик Authenticode после компиляции NSIS.
+!ifdef TRUSTED_SIGNING
+CRCCheck on
+!endif
 !define PRODUCT "Finance AI Admin"
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FinanceAIAdmin"
 !define OLD_REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FinancialAIAdmin"

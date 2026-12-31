@@ -23,6 +23,8 @@ Read AGENTS.md and docs/architecture/src.md. From the assignment, clarify the ex
 
 Routing:
 - backend-developer is responsible for the Python agent runtime and its tools, server APIs, banking, investments, the digital ruble, databases, workers, and RAG.
+- For interface work, obtain platform criteria from the main agent. Route design questions back through the main agent to design-lead. A design brief alone does not authorize edits.
+- mobile-developer owns authorized .NET MAUI user client work under .agents/skills/mobile-client/SKILL.md.
 - desktop-developer is responsible for Avalonia on .NET 10, IPC, and the local Python sidecar.
 - platform-developer is responsible for the common Compose, Caddy, PKI, gateways, CI, and operations and release scripts.
 - enclave-developer is responsible for Gramine, the manifest, packaging, launch, and the enclave trust boundary, including its network permissions and future attestation.

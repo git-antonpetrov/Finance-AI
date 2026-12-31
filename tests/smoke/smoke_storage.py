@@ -239,9 +239,12 @@ class Cluster:
         self.sql("ALTER TABLE analytics.usage_records RENAME TO legacy_usage", **owner)
 
     def verify_v3_upgrade(self) -> None:
-        """Воспроизводит схему 3 на пустом томе и проверяет откат последней миграции."""
+        """Снимает схему 5, воспроизводит схему 3 и проверяет откат четвёртой миграции."""
         owner = {"user": OWNER, "database": "runtime_db", "mode": "socket"}
         self.sql(
+            "DROP TABLE conversations.dialog_history, operations.unresolved_decisions, analytics.cards; "
+            "ALTER TABLE conversations.job_threads DROP COLUMN created_at; "
+            "DELETE FROM security.schema_migrations WHERE version=5; "
             "DROP TABLE analytics.consultation_reservations, analytics.consultation_counters, "
             "operations.entitlement_versions; DROP FUNCTION analytics.check_consultation_transition(); "
             "DROP FUNCTION analytics.check_consultation_counter(); DELETE FROM security.schema_migrations WHERE version=4; "
@@ -314,6 +317,12 @@ class Cluster:
             "UPDATE conversations.plan_versions SET version=2",
             "DELETE FROM jobs.task_events",
             "UPDATE analytics.usage_records SET payload=payload",
+            "UPDATE conversations.dialog_history SET kind=kind",
+            "DELETE FROM conversations.dialog_history",
+            "UPDATE analytics.cards SET payload=payload",
+            "DELETE FROM analytics.cards",
+            "DELETE FROM operations.unresolved_decisions",
+            "UPDATE operations.unresolved_decisions SET revision=revision",
         ):
             self.sql(statement, **runtime, failure="permission denied")
         self.sql(
@@ -361,12 +370,23 @@ class Cluster:
             "UPDATE analytics.consultation_reservations SET fence=fence, status=status; ROLLBACK",
             **runtime,
         )
-        assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **runtime) == "1\n2\n3\n4"
+        assert self.sql("SELECT version FROM security.schema_migrations ORDER BY version", **runtime) == "1\n2\n3\n4\n5"
         assert self.sql(
             "SELECT bool_and(has_table_privilege(tbl, 'SELECT') AND has_table_privilege(tbl, 'INSERT') "
             "AND NOT has_table_privilege(tbl, 'UPDATE, DELETE, TRUNCATE')) "
             "FROM (VALUES ('conversations.plan_versions'), ('operations.decision_records'), "
-            "('jobs.task_events'), ('analytics.usage_records'), ('operations.entitlement_versions')) AS records(tbl)",
+            "('jobs.task_events'), ('analytics.usage_records'), ('operations.entitlement_versions'), "
+            "('conversations.dialog_history'), ('analytics.cards')) AS records(tbl)",
+            **runtime,
+        ) == "t"
+        assert self.sql(
+            "SELECT has_table_privilege('operations.unresolved_decisions', 'SELECT') "
+            "AND has_table_privilege('operations.unresolved_decisions', 'INSERT') "
+            "AND has_column_privilege('operations.unresolved_decisions', 'status', 'UPDATE') "
+            "AND has_column_privilege('operations.unresolved_decisions', 'task_id', 'UPDATE') "
+            "AND has_column_privilege('operations.unresolved_decisions', 'payload', 'UPDATE') "
+            "AND NOT has_column_privilege('operations.unresolved_decisions', 'revision', 'UPDATE') "
+            "AND NOT has_table_privilege('operations.unresolved_decisions', 'DELETE, TRUNCATE')",
             **runtime,
         ) == "t"
         assert self.sql(
@@ -383,7 +403,7 @@ class Cluster:
             "CREATE TEMP TABLE unwanted(id int)",
             "CREATE SCHEMA unwanted",
             "DELETE FROM security.schema_migrations",
-            "INSERT INTO security.schema_migrations VALUES (5)",
+            "INSERT INTO security.schema_migrations VALUES (6)",
             "DELETE FROM security.sqlite_imports",
             "UPDATE operations.entitlement_versions SET payload=payload",
             "UPDATE analytics.consultation_reservations SET fingerprint=fingerprint",
@@ -417,7 +437,7 @@ class Cluster:
 
     def verify_user_storage(self) -> None:
         """Проверяет сохранённый профиль, версию схемы и взаимную изоляцию ролей."""
-        assert self.user_sql("SELECT version FROM user_service.schema_migrations") == "1"
+        assert self.user_sql("SELECT version FROM user_service.schema_migrations ORDER BY version") == "1\n2"
         assert self.user_sql("SELECT subject FROM user_service.profiles") == USER_SUBJECT
         for role in ("admin_app", "runtime_app", "vector_app", "document_app", "rag_api_app"):
             self.user_sql("SELECT 1", role, failure="permission denied for database")
@@ -431,7 +451,7 @@ class Cluster:
             "CREATE TABLE user_service.unwanted(id int)",
             "CREATE TEMP TABLE unwanted(id int)",
             "CREATE SCHEMA unwanted",
-            "INSERT INTO user_service.schema_migrations VALUES (2)",
+            "INSERT INTO user_service.schema_migrations VALUES (3)",
             "DELETE FROM user_service.profiles",
             "DELETE FROM user_service.outbox",
         ):
@@ -445,12 +465,12 @@ class Cluster:
         self.stop()
         self.start()
         self.verify_user_storage()
-        self.user_sql("INSERT INTO user_service.schema_migrations VALUES (2)", OWNER)
+        self.user_sql("INSERT INTO user_service.schema_migrations VALUES (3)", OWNER)
         self.stop()
         self.start(expected_error="Несовместимая версия схемы user_db")
         self.stop()
         self.start(legacy=True)
-        self.user_sql("DELETE FROM user_service.schema_migrations WHERE version=2", OWNER)
+        self.user_sql("DELETE FROM user_service.schema_migrations WHERE version=3", OWNER)
         self.stop()
         self.start()
         self.verify_user_storage()
@@ -541,7 +561,7 @@ def main() -> None:
                 error = "Проверь исходную и целевую административные базы"
             else:
                 cluster.sql(
-                    "INSERT INTO security.schema_migrations VALUES (5)", OWNER, database="runtime_db", mode="socket"
+                    "INSERT INTO security.schema_migrations VALUES (6)", OWNER, database="runtime_db", mode="socket"
                 )
                 error = "Несовместимая версия схемы runtime_db"
             cluster.stop()

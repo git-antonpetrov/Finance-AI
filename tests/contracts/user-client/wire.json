@@ -1,0 +1,623 @@
+[
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/start",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "purpose": "recover",
+      "login": "demo",
+      "csr": "<csr>",
+      "contact": {
+        "channel": "email",
+        "value": "demo@example.org"
+      }
+    },
+    "status": 202,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "contact",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "resend_at": "2026-12-30T10:01:00Z",
+      "consent_version": null
+    }
+  },
+  {
+    "channel": "delivery",
+    "path": "/v1/send",
+    "body": {
+      "delivery_id": "00000000-0000-4000-8000-000000000006",
+      "channel": "email",
+      "value": "demo@example.org",
+      "code": "<otp>",
+      "purpose": "recover",
+      "expires_at": "2026-12-30T10:05:00Z"
+    },
+    "status": 202,
+    "response": {
+      "delivery_id": "00000000-0000-4000-8000-000000000006",
+      "state": "unknown"
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/verify",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "proof": {
+        "kind": "contact",
+        "code": "<otp>"
+      }
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "factor",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "data": {
+        "methods": [
+          "totp",
+          "backup"
+        ]
+      }
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/verify",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "proof": {
+        "kind": "backup",
+        "code": "<backup>"
+      }
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "replacement",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "data": {}
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/recover",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "action": "status"
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "replacement",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "data": {}
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/verify",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "proof": {
+        "kind": "setup",
+        "method": "totp"
+      }
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "setup",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "data": {
+        "setup_id": "00000000-0000-4000-8000-000000000013",
+        "method": "totp",
+        "expires_at": "2026-12-30T10:15:00Z",
+        "uri": "<uri>"
+      }
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/verify",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "proof": {
+        "kind": "activate",
+        "setup_id": "00000000-0000-4000-8000-000000000013",
+        "code": "<totp>"
+      }
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "backup_pending",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "data": {
+        "set_id": "00000000-0000-4000-8000-000000000008",
+        "codes": [
+          {
+            "number": 1,
+            "code": "<code-1>"
+          },
+          {
+            "number": 2,
+            "code": "<code-2>"
+          },
+          {
+            "number": 3,
+            "code": "<code-3>"
+          },
+          {
+            "number": 4,
+            "code": "<code-4>"
+          },
+          {
+            "number": 5,
+            "code": "<code-5>"
+          },
+          {
+            "number": 6,
+            "code": "<code-6>"
+          },
+          {
+            "number": 7,
+            "code": "<code-7>"
+          },
+          {
+            "number": 8,
+            "code": "<code-8>"
+          },
+          {
+            "number": 9,
+            "code": "<code-9>"
+          },
+          {
+            "number": 10,
+            "code": "<code-10>"
+          }
+        ],
+        "verify_number": 3,
+        "expires_at": "2026-12-30T10:12:00Z"
+      }
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/verify",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "proof": {
+        "kind": "confirm",
+        "set_id": "00000000-0000-4000-8000-000000000008",
+        "number": 3,
+        "code": "<code-3>"
+      }
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "ready",
+      "expires_at": "2026-12-30T10:15:00Z",
+      "data": {
+        "devices": []
+      }
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/complete",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "mode": "recover",
+      "new_password": "<new-password>"
+    },
+    "status": 202,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "issuing"
+    }
+  },
+  {
+    "channel": "signer",
+    "path": "/v1/issue",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "csr": "<csr>",
+      "csr_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "expires_at": "2026-12-30T10:15:00Z"
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "csr_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "certificate": "<leaf>",
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "not_after": "2027-02-01T10:00:00Z"
+    }
+  },
+  {
+    "channel": "bootstrap",
+    "path": "/enroll/v1/recover",
+    "body": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "action": "status"
+    },
+    "status": 200,
+    "response": {
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "state": "bound",
+      "device_id": "00000000-0000-4000-8000-000000000002",
+      "certificate": "<leaf>",
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "not_after": "2027-02-01T10:00:00Z"
+    }
+  },
+  {
+    "channel": "mtls",
+    "path": "/user/v1/session/start",
+    "body": {
+      "login": "demo",
+      "password": "<new-password>"
+    },
+    "status": 202,
+    "response": {
+      "challenge_id": "00000000-0000-4000-8000-000000000007",
+      "methods": [
+        "totp"
+      ],
+      "expires_at": "2026-12-30T10:15:00Z"
+    }
+  },
+  {
+    "channel": "mtls",
+    "path": "/user/v1/session/verify",
+    "body": {
+      "challenge_id": "00000000-0000-4000-8000-000000000007",
+      "proof": {
+        "kind": "totp",
+        "code": "<totp>"
+      }
+    },
+    "status": 200,
+    "response": {
+      "access_token": "<access>",
+      "refresh_token": "<refresh>",
+      "token_type": "bearer"
+    }
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/account/get",
+    "body": {},
+    "status": 200,
+    "response": {
+      "subject": "00000000-0000-4000-8000-000000000014",
+      "login": "demo",
+      "contacts": [
+        {
+          "channel": "email",
+          "value": "demo@example.org",
+          "verified": true
+        }
+      ],
+      "factors": [
+        {
+          "factor_id": "00000000-0000-4000-8000-000000000015",
+          "method": "totp",
+          "created_at": "2026-12-30T10:00:00Z"
+        }
+      ],
+      "backup_remaining": 9,
+      "devices": [
+        {
+          "device_id": "00000000-0000-4000-8000-000000000002",
+          "current": true,
+          "created_at": "2026-12-30T10:00:00Z",
+          "not_after": "2027-02-01T10:00:00Z"
+        }
+      ]
+    }
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/dialogs/00000000-0000-4000-8000-000000000003/messages",
+    "body": {
+      "message": "Покажи сводку"
+    },
+    "status": 202,
+    "response": {
+      "task_id": "00000000-0000-4000-8000-000000000004",
+      "thread_id": "00000000-0000-4000-8000-000000000003",
+      "status": "queued"
+    },
+    "scope": "messages:send"
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/dialogs/00000000-0000-4000-8000-000000000003/decisions",
+    "body": {
+      "operation_id": "demo-1",
+      "draft_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "approved": false
+    },
+    "status": 202,
+    "response": {
+      "task_id": "00000000-0000-4000-8000-000000000010",
+      "thread_id": "00000000-0000-4000-8000-000000000003",
+      "status": "queued"
+    },
+    "scope": "operations:decide"
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/dialogs/list",
+    "body": {
+      "limit": 20,
+      "cursor": null
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "thread_id": "00000000-0000-4000-8000-000000000003",
+          "updated_at": "2026-12-30T10:00:00Z",
+          "preview": "Сводка"
+        }
+      ],
+      "next_cursor": null
+    },
+    "scope": "dialogs:read"
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/dialogs/00000000-0000-4000-8000-000000000003/history",
+    "body": {
+      "limit": 20,
+      "cursor": null
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "message_id": "00000000-0000-4000-8000-000000000005",
+          "thread_id": "00000000-0000-4000-8000-000000000003",
+          "task_id": "00000000-0000-4000-8000-000000000004",
+          "role": "assistant",
+          "created_at": "2026-12-30T10:00:00Z",
+          "text": "Сводка",
+          "status": "succeeded",
+          "decision": {
+            "thread_id": "00000000-0000-4000-8000-000000000003",
+            "message_id": "00000000-0000-4000-8000-000000000005",
+            "operation_id": "demo-1",
+            "draft_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "created_at": "2026-12-30T10:00:00Z",
+            "expires_at": "2026-12-30T10:15:00Z",
+            "terms": {
+              "action": "Перевод",
+              "recipient": "Демо",
+              "amount": "12.30",
+              "currency": "RUB",
+              "fee": "0.00",
+              "conditions": "Разово",
+              "risk": "Списание"
+            },
+            "state": "unknown",
+            "request_id": "00000000-0000-4000-8000-000000000009",
+            "task_id": "00000000-0000-4000-8000-000000000010",
+            "outcome": null
+          },
+          "cards": [
+            {
+              "version": 1,
+              "card_id": "00000000-0000-4000-8000-000000000011",
+              "thread_id": "00000000-0000-4000-8000-000000000003",
+              "message_id": "00000000-0000-4000-8000-000000000005",
+              "generated_at": "2026-12-30T10:00:00Z",
+              "fallback": "Доступно 10,20 RUB",
+              "report": {
+                "scenario": "summary",
+                "sources": [
+                  {
+                    "source": "bank",
+                    "status": "partial",
+                    "as_of": "2026-12-30T10:00:00Z"
+                  }
+                ],
+                "is_partial": true,
+                "coverage_note": "Неполные данные",
+                "warnings": [
+                  "Нет второго источника"
+                ],
+                "totals_by_currency": {
+                  "RUB": {
+                    "available_total": "10.20",
+                    "reserved_total": "1.00",
+                    "restricted_total": "0.00",
+                    "investment_total": "0.00",
+                    "total": "11.20"
+                  }
+                }
+              }
+            },
+            {
+              "version": 1,
+              "card_id": "00000000-0000-4000-8000-000000000012",
+              "thread_id": "00000000-0000-4000-8000-000000000003",
+              "message_id": "00000000-0000-4000-8000-000000000005",
+              "generated_at": "2026-12-30T10:00:00Z",
+              "fallback": "Поток 8,20 RUB",
+              "report": {
+                "scenario": "period_report",
+                "sources": [
+                  {
+                    "source": "bank",
+                    "status": "partial",
+                    "as_of": "2026-12-30T10:00:00Z"
+                  }
+                ],
+                "is_partial": true,
+                "coverage_note": "Неполные данные",
+                "warnings": [
+                  "Нет второго источника"
+                ],
+                "period": {
+                  "start_at": "2026-12-01T00:00:00Z",
+                  "end_at": "2026-12-30T10:00:00Z",
+                  "timezone": "Europe/Moscow"
+                },
+                "flows_by_currency": {
+                  "RUB": {
+                    "income": "10.20",
+                    "expense": "1.50",
+                    "commissions": "0.50",
+                    "internal_transfers": "4.00",
+                    "net_cash_flow": "8.20",
+                    "internal_breakdown": {
+                      "own": "4.00"
+                    }
+                  }
+                },
+                "non_completed_operations": {},
+                "unclassified": [],
+                "market_revaluation": null
+              }
+            }
+          ]
+        }
+      ],
+      "next_cursor": null
+    },
+    "scope": "history:read"
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/decisions/unresolved",
+    "body": {
+      "limit": 20,
+      "cursor": null
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "thread_id": "00000000-0000-4000-8000-000000000003",
+          "message_id": "00000000-0000-4000-8000-000000000005",
+          "operation_id": "demo-1",
+          "draft_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "created_at": "2026-12-30T10:00:00Z",
+          "expires_at": "2026-12-30T10:15:00Z",
+          "terms": {
+            "action": "Перевод",
+            "recipient": "Демо",
+            "amount": "12.30",
+            "currency": "RUB",
+            "fee": "0.00",
+            "conditions": "Разово",
+            "risk": "Списание"
+          },
+          "state": "unknown",
+          "request_id": "00000000-0000-4000-8000-000000000009",
+          "task_id": "00000000-0000-4000-8000-000000000010",
+          "outcome": null
+        }
+      ],
+      "next_cursor": null
+    },
+    "scope": "decisions:read"
+  },
+  {
+    "channel": "owner",
+    "path": "/user/v1/analytics/list",
+    "body": {
+      "limit": 20,
+      "cursor": null,
+      "from_at": null,
+      "to_at": null,
+      "currency": "RUB"
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "version": 1,
+          "card_id": "00000000-0000-4000-8000-000000000011",
+          "thread_id": "00000000-0000-4000-8000-000000000003",
+          "message_id": "00000000-0000-4000-8000-000000000005",
+          "generated_at": "2026-12-30T10:00:00Z",
+          "fallback": "Доступно 10,20 RUB",
+          "report": {
+            "scenario": "summary",
+            "sources": [
+              {
+                "source": "bank",
+                "status": "partial",
+                "as_of": "2026-12-30T10:00:00Z"
+              }
+            ],
+            "is_partial": true,
+            "coverage_note": "Неполные данные",
+            "warnings": [
+              "Нет второго источника"
+            ],
+            "totals_by_currency": {
+              "RUB": {
+                "available_total": "10.20",
+                "reserved_total": "1.00",
+                "restricted_total": "0.00",
+                "investment_total": "0.00",
+                "total": "11.20"
+              }
+            }
+          }
+        },
+        {
+          "version": 1,
+          "card_id": "00000000-0000-4000-8000-000000000012",
+          "thread_id": "00000000-0000-4000-8000-000000000003",
+          "message_id": "00000000-0000-4000-8000-000000000005",
+          "generated_at": "2026-12-30T10:00:00Z",
+          "fallback": "Поток 8,20 RUB",
+          "report": {
+            "scenario": "period_report",
+            "sources": [
+              {
+                "source": "bank",
+                "status": "partial",
+                "as_of": "2026-12-30T10:00:00Z"
+              }
+            ],
+            "is_partial": true,
+            "coverage_note": "Неполные данные",
+            "warnings": [
+              "Нет второго источника"
+            ],
+            "period": {
+              "start_at": "2026-12-01T00:00:00Z",
+              "end_at": "2026-12-30T10:00:00Z",
+              "timezone": "Europe/Moscow"
+            },
+            "flows_by_currency": {
+              "RUB": {
+                "income": "10.20",
+                "expense": "1.50",
+                "commissions": "0.50",
+                "internal_transfers": "4.00",
+                "net_cash_flow": "8.20",
+                "internal_breakdown": {
+                  "own": "4.00"
+                }
+              }
+            },
+            "non_completed_operations": {},
+            "unclassified": [],
+            "market_revaluation": null
+          }
+        }
+      ],
+      "next_cursor": null
+    },
+    "scope": "analytics:read"
+  }
+]

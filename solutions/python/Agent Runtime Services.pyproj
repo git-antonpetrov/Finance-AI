@@ -31,6 +31,9 @@
     <Compile Include="..\..\src\agent_runtime\agents\analytics\__init__.py">
       <Link>Agents\Analytics\__init__.py</Link>
     </Compile>
+    <Compile Include="..\..\src\agent_runtime\agents\analytics\cards.py">
+      <Link>Agents\Analytics\cards.py</Link>
+    </Compile>
     <Compile Include="..\..\src\agent_runtime\agents\analytics\engine.py">
       <Link>Agents\Analytics\engine.py</Link>
     </Compile>
@@ -180,6 +183,9 @@
     </Compile>
     <Compile Include="..\..\src\agent_runtime\jobs\__init__.py">
       <Link>Jobs\__init__.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\agent_runtime\jobs\dialog_history.py">
+      <Link>Jobs\dialog_history.py</Link>
     </Compile>
     <Compile Include="..\..\src\agent_runtime\jobs\events.py">
       <Link>Jobs\events.py</Link>

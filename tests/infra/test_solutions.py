@@ -26,7 +26,7 @@ def test_write_updates_only_the_project_that_gained_a_module(tmp_path: Path, mon
         (tmp_path / path).touch()
     assert check_solutions.main() == 0
     outputs = [*tmp_path.rglob("*.slnx"), *tmp_path.rglob("*.pyproj")]
-    assert len(outputs) == 11
+    assert len(outputs) == 3 + len(PROFILES)
     assert all(b"\r\n" in target.read_bytes() for target in outputs if target.suffix == ".slnx")
     assert all(b"\r\n" not in target.read_bytes() for target in outputs if target.suffix == ".pyproj")
     for index, target in enumerate(outputs):
@@ -56,7 +56,7 @@ def test_nested_sources_have_one_owner_and_relative_links() -> None:
     members = assign([tools, station], paths)
     assert members[tools] == ["scripts/example.py"]
     outputs = generate(members)
-    assert len([name for name in outputs if name.endswith(".slnx")]) == 9
+    assert len([name for name in outputs if name.endswith(".slnx")]) == 1 + len(PROFILES)
     project = ET.fromstring(outputs["solutions/python/Station.pyproj"])
     assert [item.get("Include") for item in project.findall(".//{*}Compile")] == [r"..\..\scripts\station\app.py"]
     assert project.findtext(".//{*}Compile/{*}Link") == "app.py"
@@ -225,3 +225,34 @@ def test_table_must_match_owner_and_profiles() -> None:
     ):
         with pytest.raises(ValueError):
             validate_table(members, invalid)
+
+
+def test_user_client_keeps_core_and_tests_out_of_python() -> None:
+    """Сверяет проекты MAUI, вложенную библиотеку и границу тестов Python."""
+    app = Group("FinanceAI", "src/user_client", "MT", "csproj")
+    core = Group("FinanceAI.Core", "src/user_client/Core", "MT", "csproj")
+    tests = Group("FinanceAI.Tests", "tests/user_client", "MT", "csproj")
+    python = Group("Tests", "tests", "MT", "pyproj")
+    ignore = Group("UserClient", "src/user_client/.gitignore", "MT", "items")
+    groups = [app, core, tests, python, ignore]
+    projects = {app.project, core.project, tests.project}
+    files = projects | {
+        ignore.source, "src/user_client/Resources/AppIcon/appicon.svg", "src/user_client/Core/Client.cs",
+        "tests/user_client/ClientTests.cs", "tests/user_delivery/test_providers.py",
+    }
+    members = assign(groups, files)
+    assert members[core] == ["src/user_client/Core/Client.cs", core.project]
+    outputs = generate(members)
+    for name in ("Finance-AI.slnx", "solutions/UserClient.slnx", "solutions/Tests.slnx"):
+        root = ET.fromstring(outputs[name])
+        prefix = "../" if name.startswith("solutions/") else ""
+        assert sorted(node.get("Path") for node in root.iter("Project") if node.get("Path").endswith(".csproj")) == sorted(
+            prefix + path for path in projects
+        )
+        assert root.find(f"Folder/File[@Path='{prefix}{ignore.source}']") is not None
+    project = ET.fromstring(outputs[python.project])
+    assert [item.findtext("{*}Link") for item in project.iterfind(".//{*}Compile")] == [
+        r"User Delivery\test_providers.py"
+    ]
+    with pytest.raises(ValueError, match="Нет проекта .NET"):
+        assign([python], {"tests/user_client/ClientTests.cs"})

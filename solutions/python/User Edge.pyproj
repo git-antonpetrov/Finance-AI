@@ -28,6 +28,9 @@
     <Compile Include="..\..\src\user_edge\device.py">
       <Link>device.py</Link>
     </Compile>
+    <Compile Include="..\..\src\user_edge\enrollment.py">
+      <Link>enrollment.py</Link>
+    </Compile>
     <Compile Include="..\..\src\user_edge\transport.py">
       <Link>transport.py</Link>
     </Compile>

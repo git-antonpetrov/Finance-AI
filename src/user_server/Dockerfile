@@ -5,6 +5,7 @@ RUN groupadd -g 10001 appuser && useradd -u 10001 -g 10001 -s /sbin/nologin -M -
         /app/user-issue /app/user-check
 COPY src/user_server/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN install -d -o 10001 -g 10001 -m 0700 /app/user-enroll
 COPY --chown=10001:10001 src/common /app/src/common
 COPY --chown=10001:10001 src/user_server /app/src/user_server
 ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1

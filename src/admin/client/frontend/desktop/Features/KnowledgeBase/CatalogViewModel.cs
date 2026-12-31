@@ -61,6 +61,13 @@ internal sealed partial class CatalogViewModel(bool english, LocalApi api) : Pag
     private string[] StatusOptions => [Text.All, Text.DocumentStatus("applicable"), Text.DocumentStatus("informational"), Text.DocumentStatus("not_applicable")];
     public DocumentEntry[] Rows { get; private set; } = [];
     public DocumentEntry? Selected { get; set; }
+    private bool loaded;
+    public bool HasActiveFilter => IsCatalog
+        ? Query.Trim().Length > 0 || Status > 0
+        : Source > 0 || Agent > 0 || Justified > 0 || Request.Trim().Length > 0
+            || Uploader.Trim().Length > 0 || From.Trim().Length > 0 || Until.Trim().Length > 0;
+    public bool ShowEmpty => loaded && !Busy && Rows.Length == 0;
+    public string EmptyMessage => HasActiveFilter ? Text.EmptyFilter : Text.EmptyCatalog;
     public bool CanBack => offset > 0;
     public bool CanNext => offset + Limit < total;
     public string Range => Rows.Length == 0 ? $"0 / {total}" : $"{offset + 1}–{offset + Rows.Length} / {total}";
@@ -110,25 +117,36 @@ internal sealed partial class CatalogViewModel(bool english, LocalApi api) : Pag
             .Select(pair => $"&{pair.Key}={Uri.EscapeDataString(pair.Value!)}"));
     }
 
-    public override Task RefreshAsync() => ShowingDetails ? ShowRevisionAsync(revision, originOffset)
-        : RunAsync(() => ReadAsync(Mode, offset, filters, search));
+    public override async Task RefreshAsync()
+    {
+        if (ShowingDetails) await ShowRevisionAsync(revision, originOffset);
+        else await RunAsync(() => ReadAsync(Mode, offset, filters, search));
+        Changed(nameof(ShowEmpty));
+    }
 
-    internal Task MoveAsync(int direction) =>
-        RunAsync(() => ReadAsync(Mode, offset + Limit * direction, filters, search));
+    internal async Task MoveAsync(int direction)
+    {
+        await RunAsync(() => ReadAsync(Mode, offset + Limit * direction, filters, search));
+        Changed(nameof(ShowEmpty));
+    }
 
     /// <summary>Загружает первую страницу каталога или истории с текущими фильтрами вкладки.</summary>
-    internal Task LoadAsync(CatalogMode mode) => RunAsync(async () =>
+    internal async Task LoadAsync(CatalogMode mode)
     {
-        string[] states = ["", "applicable", "informational", "not_applicable"];
-        string filter = "";
-        if (mode == CatalogMode.Registry)
+        await RunAsync(async () =>
         {
-            try { filter = RegistryFilters(); }
-            catch (FormatException) { Message = Text.Invalid; return; }
-        }
-        if (mode == CatalogMode.Catalog && Status > 0 && Status < states.Length) filter = "&status=" + states[Status];
-        await ReadAsync(mode, 0, filter, mode == CatalogMode.Catalog ? Query.Trim() : "");
-    });
+            string[] states = ["", "applicable", "informational", "not_applicable"];
+            string filter = "";
+            if (mode == CatalogMode.Registry)
+            {
+                try { filter = RegistryFilters(); }
+                catch (FormatException) { Message = Text.Invalid; return; }
+            }
+            if (mode == CatalogMode.Catalog && Status > 0 && Status < states.Length) filter = "&status=" + states[Status];
+            await ReadAsync(mode, 0, filter, mode == CatalogMode.Catalog ? Query.Trim() : "");
+        });
+        Changed(nameof(ShowEmpty));
+    }
 
     private async Task ReadAsync(CatalogMode mode, int start, string filter, string query)
     {
@@ -148,15 +166,47 @@ internal sealed partial class CatalogViewModel(bool english, LocalApi api) : Pag
         Selected = rows.FirstOrDefault(item => item.Key == selected) ?? rows.FirstOrDefault();
         foreach (var property in new[] { nameof(Selected), nameof(IsRegistry), nameof(IsCatalog),
             nameof(StatusFilters), nameof(CanBack), nameof(CanNext), nameof(Range) }) Changed(property);
-        if (Rows.Length == 0) Inform(Text.Empty);
+        loaded = true;
+        foreach (var property in new[] { nameof(ShowEmpty), nameof(EmptyMessage), nameof(HasActiveFilter) })
+            Changed(property);
+    }
+
+    /// <summary>Восстанавливает запрос и фильтры после смены языка до повторной загрузки.</summary>
+    internal void RestoreWorkingContext(CatalogWorkingContext context)
+    {
+        InitializeMode(context.Mode);
+        Query = context.Query;
+        Status = context.Status;
+        Source = context.Source;
+        Agent = context.Agent;
+        Justified = context.Justified;
+        Request = context.Request;
+        Uploader = context.Uploader;
+        From = context.From;
+        Until = context.Until;
+        foreach (string property in new[] { nameof(Query), nameof(Status), nameof(Source), nameof(Agent),
+            nameof(Justified), nameof(Request), nameof(Uploader), nameof(From), nameof(Until), nameof(StatusFilters) })
+            Changed(property);
+    }
+
+    /// <summary>Возвращает ранее выбранную строку, если она осталась в текущей выборке.</summary>
+    internal void RestoreSelection(string? key)
+    {
+        if (key == null) return;
+        Selected = Rows.FirstOrDefault(item => item.Key == key) ?? Selected;
+        Changed(nameof(Selected));
     }
 
     /// <summary>Отменяет обработку редакции на сервере и обновляет текущий список.</summary>
-    internal Task CancelRevisionAsync(Guid id) => RunAsync(async () =>
+    internal async Task CancelRevisionAsync(Guid id)
     {
-        await Api.PostAsync($"{Route}/registry/{id:D}/cancel", token: Token);
-        await ReadAsync(Mode, offset, filters, search);
-    });
+        await RunAsync(async () =>
+        {
+            await Api.PostAsync($"{Route}/registry/{id:D}/cancel", token: Token);
+            await ReadAsync(Mode, offset, filters, search);
+        });
+        Changed(nameof(ShowEmpty));
+    }
 
     /// <summary>Собирает строку каталога или истории из ответа локального API.</summary>
     private DocumentEntry Entry(CatalogMode mode, JsonElement item)

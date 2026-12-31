@@ -222,6 +222,9 @@ class Coordinator:
             "version": 1, "iterations": waves, "conflicts": sorted(conflict),
             "results": [item.model_dump(mode="json") for item in items],
         }
+        reports = [item.evidence for item in items if item.agent == "analytics" and item.status == "verified"]
+        if reports:
+            output["analytics_data"] = reports[0] if len(reports) == 1 else {"reports": reports}
         return Command(update={"output": output}, goto=END)
 
     def run(self) -> dict[str, Any]:

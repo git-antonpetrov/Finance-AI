@@ -19,6 +19,10 @@ RUN apk add --no-cache gcc musl-dev libffi-dev && \
 COPY src/pki/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+RUN mkdir -p /export/user-ca /run/user-signer /var/lib/user-signer && \
+    chown 10001:10001 /export/user-ca /run/user-signer /var/lib/user-signer && \
+    chmod 700 /run/user-signer /var/lib/user-signer
+
 COPY --chown=appuser:appgroup src/pki /app
 COPY --chown=appuser:appgroup src/common/__init__.py /app/common/__init__.py
 COPY --chown=appuser:appgroup src/common/security/__init__.py src/common/security/zeroize.py src/common/security/domain_validation.py src/common/security/production_secrets.py /app/common/security/

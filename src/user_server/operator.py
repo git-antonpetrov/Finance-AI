@@ -73,7 +73,7 @@ async def _run(command: str) -> bool:
     config.verified_proof_key()
     pool = await storage.open_pool(config)
     try:
-        if await pool.fetchval("SELECT array_agg(version) FROM schema_migrations") != [1]:
+        if not await storage.supported_schema(pool):
             raise ValueError("unsupported user schema")
         return await execute(UserStore(pool, config), command, data)
     finally:

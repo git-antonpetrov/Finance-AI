@@ -1379,7 +1379,7 @@ def _analytics_payload(outcome: AnalyticsResult) -> dict[str, Any]:
         "status": outcome["status"],
         "route": "analytics",
         "message": outcome["message"],
-        "analytics_data": copy.deepcopy(outcome.get("analytics_data")),
+        "analytics_data": outcome.get("analytics_data"),
     }
 
 

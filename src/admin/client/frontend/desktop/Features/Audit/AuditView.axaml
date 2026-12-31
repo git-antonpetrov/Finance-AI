@@ -20,6 +20,7 @@
           <Button Grid.Column="1" VerticalAlignment="Center" Content="{Binding Text.Verify}" Click="Refresh" IsEnabled="{Binding !Busy}"/>
         </Grid>
       </Border>
+      <TextBlock Classes="muted" Text="{Binding EmptyMessage}" TextWrapping="Wrap" IsVisible="{Binding ShowEmpty}" Margin="0,0,0,12"/>
       <ItemsControl ItemsSource="{Binding Entries}">
         <ItemsControl.ItemTemplate>
           <DataTemplate x:DataType="local:AuditRow">

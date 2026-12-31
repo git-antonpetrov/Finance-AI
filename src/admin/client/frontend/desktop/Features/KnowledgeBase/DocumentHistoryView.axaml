@@ -3,8 +3,11 @@
              xmlns:local="using:FinancialAdmin.Desktop"
              x:Class="FinancialAdmin.Desktop.DocumentHistoryView" x:ClassModifier="internal"
              x:DataType="local:CatalogViewModel">
+  <Grid>
+    <TextBlock Classes="muted" Text="{Binding EmptyMessage}" TextWrapping="Wrap" IsVisible="{Binding ShowEmpty}" Margin="0,8,0,12"/>
   <ListBox ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected}" AutomationProperties.Name="{Binding Text.Catalog}"
-           ScrollViewer.VerticalScrollBarVisibility="Disabled" BorderThickness="0" Background="Transparent">
+           ScrollViewer.VerticalScrollBarVisibility="Disabled" BorderThickness="0" Background="Transparent"
+           IsVisible="{Binding !ShowEmpty}">
     <ListBox.Styles>
       <Style Selector="ListBoxItem">
         <Setter Property="Padding" Value="0"/>
@@ -30,6 +33,10 @@
       </Style>
       <Style Selector="ListBoxItem:selected:pointerover:focus /template/ ContentPresenter#PART_ContentPresenter">
         <Setter Property="Background" Value="Transparent"/>
+      </Style>
+      <Style Selector="ListBoxItem:focus">
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+        <Setter Property="BorderThickness" Value="2"/>
       </Style>
     </ListBox.Styles>
     <ListBox.ItemTemplate>
@@ -82,4 +89,5 @@
       </DataTemplate>
     </ListBox.ItemTemplate>
   </ListBox>
+  </Grid>
 </UserControl>
