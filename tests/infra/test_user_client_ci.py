@@ -250,3 +250,14 @@ def test_user_client_jobs_do_not_use_secrets_or_continue_on_error() -> None:
         for step in _steps(job):
             assert step.get("continue-on-error") not in {True, "true"}
             assert "secrets." not in yaml.safe_dump(step, sort_keys=False)
+
+
+def test_android_credentials_and_asset_statements_are_android_only() -> None:
+    raw = PROJECT_PATH.read_text(encoding="utf-8")
+    assert '<FinanceEnrollmentOrigin Condition="\'$(FinanceEnrollmentOrigin)\' == \'\'">https://enroll.finance-ai.site</FinanceEnrollmentOrigin>' in raw
+    assert '<FinanceUserOrigin Condition="\'$(FinanceUserOrigin)\' == \'\'">https://user.finance-ai.site</FinanceUserOrigin>' in raw
+    assert 'Xamarin.AndroidX.Credentials" Version="1.6.0.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier(\'$(TargetFramework)\')) == \'android\'"' in raw
+    assert 'Xamarin.AndroidX.Credentials.PlayServicesAuth" Version="1.6.0.3" Condition="$([MSBuild]::GetTargetPlatformIdentifier(\'$(TargetFramework)\')) == \'android\'"' in raw
+    manifest = (ROOT / "src/user/client/Platforms/Android/AndroidManifest.xml").read_text(encoding="utf-8")
+    assert 'android:name="asset_statements" android:resource="@string/asset_statements"' in manifest
+    assert "FinanceEnrollmentOrigin" in raw and "FinanceUserOrigin" in raw

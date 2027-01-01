@@ -14,6 +14,8 @@
     <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
     <ApplicationVersion>1</ApplicationVersion>
     <WindowsPackageType>None</WindowsPackageType>
+    <FinanceEnrollmentOrigin Condition="'$(FinanceEnrollmentOrigin)' == ''">https://enroll.finance-ai.site</FinanceEnrollmentOrigin>
+    <FinanceUserOrigin Condition="'$(FinanceUserOrigin)' == ''">https://user.finance-ai.site</FinanceUserOrigin>
     <!-- Отключает ReadyToRun для Android, чтобы упаковка не требовала отсутствующий пакет среды выполнения. -->
     <PublishReadyToRun Condition="$(TargetFramework) == 'net11.0-android'">false</PublishReadyToRun>
     <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">15.0</SupportedOSPlatformVersion>
@@ -43,10 +45,24 @@
     <EnableCodeSigning Condition="'$(EnableCodeSigning)' == '' and ('$(PackageCertificateKeyFile)' != '' or '$(PackageCertificateThumbprint)' != '')">true</EnableCodeSigning>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute"><_Parameter1>FinanceEnrollmentOrigin</_Parameter1><_Parameter2>$(FinanceEnrollmentOrigin)</_Parameter2></AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute"><_Parameter1>FinanceUserOrigin</_Parameter1><_Parameter2>$(FinanceUserOrigin)</_Parameter2></AssemblyAttribute>
     <MauiIcon Include="Resources/AppIcon/appicon.svg" Color="#286230" />
     <MauiSplashScreen Include="Resources/Splash/splash.svg" Color="#286230" BaseSize="128,128" />
     <Compile Remove="Core/**/*.cs" />
     <ProjectReference Include="Core/FinanceAI.Core.csproj" />
     <PackageReference Include="Microsoft.Maui.Controls" Version="11.0.20" />
+    <PackageReference Include="Xamarin.AndroidX.Credentials" Version="1.6.0.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+    <PackageReference Include="Xamarin.AndroidX.Credentials.PlayServicesAuth" Version="1.6.0.3" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+  </ItemGroup>
+  <Target Name="GenerateFinanceAssetStatements" BeforeTargets="PrepareForBuild" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
+    <Error Condition="'$([System.String]::Copy($(FinanceEnrollmentOrigin)).StartsWith(https://))' != 'True' or '$([System.String]::Copy($(FinanceEnrollmentOrigin)).EndsWith(/))' == 'True'" Text="FinanceEnrollmentOrigin must be a safe HTTPS origin without a trailing slash." />
+    <Error Condition="'$([System.String]::Copy($(FinanceUserOrigin)).StartsWith(https://))' != 'True' or '$([System.String]::Copy($(FinanceUserOrigin)).EndsWith(/))' == 'True'" Text="FinanceUserOrigin must be a safe HTTPS origin without a trailing slash." />
+    <PropertyGroup><FinanceAssetOrigin>$(FinanceEnrollmentOrigin)</FinanceAssetOrigin></PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)res/values" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)res/values/asset_statements.xml" Lines="&lt;resources&gt;&lt;string name=&quot;asset_statements&quot; translatable=&quot;false&quot;&gt;[{&quot;include&quot;:&quot;$(FinanceAssetOrigin)/.well-known/assetlinks.json&quot;}]&lt;/string&gt;&lt;/resources&gt;" Overwrite="true" />
+  </Target>
+  <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
+    <AndroidResource Include="$(IntermediateOutputPath)res/values/asset_statements.xml" />
   </ItemGroup>
 </Project>
