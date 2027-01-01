@@ -685,3 +685,26 @@ def test_user_client_csproj_accepts_sign_clients_msbuild_properties() -> None:
     assert "PackageCertificateKeyFile" not in properties
     enable_signing = properties["EnableCodeSigning"]
     assert any("PackageCertificateKeyFile" in condition for _value, condition in enable_signing)
+
+
+def test_sign_user_jobs_install_profiles_prefer_signed_apk_and_upload_artifacts() -> None:
+    """Проверяет выбор *-Signed.apk, установку профилей Apple по UUID и загрузку артефактов sign-user-*."""
+    jobs = _jobs(_load_workflow(WORKFLOW_PATH))
+
+    android_commands = _run_commands(jobs["sign-user-android"])
+    assert "*-Signed.apk" in android_commands
+
+    for name, extension in (("sign-user-ios", ".mobileprovision"), ("sign-user-maccatalyst", ".provisionprofile")):
+        commands = _run_commands(jobs[name])
+        assert "Library/MobileDevice/Provisioning Profiles" in commands
+        assert f"$profile_uuid{extension}" in commands
+        assert '-p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_UUID"' in commands
+        assert "APPLE_PROVISIONING_PROFILE_INSTALLED" in commands
+        assert "rm -f \"$APPLE_PROVISIONING_PROFILE_INSTALLED\"" in commands
+
+    for name in ("sign-user-android", "sign-user-ios", "sign-user-maccatalyst", "sign-user-windows"):
+        upload_steps = [
+            step for step in _steps(jobs[name]) if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        assert upload_steps, f"{name} должен публиковать подписанный артефакт"
+        assert upload_steps[0].get("with", {}).get("if-no-files-found") == "error"
