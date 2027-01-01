@@ -16,7 +16,7 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
 
     public async Task<BankListResult> LoadAsync(string subject, CancellationToken cancellation = default)
     {
-        SetOwner(subject);
+        await SetOwnerAsync(subject, cancellation);
         long entry = generation;
         var result = await client.ListAsync(cancellation);
         if (entry != generation || owner != subject) throw new OperationCanceledException(cancellation);
@@ -33,7 +33,7 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
 
     public async Task DismissAsync(string subject, CancellationToken cancellation = default)
     {
-        SetOwner(subject);
+        await SetOwnerAsync(subject, cancellation);
         dismissed = true;
         pendingDismissal = true;
         await SaveAsync(subject);
@@ -54,7 +54,7 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
 
     private async Task MutateAsync(string subject, Func<Task> action, CancellationToken cancellation)
     {
-        SetOwner(subject);
+        await SetOwnerAsync(subject, cancellation);
         try { await action(); }
         catch { await ReconcileAsync(subject, cancellation); throw; }
         await ReconcileAsync(subject, cancellation);
@@ -74,7 +74,7 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
         if (owner != null) await SaveAsync(owner);
     }
 
-    private void SetOwner(string subject)
+    private async Task SetOwnerAsync(string subject, CancellationToken cancellation)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(subject);
         if (owner == subject) return;
@@ -83,7 +83,8 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
         Current = null;
         dismissed = false;
         pendingDismissal = false;
-        var data = store.ReadAsync(Key(subject)).GetAwaiter().GetResult();
+        cancellation.ThrowIfCancellationRequested();
+        var data = await store.ReadAsync(Key(subject));
         if (data != null)
         {
             var state = JsonSerializer.Deserialize<BankLocalState>(data);

@@ -16,6 +16,23 @@ public class AccountTests
     private static readonly Endpoints Hosts = new(new("https://enroll.invalid"), new("https://user.invalid"));
 
     [Fact]
+    public void PasskeyPayloadRejectsMalformedResponsesAndPreservesValidCredential()
+    {
+        using var document = JsonDocument.Parse("""{"id":"id","rawId":"cmF3","type":"public-key","response":{"clientDataJSON":"Yw","authenticatorData":"YQ","signature":"cw"}}""");
+        Assert.Equal("id", PasskeyPayload.RequireCredential(document.RootElement, false).GetProperty("id").GetString());
+        using var malformed = JsonDocument.Parse("""{"id":"id","rawId":"cmF3","type":"public-key","response":{}}""");
+        Assert.Throws<InvalidDataException>(() => PasskeyPayload.RequireCredential(malformed.RootElement, false));
+    }
+
+    [Fact]
+    public async Task UnavailablePasskeyHonoursCancellation()
+    {
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new UnavailablePasskeyBridge().CreateAsync(default, stop.Token));
+    }
+
+    [Fact]
     public void WireExamplesKeepAccountAndEnrollmentShapes()
     {
         using var document = JsonDocument.Parse(File.ReadAllBytes(WirePath()));

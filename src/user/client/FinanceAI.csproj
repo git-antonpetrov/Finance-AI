@@ -54,6 +54,10 @@
     <PackageReference Include="Microsoft.Maui.Controls" Version="11.0.20" />
     <PackageReference Include="Xamarin.AndroidX.Credentials" Version="1.6.0.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
     <PackageReference Include="Xamarin.AndroidX.Credentials.PlayServicesAuth" Version="1.6.0.3" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+    <!-- Keep Fragment and Fragment.Ktx on the same AndroidX release. Mixing the
+         older Ktx transitive asset with Fragment 1.9.1 emits duplicate Kotlin classes. -->
+    <PackageReference Include="Xamarin.AndroidX.Fragment" Version="1.9.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+    <PackageReference Include="Xamarin.AndroidX.Fragment.Ktx" Version="1.9.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
   </ItemGroup>
   <Target Name="GenerateFinanceAssetStatements" BeforeTargets="PrepareForBuild" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
     <Error Condition="'$([System.String]::Copy($(FinanceEnrollmentOrigin)).StartsWith(https://))' != 'True' or '$([System.String]::Copy($(FinanceEnrollmentOrigin)).EndsWith(/))' == 'True'" Text="FinanceEnrollmentOrigin must be a safe HTTPS origin without a trailing slash." />

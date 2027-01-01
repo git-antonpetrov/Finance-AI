@@ -261,7 +261,7 @@ internal sealed class OnboardingView : ScrollView
             if (workspace.Attempt?.Data.ValueKind != System.Text.Json.JsonValueKind.Object ||
                 !workspace.Attempt.Data.TryGetProperty("options", out var options))
                 throw new InvalidOperationException();
-            var credential = await workspace.Passkeys.GetAsync(options, default);
+            var credential = await workspace.Passkeys.GetAsync(options, workspace.CeremonyToken);
             await Run(() => workspace.Onboarding.VerifyPasskeyAsync(credential, default));
         }
         catch (Exception ex) { workspace.Fail(ex); Render(); }
@@ -272,7 +272,7 @@ internal sealed class OnboardingView : ScrollView
         try
         {
             var options = attempt.Data.GetProperty("options");
-            var credential = await workspace.Passkeys.CreateAsync(options, default);
+            var credential = await workspace.Passkeys.CreateAsync(options, workspace.CeremonyToken);
             await Run(() => workspace.Onboarding.ActivatePasskeyAsync(setupId, credential, default));
         }
         catch (Exception ex) { workspace.Fail(ex); Render(); }

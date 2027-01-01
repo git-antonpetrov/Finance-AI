@@ -25,6 +25,9 @@ public interface IPasskeyBridge
     Task<JsonElement> GetAsync(JsonElement options, CancellationToken cancellation);
 }
 
+/// <summary>Сообщает, что системный провайдер ключей доступа недоступен.</summary>
+public sealed class PasskeyUnavailableException(string reason) : InvalidOperationException(reason);
+
 /// <summary>Закрывает вход, если платформенная биометрия недоступна.</summary>
 public sealed class UnavailableBiometricAuthenticator : IBiometricAuthenticator
 {
@@ -39,11 +42,17 @@ public sealed class UnavailablePasskeyBridge : IPasskeyBridge
 {
     public Task<bool> IsAvailableAsync(CancellationToken cancellation) => Task.FromResult(false);
 
-    public Task<JsonElement> CreateAsync(JsonElement options, CancellationToken cancellation) =>
-        throw new InvalidOperationException("Passkey ceremony is unavailable.");
+    public Task<JsonElement> CreateAsync(JsonElement options, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        throw new PasskeyUnavailableException("Passkey ceremony is unavailable.");
+    }
 
-    public Task<JsonElement> GetAsync(JsonElement options, CancellationToken cancellation) =>
-        throw new InvalidOperationException("Passkey ceremony is unavailable.");
+    public Task<JsonElement> GetAsync(JsonElement options, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        throw new PasskeyUnavailableException("Passkey ceremony is unavailable.");
+    }
 }
 
 /// <summary>Проверяет, что ответ WebAuthn содержит обязательные поля JSON без секретных журналов.</summary>
@@ -54,19 +63,28 @@ public static class PasskeyPayload
         if (credential.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException();
         foreach (string key in new[] { "id", "rawId", "type", "response" })
-            if (!credential.TryGetProperty(key, out _))
+            if (!credential.TryGetProperty(key, out var value) ||
+                (key != "response" && value.ValueKind != JsonValueKind.String) ||
+                (key != "response" && string.IsNullOrWhiteSpace(value.GetString())))
                 throw new InvalidDataException();
         if (credential.GetProperty("type").GetString() != "public-key")
             throw new InvalidDataException();
         var response = credential.GetProperty("response");
+        if (response.ValueKind != JsonValueKind.Object ||
+            credential.EnumerateObject().Any(p => p.Name is not ("id" or "rawId" or "type" or "response")))
+            throw new InvalidDataException();
         if (registration)
         {
-            if (!response.TryGetProperty("clientDataJSON", out _) || !response.TryGetProperty("attestationObject", out _))
+            if (!HasText(response, "clientDataJSON") || !HasText(response, "attestationObject"))
                 throw new InvalidDataException();
         }
-        else if (!response.TryGetProperty("clientDataJSON", out _) || !response.TryGetProperty("authenticatorData", out _) ||
-            !response.TryGetProperty("signature", out _))
+        else if (!HasText(response, "clientDataJSON") || !HasText(response, "authenticatorData") ||
+            !HasText(response, "signature"))
             throw new InvalidDataException();
         return credential.Clone();
     }
+
+    private static bool HasText(JsonElement value, string name) =>
+        value.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.String &&
+        !string.IsNullOrWhiteSpace(field.GetString());
 }
