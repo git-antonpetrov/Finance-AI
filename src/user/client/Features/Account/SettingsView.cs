@@ -10,6 +10,7 @@ internal sealed class SettingsView : Grid
     private static readonly (string Id, string Title)[] Sections =
     [
         ("profile", "Профиль"),
+        ("banks", "Банки"),
         ("password", "Пароль"),
         ("contacts", "Контакты"),
         ("totp", "Приложение"),
@@ -36,7 +37,7 @@ internal sealed class SettingsView : Grid
     public SettingsView(AccountWorkspace workspace)
     {
         this.workspace = workspace;
-        banks = new BankView(workspace);
+        banks = new BankView(workspace, settingsMode: true);
         channel.Items.Add("email");
         channel.Items.Add("sms");
         channel.SelectedIndex = 0;
@@ -50,11 +51,13 @@ internal sealed class SettingsView : Grid
 
     public void Render()
     {
+        if (workspace.SettingsSection != "banks") banks.ClearSensitive();
         menu.Clear();
         menu.Add(AccountChrome.Title("Настройки"));
         foreach (var (id, title) in Sections)
         {
             var button = AccountChrome.Action(title, workspace.SettingsSection == id);
+            button.MinimumWidthRequest = 48;
             button.Clicked += (_, _) =>
             {
                 workspace.SettingsSection = id;
@@ -106,8 +109,10 @@ internal sealed class SettingsView : Grid
         else
         {
             var back = AccountChrome.Action("К разделам");
+            back.MinimumWidthRequest = 48;
             back.Clicked += (_, _) =>
             {
+                if (HandleBankBack()) return;
                 workspace.SettingsSection = "profile";
                 Render();
             };
@@ -430,21 +435,18 @@ internal sealed class SettingsView : Grid
         }
     }
 
+    /// <summary>Открывает список только в активном разделе настроек.</summary>
     private void RenderBanks()
     {
         detail.Add(banks);
-        if (workspace.Profile?.Subject is { } subject && workspace.Banks.Current == null)
-            _ = LoadBanksAsync(subject);
-        else
-            banks.Render(true);
+        if (workspace.Gate == WorkspaceGate.Ready && IsVisible) banks.Open();
     }
 
-    private async Task LoadBanksAsync(string subject)
-    {
-        try { await workspace.Banks.LoadAsync(subject); }
-        catch (Exception ex) { workspace.Fail(ex); }
-        banks.Render(true);
-    }
+    /// <summary>Закрывает подтверждение до перехода к меню настроек.</summary>
+    public bool HandleBankBack() => workspace.SettingsSection == "banks" && banks.HandleBack();
+
+    /// <summary>Сбрасывает временное состояние при смене вкладки.</summary>
+    public void CloseBanks() => banks.ClearSensitive();
 
     private void RenderChallenge()
     {

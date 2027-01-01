@@ -5,7 +5,6 @@ namespace FinanceAI.Core.Account;
 
 public sealed class BankCoordinator(BankClient client, IProtectedStore store)
 {
-    private readonly SemaphoreSlim gate = new(1, 1);
     private string? owner;
     private long generation;
     private bool dismissed;
@@ -21,12 +20,22 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
         var result = await client.ListAsync(cancellation);
         if (entry != generation || owner != subject) throw new OperationCanceledException(cancellation);
         Current = result;
-        await SyncDismissalAsync(cancellation);
+        if (pendingDismissal) await SyncDismissalAsync(cancellation);
+        if (entry != generation || owner != subject) throw new OperationCanceledException(cancellation);
         return result;
     }
 
     public async Task AddAsync(string subject, string providerId, CancellationToken cancellation = default) =>
         await MutateAsync(subject, () => client.AddAsync(providerId, cancellation), cancellation);
+
+    /// <summary>Завершает первичный выбор по подтверждённой квитанции без ожидания повторной загрузки.</summary>
+    public async Task SaveFirstAsync(string subject, string providerId, CancellationToken cancellation)
+    {
+        await SetOwnerAsync(subject, cancellation);
+        if (Current is not { PromptFirstBank: true } || dismissed)
+            throw new InvalidOperationException("Bank choice is no longer active.");
+        await client.AddAsync(providerId, cancellation);
+    }
 
     public async Task RemoveAsync(string subject, string providerId, CancellationToken cancellation = default) =>
         await MutateAsync(subject, () => client.RemoveAsync(providerId, cancellation), cancellation);
@@ -36,8 +45,11 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
         await SetOwnerAsync(subject, cancellation);
         dismissed = true;
         pendingDismissal = true;
+        long entry = generation;
         await SaveAsync(subject);
-        try { await SyncDismissalAsync(cancellation); } catch (HttpRequestException) { }
+        if (entry != generation || owner != subject) return;
+        try { await SyncDismissalAsync(cancellation); }
+        catch (HttpRequestException) { /* Повторяет синхронизацию при следующем входе. */ }
     }
 
     public void ExitEntry() { Interlocked.Increment(ref generation); Current = null; }
@@ -55,21 +67,24 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
     private async Task MutateAsync(string subject, Func<Task> action, CancellationToken cancellation)
     {
         await SetOwnerAsync(subject, cancellation);
+        long entry = generation;
         try { await action(); }
-        catch { await ReconcileAsync(subject, cancellation); throw; }
-        await ReconcileAsync(subject, cancellation);
-    }
-
-    private async Task ReconcileAsync(string subject, CancellationToken cancellation)
-    {
-        var result = await client.ListAsync(cancellation);
-        if (owner == subject) Current = result;
+        finally
+        {
+            if (entry == generation && owner == subject && !cancellation.IsCancellationRequested)
+            {
+                var result = await client.ListAsync(cancellation);
+                if (entry == generation && owner == subject) Current = result;
+            }
+        }
     }
 
     private async Task SyncDismissalAsync(CancellationToken cancellation)
     {
         if (!pendingDismissal) return;
+        string? subject = owner;
         await client.DismissOnboardingAsync(cancellation);
+        if (owner != subject) return;
         pendingDismissal = false;
         if (owner != null) await SaveAsync(owner);
     }
@@ -77,23 +92,31 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
     private async Task SetOwnerAsync(string subject, CancellationToken cancellation)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(subject);
+        cancellation.ThrowIfCancellationRequested();
         if (owner == subject) return;
-        Interlocked.Increment(ref generation);
-        owner = subject;
+        long entry = Interlocked.Increment(ref generation);
+        owner = null;
         Current = null;
         dismissed = false;
         pendingDismissal = false;
-        cancellation.ThrowIfCancellationRequested();
         var data = await store.ReadAsync(Key(subject));
+        cancellation.ThrowIfCancellationRequested();
+        if (entry != generation) throw new OperationCanceledException(cancellation);
         if (data != null)
         {
-            var state = JsonSerializer.Deserialize<BankLocalState>(data);
-            dismissed = state?.Dismissed == true;
-            pendingDismissal = state?.Pending == true;
+            using var state = JsonDocument.Parse(data);
+            dismissed = state.RootElement.GetProperty("Dismissed").GetBoolean();
+            pendingDismissal = state.RootElement.GetProperty("Pending").GetBoolean();
         }
+        owner = subject;
     }
 
-    private Task SaveAsync(string subject) => store.WriteAsync(Key(subject), JsonSerializer.SerializeToUtf8Bytes(new BankLocalState(dismissed, pendingDismissal)));
+    /// <summary>Сохраняет флаги в прежнем формате без рефлексии в сборке Android.</summary>
+    private Task SaveAsync(string subject)
+    {
+        var state = new System.Text.Json.Nodes.JsonObject { ["Dismissed"] = dismissed, ["Pending"] = pendingDismissal };
+        return store.WriteAsync(Key(subject), JsonSerializer.SerializeToUtf8Bytes(state, AccountJson.Default.JsonObject));
+    }
+
     private static string Key(string subject) => "banks-onboarding:" + subject;
-    private sealed record BankLocalState(bool Dismissed, bool Pending);
 }

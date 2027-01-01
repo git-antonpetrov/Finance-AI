@@ -41,8 +41,9 @@ internal sealed class AdaptiveShell : ContentPage
     private int selected;
     private bool expanded;
     private bool locked;
+    private bool providerMasked;
     private bool workspaceReady;
-    private bool bankCheckRunning;
+    private readonly ScrollView bankPage;
     private Task cleanup = Task.CompletedTask;
     private CancellationTokenSource activity = new();
 
@@ -57,6 +58,7 @@ internal sealed class AdaptiveShell : ContentPage
         signIn = new(workspace);
         settings = new(workspace);
         bankView = new(workspace);
+        bankPage = new ScrollView { Content = bankView };
         lockedView = new(workspace);
         chatView = new(chat, workspace);
         analyticsView = new(analytics);
@@ -72,13 +74,13 @@ internal sealed class AdaptiveShell : ContentPage
         [
             chatView,
             analyticsView,
-            new ScrollView { Content = settings }
+            settings
         ];
         foreach (var page in destinations)
             content.Add(page);
         content.Add(onboarding);
         content.Add(signIn);
-        content.Add(bankView);
+        content.Add(bankPage);
         var prepare = new VerticalStackLayout
         {
             Padding = 16, Spacing = 12, VerticalOptions = LayoutOptions.End, Children = { status, retry }
@@ -87,7 +89,17 @@ internal sealed class AdaptiveShell : ContentPage
         frame.Add(content);
         Content = new Grid { Children = { frame, curtain } };
         SizeChanged += (_, _) => ArrangeNavigation();
-        Loaded += async (_, _) => await PrepareAsync();
+        Loaded += async (_, _) =>
+        {
+#if ANDROID
+            if (Window != null)
+            {
+                Window.Stopped -= OnStopped;
+                Window.Stopped += OnStopped;
+            }
+#endif
+            await PrepareAsync();
+        };
         Select(0);
         ShowGate();
     }
@@ -146,10 +158,29 @@ internal sealed class AdaptiveShell : ContentPage
         ShowGate();
     }
 
+    /// <summary>Блокирует сеанс при остановке окна даже с открытым системным диалогом.</summary>
+    private void OnStopped(object? sender, EventArgs args) => LockWorkspace();
+
+    /// <summary>Скрывает содержимое на время системного диалога, сохраняя запрос до остановки окна.</summary>
     internal void Mask()
     {
-        if (locked)
+#if ANDROID
+        if (!locked && workspace.Passkeys is PasskeyBridge { IsActive: true })
+        {
+            providerMasked = true;
+            curtain.IsVisible = false;
+            frame.IsVisible = false;
             return;
+        }
+#endif
+        LockWorkspace();
+    }
+
+    /// <summary>Отменяет активные запросы и очищает экран при блокировке.</summary>
+    private void LockWorkspace()
+    {
+        if (locked) return;
+        providerMasked = false;
         locked = true;
         curtain.IsVisible = true;
         frame.IsVisible = false;
@@ -163,6 +194,8 @@ internal sealed class AdaptiveShell : ContentPage
 
     private void ClearWorkspace()
     {
+        bankView.ClearSensitive();
+        settings.CloseBanks();
         chat.Reset();
         analytics.Reset();
         chatView.ClearSensitive();
@@ -172,6 +205,12 @@ internal sealed class AdaptiveShell : ContentPage
 
     internal async void Resume()
     {
+        if (providerMasked)
+        {
+            providerMasked = false;
+            ShowGate();
+            return;
+        }
         if (!locked)
             return;
         try { await cleanup; }
@@ -193,13 +232,14 @@ internal sealed class AdaptiveShell : ContentPage
 
     private void ShowGate()
     {
+        if (providerMasked || locked) return;
         bool ready = workspace.Gate == WorkspaceGate.Ready;
         destinations[0].IsVisible = ready && selected == 0;
         destinations[1].IsVisible = ready && selected == 1;
         destinations[2].IsVisible = ready && selected == 2;
         onboarding.IsVisible = workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Recovery or WorkspaceGate.Preparing;
         signIn.IsVisible = workspace.Gate == WorkspaceGate.SignIn;
-        bankView.IsVisible = workspace.Gate == WorkspaceGate.BankPrompt;
+        bankPage.IsVisible = workspace.Gate == WorkspaceGate.BankPrompt;
         status.IsVisible = workspace.Gate is WorkspaceGate.Preparing or WorkspaceGate.Onboarding;
         retry.IsVisible = retry.IsVisible && workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Preparing;
         if (workspace.Gate == WorkspaceGate.Locked)
@@ -219,13 +259,24 @@ internal sealed class AdaptiveShell : ContentPage
             signIn.Render();
         if (workspace.Gate == WorkspaceGate.BankPrompt)
         {
-            bankView.Render();
-            if (!bankCheckRunning)
-                _ = CheckBankPromptAsync(activity.Token);
+            if (selected != 0)
+            {
+                selected = 0;
+                ArrangeNavigation(true);
+            }
+            workspaceReady = false;
+            bankView.Open();
+            if (workspace.Gate != WorkspaceGate.BankPrompt) return;
+        }
+        else
+        {
+            bankView.ClearSensitive();
+            if (!ready) settings.CloseBanks();
         }
         if (workspace.Gate == WorkspaceGate.Ready)
         {
-            settings.Render();
+            if (selected == 2) settings.Render();
+            else settings.CloseBanks();
             if (workspace.Profile == null)
                 _ = LoadProfileAsync();
             if (!workspaceReady)
@@ -273,15 +324,10 @@ internal sealed class AdaptiveShell : ContentPage
 
     protected override bool OnBackButtonPressed()
     {
-        if (workspace.Gate == WorkspaceGate.BankPrompt)
-        {
-            workspace.Banks.ExitEntry();
-            workspace.Gate = WorkspaceGate.Ready;
-            workspace.Notify();
-            return true;
-        }
+        if (workspace.Gate == WorkspaceGate.BankPrompt) return bankView.HandleBack();
+        if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && settings.HandleBankBack()) return true;
         if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && workspace.SettingsSection != "profile" &&
-            Width < 900)
+            !workspace.Wide)
         {
             workspace.SettingsSection = "profile";
             settings.Render();
@@ -296,24 +342,6 @@ internal sealed class AdaptiveShell : ContentPage
         workspace.Gate = WorkspaceGate.BankPrompt;
         workspace.Notify();
         return Task.CompletedTask;
-    }
-    private async Task CheckBankPromptAsync(CancellationToken cancellation)
-    {
-        bankCheckRunning = true;
-        try
-        {
-            if (workspace.Profile?.Subject is not { } subject)
-            {
-                workspace.Gate = WorkspaceGate.Ready;
-                return;
-            }
-            var result = await workspace.Banks.LoadAsync(subject, cancellation);
-            if (!result.PromptFirstBank || result.Banks.Any(x => x.Connected) || workspace.Banks.Dismissed)
-                workspace.Gate = WorkspaceGate.Ready;
-        }
-        catch { workspace.Banks.ExitEntry(); workspace.Gate = WorkspaceGate.Ready; }
-        finally { bankCheckRunning = false; }
-        workspace.Notify();
     }
 
     private void Select(int index)
