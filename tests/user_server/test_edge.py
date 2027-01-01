@@ -367,3 +367,42 @@ def test_content_type_only_with_body(
     assert (response.status_code, response.body) == (status, body)
     assert response.headers.get("content-type") == expected
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_bank_routes_only_on_mobile_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Разрешает только четыре точных POST с мобильным секретом и сертификатом."""
+    captured = {}
+    _install_upstream(monkeypatch, captured)
+    headers = {"X-Proxy-Secret": _USER_SECRET, "X-Request-ID": str(uuid4()), **_cert_header()}
+    with TestClient(create_edge_app(settings=_settings()), follow_redirects=False) as client:
+        for suffix in ("list", "add", "remove", "onboarding/dismiss"):
+            path = "/user/v1/banks/" + suffix
+            captured.clear()
+            assert client.get(path, headers=headers).status_code == 405
+            assert client.post(path + "/", headers=headers, json={}).status_code == 404
+            assert client.post(path + "?a=1", headers=headers, json={}).status_code == 400
+            enroll = {**headers, "X-Proxy-Secret": _ENROLL_SECRET}
+            assert client.post(path, headers=enroll, json={}).status_code == 403
+            assert client.post(path, headers={"X-Proxy-Secret": _USER_SECRET}, json={}).status_code == 401
+            assert client.post(path, headers={**headers, **_cert_header(_device_der(ou="admin"))},
+                               json={}).status_code == 401
+            assert not captured
+            assert client.post(path, headers=headers, json={}).status_code == 200
+            assert captured["path"] == path and captured["uds"] == "/app/user-mobile/mobile.sock"
+        assert client.post("/user/v1/banks/dismiss", headers=headers, json={}).status_code == 404
+
+
+def test_android_assetlinks_public_exact_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отдаёт настроенный DAL локально без проксирования на защищённые сокеты."""
+    captured = {}
+    _install_upstream(monkeypatch, captured)
+    path = "/.well-known/assetlinks.json"
+    document = (
+        '[{"relation":["delegate_permission/common.get_login_creds"],"target":{"namespace":"android_app",'
+        '"package_name":"org.example.test","sha256_cert_fingerprints":["' + ":".join(["AB"] * 32) + '"]}}]'
+    )
+    with TestClient(create_edge_app(settings=_settings(association_assetlinks=document)), follow_redirects=False) as client:
+        assert client.get(path).text == document
+        for invalid in (path + "/", path + "?query=1", path.replace("asset", "%61sset")):
+            assert client.get(invalid).status_code == 404
+    assert not captured

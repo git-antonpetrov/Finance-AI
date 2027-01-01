@@ -3,6 +3,7 @@ SELECT 'CREATE DATABASE user_db' WHERE NOT EXISTS (SELECT FROM pg_database WHERE
 \connect user_db
 BEGIN;
 SET LOCAL search_path = pg_catalog;
+SELECT pg_advisory_xact_lock(hashtextextended('user_service.schema_migrations', 0));
 SET LOCAL password_encryption = 'scram-sha-256';
 SET LOCAL log_statement = 'none';
 SET LOCAL log_min_error_statement = 'panic';
@@ -42,7 +43,7 @@ LOCK TABLE user_service.schema_migrations IN EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF ARRAY(SELECT version FROM user_service.schema_migrations ORDER BY version)
-        NOT IN (ARRAY[1], ARRAY[1, 2]) THEN
+        NOT IN (ARRAY[1], ARRAY[1, 2], ARRAY[1, 2, 3]) THEN
         RAISE EXCEPTION 'Несовместимая версия схемы user_db';
     END IF;
 END
@@ -321,10 +322,49 @@ CREATE TABLE user_service.decision_submissions (
 );
 INSERT INTO user_service.schema_migrations (version) VALUES (2);
 \endif
+SELECT NOT EXISTS (SELECT FROM user_service.schema_migrations WHERE version = 3) AS apply_banks \gset
+\if :apply_banks
+CREATE TABLE user_service.bank_connections (
+    subject uuid REFERENCES user_service.profiles(subject) ON DELETE CASCADE,
+    provider_id text CHECK (provider_id IN ('tbank_web', 'sber_web', 'alfa_web', 'vtb_web')),
+    PRIMARY KEY (subject, provider_id)
+);
+CREATE TABLE user_service.bank_onboarding (
+    subject uuid PRIMARY KEY REFERENCES user_service.profiles(subject) ON DELETE CASCADE
+);
+INSERT INTO user_service.schema_migrations (version) VALUES (3);
+\else
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT FROM (VALUES
+            ('user_service.bank_connections'::regclass, ARRAY['subject uuid', 'provider_id text']),
+            ('user_service.bank_onboarding'::regclass, ARRAY['subject uuid'])
+        ) AS expected(relation, columns)
+        WHERE ARRAY(
+            SELECT attname || ' ' || format_type(atttypid, atttypmod)
+            FROM pg_attribute WHERE attrelid = relation AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+        ) <> columns
+        OR NOT EXISTS (
+            SELECT FROM pg_constraint WHERE conrelid = relation AND contype = 'p'
+                AND cardinality(conkey) = cardinality(columns)
+        )
+        OR NOT EXISTS (
+            SELECT FROM pg_constraint WHERE conrelid = relation AND contype = 'f'
+                AND confrelid = 'user_service.profiles'::regclass AND confdeltype = 'c'
+        )
+    ) THEN
+        RAISE EXCEPTION 'Несовместимая структура банковских таблиц user_db';
+    END IF;
+END
+$$;
+\endif
 REVOKE ALL ON SCHEMA user_service FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
 REVOKE ALL ON ALL TABLES IN SCHEMA user_service
     FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
 GRANT USAGE ON SCHEMA user_service TO user_app;
+GRANT SELECT, INSERT, DELETE ON user_service.bank_connections TO user_app;
+GRANT SELECT, INSERT ON user_service.bank_onboarding TO user_app;
 GRANT SELECT ON user_service.schema_migrations TO user_app;
 GRANT SELECT, INSERT, UPDATE ON user_service.connections, user_service.owner_state, user_service.outbox TO user_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON user_service.throttles TO user_app;
