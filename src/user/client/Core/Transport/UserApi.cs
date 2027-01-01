@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Reflection;
 
 namespace FinanceAI.Core.Transport;
 
@@ -26,10 +27,34 @@ public sealed class Endpoints
         User = user;
     }
 
+    public static Endpoints FromAssembly(Assembly? assembly = null)
+    {
+        assembly ??= typeof(Endpoints).Assembly;
+        string enrollment = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(x => x.Key == "FinanceEnrollmentOrigin")?.Value ?? "https://enroll.finance-ai.site";
+        string user = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(x => x.Key == "FinanceUserOrigin")?.Value ?? "https://user.finance-ai.site";
+        return CreateValidated(enrollment, user);
+    }
+
+    public static Endpoints CreateValidated(string enrollment, string user)
+    {
+        if (string.IsNullOrWhiteSpace(enrollment) || string.IsNullOrWhiteSpace(user))
+            throw new ArgumentException("Both origins are required.");
+        if (!Uri.TryCreate(enrollment, UriKind.Absolute, out var e) ||
+            !Uri.TryCreate(user, UriKind.Absolute, out var u))
+            throw new ArgumentException("Invalid origin.");
+        return new Endpoints(e, u);
+    }
+
+    public static Endpoints CreateValidated(Uri enrollment, Uri user) => new(enrollment, user);
+
     private static void Validate(Uri origin)
     {
-        if (!origin.IsAbsoluteUri || origin.Scheme != "https" || origin.PathAndQuery != "/" ||
-            origin.Fragment != "" || origin.UserInfo != "")
+        if (!origin.IsAbsoluteUri || !string.Equals(origin.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
+            origin.AbsolutePath != "/" || origin.Query != "" || origin.Fragment != "" || origin.UserInfo != "" ||
+            origin.Host.Any(c => c is '&' or '<' or '>' or '"' or '\'' or ' ') ||
+            string.IsNullOrWhiteSpace(origin.Host))
             throw new ArgumentException("Expected an HTTPS origin.");
     }
 }
