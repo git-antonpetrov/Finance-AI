@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "sign-clients.yml"
 PLATFORM_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "client-platforms.yml"
 CI_PATH = ROOT / ".github" / "workflows" / "ci.yml"
-USER_CLIENT_PROJECT = ROOT / "src" / "user_client" / "FinanceAI.csproj"
+USER_CLIENT_PROJECT = ROOT / "src" / "user" / "client" / "FinanceAI.csproj"
 VERIFY_SCRIPT = ROOT / "scripts" / "workstation" / "verify_client_signatures.py"
 SIGNING_TARGETS = (
     "admin-windows",
@@ -663,7 +663,7 @@ def test_user_client_csproj_accepts_sign_clients_msbuild_properties() -> None:
     } <= android_props
     assert {"CodesignKey", "CodesignProvision"} <= ios_props
     assert {"CodesignKey", "CodesignProvision"} <= catalyst_props
-    assert "dotnet publish src/user_client/FinanceAI.csproj" in windows_commands
+    assert "dotnet publish src/user/client/FinanceAI.csproj" in windows_commands
 
     # Значение false по умолчанию не блокирует -p:AndroidKeyStore=true из workflow.
     assert any(value.lower() == "false" for value, _condition in properties["AndroidKeyStore"])
@@ -678,7 +678,7 @@ def test_user_client_csproj_accepts_sign_clients_msbuild_properties() -> None:
     )
     hardened = properties["UseHardenedRuntime"]
     assert any(value.lower() == "true" and "EnableCodeSigning" in condition for value, condition in hardened)
-    assert (ROOT / "src" / "user_client" / "Platforms" / "MacCatalyst" / "Entitlements.plist").is_file()
+    assert (ROOT / "src" / "user" / "client" / "Platforms" / "MacCatalyst" / "Entitlements.plist").is_file()
 
     # Windows сохраняет unpackaged-путь CI и допускает packaged-свойства только с CLI.
     assert any(value == "None" for value, _condition in properties["WindowsPackageType"])

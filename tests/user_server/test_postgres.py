@@ -32,13 +32,13 @@ from src.agent_runtime.api.server import _create_app
 from src.agent_runtime.jobs.queue import Jobs
 from src.agent_runtime.storage import postgres
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.user_edge.app import EdgeSettings, create_edge_app
-from src.user_server import entitlements, operator, storage
-from src.user_server.app import create_app
-from src.user_server.identity import IdentityError
-from src.user_server.runtime_client import RuntimeClient
-from src.user_server.sessions import token_hash
-from src.user_server.settings import Settings
+from src.user.edge.app import EdgeSettings, create_edge_app
+from src.user.server import entitlements, operator, storage
+from src.user.server.app import create_app
+from src.user.server.identity import IdentityError
+from src.user.server.runtime_client import RuntimeClient
+from src.user.server.sessions import token_hash
+from src.user.server.settings import Settings
 
 
 @pytest.fixture

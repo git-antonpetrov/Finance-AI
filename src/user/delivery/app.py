@@ -22,7 +22,7 @@ from uuid import UUID
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from src.user_delivery.providers import (
+from src.user.delivery.providers import (
     AmbiguousTransport,
     CloudflareEmailAdapter,
     DeliveryError,

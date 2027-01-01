@@ -1,13 +1,13 @@
 # Пользовательский сервер
 
-Профиль Compose `user` объединяет четыре сервиса. [Клиент .NET MAUI](../../src/user_client/) подключает устройство через `/enroll/v1/*` без клиентского сертификата, затем обращается к `/user/v1/*` по mTLS. Сервер определяет владельца и подписывает вызовы [внутреннего API рантайма](runtime-api.md). По умолчанию профиль выключен, а при `USER_API_ENABLED=false` Caddy не открывает пользовательские домены.
+Профиль Compose `user` объединяет четыре сервиса. [Клиент .NET MAUI](../../src/user/client/) подключает устройство через `/enroll/v1/*` без клиентского сертификата, затем обращается к `/user/v1/*` по mTLS. Сервер определяет владельца и подписывает вызовы [внутреннего API рантайма](runtime-api.md). По умолчанию профиль выключен, а при `USER_API_ENABLED=false` Caddy не открывает пользовательские домены.
 
 | Сервис | Ответственность | Чего не имеет |
 | --- | --- | --- |
-| [user-edge](../../src/user_edge) | Принимает HTTP от Caddy на порту 8080, проверяет маршрут и секрет входа, для mTLS проверяет сертификат | Доступа к базе и ключам подписи |
+| [user-edge](../../src/user/edge) | Принимает HTTP от Caddy на порту 8080, проверяет маршрут и секрет входа, для mTLS проверяет сертификат | Доступа к базе и ключам подписи |
 | [user-signer](../../src/pki/user_device_issuer.py) | Выпускает сертификаты устройств по запросам `user-server`, хранит закрытый ключ пользовательского CA | Сетевого доступа и доступа к базе пользователей |
-| [user-delivery](../../src/user_delivery/) | Отправляет коды через Cloudflare Email и SMS.RU, хранит квитанции | Доступа к базе пользователей и ключам подписи |
-| [user-server](../../src/user_server) | Устройства, регистрация и сессии, профили, тарифы, полномочия, доказательства делегирования, подпись запросов к ядру | Сетевого слушателя, выхода в интернет, доступа к административным хранилищам |
+| [user-delivery](../../src/user/delivery/) | Отправляет коды через Cloudflare Email и SMS.RU, хранит квитанции | Доступа к базе пользователей и ключам подписи |
+| [user-server](../../src/user/server) | Устройства, регистрация и сессии, профили, тарифы, полномочия, доказательства делегирования, подпись запросов к ядру | Сетевого слушателя, выхода в интернет, доступа к административным хранилищам |
 
 ```mermaid
 flowchart LR
@@ -149,7 +149,7 @@ Caddy принимает тело запроса до 64 000 байт, `user-edg
 | `outbox` | Зашифрованные команды и события для доставки в ядро |
 | `delivery_outbox` | Зашифрованные задания на отправку кодов и состояния доставки |
 
-[Фоновый обработчик](../../src/user_server/delivery.py) в `user-server` забирает задания из `delivery_outbox` и передаёт их в `user-delivery`. Для `pending` и `unknown` он сверяет квитанцию без повторной отправки. Статус `accepted` означает приём провайдером и не подтверждает получение кода адресатом.
+[Фоновый обработчик](../../src/user/server/delivery.py) в `user-server` забирает задания из `delivery_outbox` и передаёт их в `user-delivery`. Для `pending` и `unknown` он сверяет квитанцию без повторной отправки. Статус `accepted` означает приём провайдером и не подтверждает получение кода адресатом.
 
 Содержимое шифруется AES-256-GCM ключом `user.key` с привязкой к назначению и владельцу. Хеши, сроки и связи между строками остаются видны роли базы.
 
@@ -221,7 +221,7 @@ approved=SHA256_DER_CSR
 docker compose run --rm --no-deps -T --entrypoint python root-ca \
   issue_user_device.py --approved-sha256 "$approved" < device.csr.der > device.crt
 printf '{"der":"%s"}' "$(openssl x509 -in device.crt -outform DER | openssl base64 -A)" |
-  docker compose --profile user exec -T user-server python -m src.user_server.operator enroll
+  docker compose --profile user exec -T user-server python -m src.user.server.operator enroll
 ```
 
 Первая команда выпускает [сертификат устройства](../security/pki.md#устройства-пользователей) на 90 дней. Вторая разрешает его отпечаток. После этого владелец вызывает `/register`, и устройство закрепляется за новым профилем. Чтобы добавить устройство существующему владельцу, передай в `enroll` также поле `subject` с его UUID. Затем владелец входит через `/login`.
@@ -230,7 +230,7 @@ printf '{"der":"%s"}' "$(openssl x509 -in device.crt -outform DER | openssl base
 
 ### Команды оператора
 
-[Команды](../../src/user_server/operator.py) читают один объект JSON до 64 КиБ из стандартного ввода и выполняются внутри контейнера `user-server`.
+[Команды](../../src/user/server/operator.py) читают один объект JSON до 64 КиБ из стандартного ввода и выполняются внутри контейнера `user-server`.
 
 | Команда | Поля | Действие |
 | --- | --- | --- |
@@ -274,8 +274,8 @@ printf '{"der":"%s"}' "$(openssl x509 -in device.crt -outform DER | openssl base
 ```bash
 docker build -t faa-runtime-smoke:local -f src/agent_runtime/Dockerfile .
 docker build -t faa-connector-smoke:local -f src/connectors/Dockerfile .
-docker build -t faa-user-server:local -f src/user_server/Dockerfile .
-docker build -t faa-user-edge:local -f src/user_edge/Dockerfile .
+docker build -t faa-user-server:local -f src/user/server/Dockerfile .
+docker build -t faa-user-edge:local -f src/user/edge/Dockerfile .
 docker build -t faa-root-ca-smoke:local -f src/pki/Dockerfile .
 python tests/smoke/smoke_user_server.py
 ```
@@ -294,7 +294,7 @@ python tests/smoke/smoke_user_server.py
 
 ## Целевой контракт самостоятельного подключения
 
-Сервер проверяет наличие миграций 1 и 2 в `schema_migrations`. Подключение устройства, восстановление, продление и управление факторами реализованы в [сервере](../../src/user_server/). Ниже приведён контракт для [клиента MAUI](user-client.md). Доступность конкретного канала доставки и платформенной интеграции требует проверки в целевом окружении.
+Сервер проверяет наличие миграций 1 и 2 в `schema_migrations`. Подключение устройства, восстановление, продление и управление факторами реализованы в [сервере](../../src/user/server/). Ниже приведён контракт для [клиента MAUI](user-client.md). Доступность конкретного канала доставки и платформенной интеграции требует проверки в целевом окружении.
 
 ### Три границы Caddy
 

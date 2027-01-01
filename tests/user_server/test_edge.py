@@ -16,10 +16,10 @@ import httpx
 import pytest
 
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.user_edge.app import EdgeSettings, create_edge_app
-from src.user_edge.device import extract_device_der, load_trusted_issuers, verify_edge_request
-from src.user_edge.enrollment import enroll_secret_usable, secret_is_strong
-from src.user_edge.transport import forward_request
+from src.user.edge.app import EdgeSettings, create_edge_app
+from src.user.edge.device import extract_device_der, load_trusted_issuers, verify_edge_request
+from src.user.edge.enrollment import enroll_secret_usable, secret_is_strong
+from src.user.edge.transport import forward_request
 
 _USER_SECRET = "user-secret-0123456789abcdefXYZ!"
 _ENROLL_SECRET = "enroll-secret-0123456789abcdefXYZ!"

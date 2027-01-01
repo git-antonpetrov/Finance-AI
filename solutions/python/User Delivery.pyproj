@@ -19,13 +19,13 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\user_delivery\__init__.py">
+    <Compile Include="..\..\src\user\delivery\__init__.py">
       <Link>__init__.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_delivery\app.py">
+    <Compile Include="..\..\src\user\delivery\app.py">
       <Link>app.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_delivery\providers.py">
+    <Compile Include="..\..\src\user\delivery\providers.py">
       <Link>providers.py</Link>
     </Compile>
   </ItemGroup>

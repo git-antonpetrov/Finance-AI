@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import jwt
 import pytest
 
-from src.user_server.runtime_client import RuntimeClient, RuntimeProtocolError
+from src.user.server.runtime_client import RuntimeClient, RuntimeProtocolError
 
 
 WIRE = json.loads(Path(__file__).with_name("wire.json").read_text(encoding="utf-8"))

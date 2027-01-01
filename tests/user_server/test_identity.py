@@ -11,8 +11,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import pytest
 
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.user_server.identity import IdentityError, trusted_device_issuers, verify_device_certificate
-from src.user_server.settings import Settings
+from src.user.server.identity import IdentityError, trusted_device_issuers, verify_device_certificate
+from src.user.server.settings import Settings
 
 
 def test_device_profile_and_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

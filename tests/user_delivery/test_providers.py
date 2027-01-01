@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import pytest
 
-from src.user_delivery.app import DeliveryError, DeliveryServer, DeliveryService, main as delivery_main
-from src.user_delivery.providers import (
+from src.user.delivery.app import DeliveryError, DeliveryServer, DeliveryService, main as delivery_main
+from src.user.delivery.providers import (
     AmbiguousTransport,
     CloudflareEmailAdapter,
     SmsRuAdapter,

@@ -3,7 +3,7 @@
 from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from src.user_server.runtime_client import RuntimeClient, RuntimeProtocolError
+from src.user.server.runtime_client import RuntimeClient, RuntimeProtocolError
 
 
 def test_runtime_requires_signing_key() -> None:

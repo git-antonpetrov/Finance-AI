@@ -4,8 +4,8 @@ from uuid import uuid4
 
 import pytest
 
-from src.user_server.delivery import DeliveryClient, reconcile_open, relay_once
-from src.user_server.storage import IdentityTransaction, ProofScope
+from src.user.server.delivery import DeliveryClient, reconcile_open, relay_once
+from src.user.server.storage import IdentityTransaction, ProofScope
 from tests.user_server.test_postgres import database, service
 
 __all__ = ["database", "service"]

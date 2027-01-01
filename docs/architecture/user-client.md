@@ -18,7 +18,7 @@
 | Mac Catalyst | `net11.0-maccatalyst` | Mac, `maui-maccatalyst` |
 | Windows | `net11.0-windows10.0.19041.0` | Windows, `maui-windows` и Windows SDK |
 
-В отдельной среде CI проверить `dotnet --version`, `dotnet workload --info`, на Mac также `xcodebuild -version` и `xcrun simctl list devices available`. Устанавливать соответствующий workload через `dotnet workload install <id> --version 11.0.101.1`. Проверять каждую цель через `dotnet build src/user_client/FinanceAI.csproj -c Release -f <TFM>` и ядро через `dotnet test tests/user_client/FinanceAI.Tests.csproj -c Release` после появления проектов. PR не получает секреты издателя. Отдельно нужны подписанные сборки, проверка доверия ОС и реальные устройства.
+В отдельной среде CI проверить `dotnet --version`, `dotnet workload --info`, на Mac также `xcodebuild -version` и `xcrun simctl list devices available`. Устанавливать соответствующий workload через `dotnet workload install <id> --version 11.0.101.1`. Проверять каждую цель через `dotnet build src/user/client/FinanceAI.csproj -c Release -f <TFM>` и ядро через `dotnet test tests/user_client/FinanceAI.Tests.csproj -c Release` после появления проектов. PR не получает секреты издателя. Отдельно нужны подписанные сборки, проверка доверия ОС и реальные устройства.
 
 ### Привязка passkey
 

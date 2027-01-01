@@ -8,7 +8,7 @@ import time
 
 from tests.user_server.test_factors import _assert_passkey, _register_passkey
 from tests.user_server.test_postgres import database, service
-from src.user_server.factors import WebAuthnConfig, totp_code_for_step
+from src.user.server.factors import WebAuthnConfig, totp_code_for_step
 
 __all__ = ["database", "service"]
 

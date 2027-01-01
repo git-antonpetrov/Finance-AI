@@ -113,14 +113,15 @@ Visual Studio показывает имя файла без расширения
 | `Connectors` | `src/connectors/browser` | Python | K T | `.` | `python -m pytest tests/connectors` | connector-browser, профиль connectors. Тот же модуль service, CONNECTOR_KIND=browser. Для браузера действует список разрешённых источников. |
 | `Connectors` | `src/connectors/mcp` | Python | K T | `.` | `python -m pytest tests/connectors` | connector-mcp, профиль connectors. Тот же модуль service, CONNECTOR_KIND=mcp. Нужны драйверы MCP. |
 | `Connectors` | `src/connectors/api/knowledge.py` | Python | K T | `.` | `python -m pytest tests/connectors` | rag-connector в профиле connectors вызывает python -m src.connectors.api.knowledge rag. tavily-driver в профиле web вызывает python -m src.connectors.api.knowledge tavily. Для второго требуется доступ к внешнему сервису. |
-| `FinanceAI` | `src/user_client` | C#, XAML | M T | `.` | `dotnet build src/user_client/FinanceAI.csproj -f net11.0-android` | Приложение .NET MAUI. Нужны SDK .NET 11, рабочая нагрузка MAUI и инструменты целевой платформы. |
-| `FinanceAI.Core` | `src/user_client/Core` | C# | M T | `.` | `dotnet build src/user_client/Core/FinanceAI.Core.csproj` | Общая библиотека клиента, .NET 11. |
+| `FinanceAI` | `src/user/client` | C#, XAML | M T | `.` | `dotnet build src/user/client/FinanceAI.csproj -f net11.0-android` | Приложение .NET MAUI. Нужны SDK .NET 11, рабочая нагрузка MAUI и инструменты целевой платформы. |
+| `FinanceAI.Core` | `src/user/client/Core` | C# | M T | `.` | `dotnet build src/user/client/Core/FinanceAI.Core.csproj` | Общая библиотека клиента, .NET 11. |
 | `FinanceAI.Tests` | `tests/user_client` | C# | M T | `.` | `dotnet test tests/user_client/FinanceAI.Tests.csproj` | Тесты xUnit для .NET 11 без запуска приложения. |
-| `UserClient` | `src/user_client/.gitignore` | Git | M T | `.` | `git check-ignore src/user_client/bin/` | Исключения сборки приложения. |
+| `UserClient` | `src/user/client/.gitignore` | Git | M T | `.` | `git check-ignore src/user/client/bin/` | Исключения сборки приложения. |
 | `UserClient.Tests` | `tests/user_client/.gitignore` | Git | M T | `.` | `git check-ignore tests/user_client/bin/` | Исключения сборки тестов. |
-| `UserDelivery` | `src/user_delivery` | Python | R P T | `.` | `python -m pytest tests/user_delivery` | user-delivery принимает задания по delivery.sock. Проверки адаптеров без внешней отправки. |
-| `UserEdge` | `src/user_edge` | Python | R P T | `.` | `python -m pytest tests/user_server` | user-edge, профиль user. Uvicorn с src.user_edge.app:app на 8080. Нужны секрет Caddy и сокет user-server. |
-| `UserServer` | `src/user_server` | Python | R P T | `.` | `python -m pytest tests/user_server` | user-server, профиль user. Запускает main из src.user_server.app на Unix-сокете. Нужны Linux, PostgreSQL и [ключи оператора](../architecture/user-server.md#ключи-оператора). Проверкам базы нужен TEST_POSTGRES_DSN. |
+| `UserDelivery` | `src/user/delivery` | Python | R P T | `.` | `python -m pytest tests/user_delivery` | user-delivery принимает задания по delivery.sock. Проверки адаптеров без внешней отправки. |
+| `UserEdge` | `src/user/edge` | Python | R P T | `.` | `python -m pytest tests/user_server` | user-edge, профиль user. Uvicorn с src.user.edge.app:app на 8080. Нужны секрет Caddy и сокет user-server. |
+| `UserServer` | `src/user/server` | Python | R P T | `.` | `python -m pytest tests/user_server` | user-server, профиль user. Запускает main из src.user.server.app на Unix-сокете. Нужны Linux, PostgreSQL и [ключи оператора](../architecture/user-server.md#ключи-оператора). Проверкам базы нужен TEST_POSTGRES_DSN. |
+| `User.Package` | `src/user/__init__.py` | Python | R P T | `.` | `python -c "import src.user"` | Корневой пакет пользовательского контура. |
 | `Common` | `src/common` | Python | C S D R K P U T M | `.` | `python -m pytest tests/connectors` | Библиотеки llm и wire проверяются через клиент модели и протокол коннекторов. |
 | `Common` | `src/common/storage` | Python | C S D R K P U T M | `.` | `python -m pytest tests/infra` | PostgreSQL и Redis, тесты настроек транспорта и фабрик. |
 | `Common` | `src/common/security` | Python | C S D R K P U T M | `.` | `python -m pytest tests/security` | Общие проверки безопасности и журналирование из logging тестируются через служебные модули. |

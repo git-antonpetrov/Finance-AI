@@ -463,20 +463,22 @@ def test_declared_volumes_are_mounted_once_per_service() -> None:
     assert len(used["caddy-app"]) == len(set(used["caddy-app"]))
 
 
-@pytest.mark.parametrize("service", ["user_edge", "user_server"])
+@pytest.mark.parametrize("service", ["edge", "server"])
 def test_user_build_context_is_an_allowlist(service: str) -> None:
     """Передаёт сборке только код сервиса, общие модули и список зависимостей."""
-    path = Path(__file__).resolve().parents[2] / "src" / service / "Dockerfile.dockerignore"
+    path = Path(__file__).resolve().parents[2] / "src" / "user" / service / "Dockerfile.dockerignore"
     assert path.read_text(encoding="utf-8").splitlines() == [
-        "**", "!src/common/**/*.py", f"!src/{service}/**/*.py", f"!src/{service}/requirements.txt", "**/__pycache__/",
+        "**", "!src/common/**/*.py", "!src/user/__init__.py", f"!src/user/{service}/**/*.py",
+        f"!src/user/{service}/requirements.txt", "**/__pycache__/",
     ]
 
 
 def test_user_delivery_build_context_is_an_allowlist() -> None:
     """Передаёт сборке доставки только её код и список зависимостей."""
-    path = Path(__file__).resolve().parents[2] / "src" / "user_delivery" / "Dockerfile.dockerignore"
+    path = Path(__file__).resolve().parents[2] / "src" / "user" / "delivery" / "Dockerfile.dockerignore"
     assert path.read_text(encoding="utf-8").splitlines() == [
-        "**", "!src/user_delivery/**/*.py", "!src/user_delivery/requirements.txt", "**/__pycache__/",
+        "**", "!src/user/__init__.py", "!src/user/delivery/**/*.py", "!src/user/delivery/requirements.txt",
+        "**/__pycache__/",
     ]
 
 

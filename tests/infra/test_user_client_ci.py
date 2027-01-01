@@ -11,8 +11,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_PATH = ROOT / ".github" / "workflows" / "ci.yml"
-PROJECT_PATH = ROOT / "src" / "user_client" / "FinanceAI.csproj"
-CORE_PROJECT_PATH = ROOT / "src" / "user_client" / "Core" / "FinanceAI.Core.csproj"
+PROJECT_PATH = ROOT / "src" / "user" / "client" / "FinanceAI.csproj"
+CORE_PROJECT_PATH = ROOT / "src" / "user" / "client" / "Core" / "FinanceAI.Core.csproj"
 TEST_PROJECT_PATH = ROOT / "tests" / "user_client" / "FinanceAI.Tests.csproj"
 
 EXISTING_JOBS = (
@@ -42,7 +42,7 @@ EXISTING_JOB_MARKERS = {
     ),
 }
 USER_CLIENT_MARKERS = (
-    "src/user_client/FinanceAI.csproj",
+    "src/user/client/FinanceAI.csproj",
     "tests/user_client/FinanceAI.Tests.csproj",
 )
 TFM_PATTERN = re.compile(r"net11\.0-[A-Za-z0-9.]+")
@@ -185,7 +185,7 @@ def test_ci_builds_every_user_client_tfm_and_runs_core_tests() -> None:
         matching = [
             command
             for command in commands.splitlines()
-            if "dotnet build src/user_client/FinanceAI.csproj" in command
+            if "dotnet build src/user/client/FinanceAI.csproj" in command
             and "-c Release" in command
             and f"-f {tfm}" in command
         ]

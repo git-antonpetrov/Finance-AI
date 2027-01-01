@@ -423,7 +423,7 @@ class UserStack:
         """Выполняет закрытую команду оператора и сверяет признак успеха."""
         try:
             self.compose(
-                "exec", "-T", "user-server", "python", "-m", "src.user_server.operator", command,
+                "exec", "-T", "user-server", "python", "-m", "src.user.server.operator", command,
                 data=json.dumps(data).encode(),
             )
         except RuntimeError:

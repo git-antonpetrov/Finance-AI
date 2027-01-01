@@ -24,9 +24,9 @@ from src.agent_runtime.agents.supervisor.policy import Capability, Operation
 from src.agent_runtime.storage.authority import Grant
 from src.common.wire.connector import DelegationProof, DelegationVerifier, DriverRequestV2, canonical_json, decode_json
 from src.common.wire.user_issuer import Check, Issue, frame
-from src.user_server import authority, delegation, operator, storage
-from src.user_server.app import create_app
-from src.user_server.runtime_client import RuntimeClient, RuntimeRequest
+from src.user.server import authority, delegation, operator, storage
+from src.user.server.app import create_app
+from src.user.server.runtime_client import RuntimeClient, RuntimeRequest
 
 
 def _public(key: Ed25519PrivateKey) -> str:

@@ -17,8 +17,8 @@ import pytest
 
 from tests.user_server.test_postgres import database, service
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.user_server.enrollment import CONSENT_VERSION
-from src.user_server.issuer import SignerClient
+from src.user.server.enrollment import CONSENT_VERSION
+from src.user.server.issuer import SignerClient
 
 __all__ = ["database", "service"]
 
@@ -104,7 +104,7 @@ def issuer_stub(service: tuple, tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(SignerClient, "issue", issue)
     monkeypatch.setattr(SignerClient, "status", status)
     monkeypatch.setattr(
-        "src.user_server.enrollment.verify_device_certificate",
+        "src.user.server.enrollment.verify_device_certificate",
         lambda der, _issuers: hashlib.sha256(der).digest(),
     )
     object.__setattr__(store.settings, "signer_secret", "s" * 32)
@@ -428,7 +428,7 @@ def test_recover_mfa_and_backup_replacement(issuer_stub: tuple) -> None:
     password = secrets.token_hex(12)
     tokens = _register_owner(client, store, headers, fingerprint, "recover-owner", password)
     subject = client.portal.call(store.pool.fetchval, "SELECT subject FROM profiles WHERE login_hash=$1", __import__(
-        "src.user_server.identity", fromlist=["login_identifier"]
+        "src.user.server.identity", fromlist=["login_identifier"]
     ).login_identifier("recover-owner"))
     client.portal.call(
         store.pool.execute,

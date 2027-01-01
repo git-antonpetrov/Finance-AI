@@ -264,7 +264,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-android \
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-android \
             -p:AndroidKeyStore=true \
             -p:AndroidSigningKeyStore="$ANDROID_KEYSTORE_PATH" \
             -p:AndroidSigningKeyAlias="$ANDROID_KEY_ALIAS" \
@@ -274,7 +274,7 @@ jobs:
         env:
           ANDROID_EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
         run: |
-          apk="$(find src/user_client/bin -name '*.apk' | head -n 1)"
+          apk="$(find src/user/client/bin -name '*.apk' | head -n 1)"
           test -n "$apk"
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform android --path "$apk" --expected-sha256 "$ANDROID_EXPECTED_CERT_SHA256"
       - name: Cleanup Android signing materials
@@ -339,12 +339,12 @@ jobs:
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-ios -r ios-arm64 \
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-ios -r ios-arm64 \
             -p:CodesignKey="$APPLE_CODESIGN_IDENTITY" \
             -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_PATH"
       - name: Verify iOS signature
         run: |
-          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          app="$(find src/user/client/bin -name '*.app' | head -n 1)"
           test -n "$app"
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform ios --path "$app"
       - name: Cleanup iOS signing materials
@@ -414,7 +414,7 @@ jobs:
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-maccatalyst \
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-maccatalyst \
             -p:CodesignKey="$APPLE_CODESIGN_IDENTITY" \
             -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_PATH"
       - name: Notarize and staple Mac Catalyst package
@@ -424,7 +424,7 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          app="$(find src/user/client/bin -name '*.app' | head -n 1)"
           test -n "$app"
           archive="$RUNNER_TEMP/signing/catalyst.zip"
           ditto -c -k --keepParent "$app" "$archive"
@@ -435,7 +435,7 @@ jobs:
           xcrun stapler staple "$app"
       - name: Verify Mac Catalyst signature
         run: |
-          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          app="$(find src/user/client/bin -name '*.app' | head -n 1)"
           test -n "$app"
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform maccatalyst --path "$app" --require-stapled
       - name: Cleanup Mac Catalyst signing materials
@@ -490,7 +490,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign and verify Windows user binaries
         env:
@@ -499,7 +499,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $exe = Get-ChildItem -Path src/user_client/bin -Recurse -Filter FinanceAI.exe | Select-Object -First 1
+          $exe = Get-ChildItem -Path src/user/client/bin -Recurse -Filter FinanceAI.exe | Select-Object -First 1
           if (-not $exe) { throw 'Windows user client executable was not found' }
           python src/admin/client/scripts/shared/packaging.py sign-windows --path $exe.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

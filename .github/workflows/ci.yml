@@ -110,9 +110,9 @@ jobs:
             echo "Compose must reject a missing CHROMA_AUTH_TOKEN" >&2
             exit 1
           fi
-          docker build -t faa-user-server:local -f src/user_server/Dockerfile .
-          docker build -t faa-user-edge:local -f src/user_edge/Dockerfile .
-          docker build -t faa-user-delivery:local -f src/user_delivery/Dockerfile .
+          docker build -t faa-user-server:local -f src/user/server/Dockerfile .
+          docker build -t faa-user-edge:local -f src/user/edge/Dockerfile .
+          docker build -t faa-user-delivery:local -f src/user/delivery/Dockerfile .
           docker build -t faa-root-ca-smoke:local -f src/pki/Dockerfile .
 
       - name: Verify isolated PostgreSQL migration and restart
@@ -363,7 +363,7 @@ jobs:
           dotnet workload install maui-android --version 11.0.101.1
           dotnet workload --info
       - name: Build Android Release
-        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-android
+        run: dotnet build src/user/client/FinanceAI.csproj -c Release -f net11.0-android
 
   build-user-client-windows:
     name: Windows user client
@@ -397,7 +397,7 @@ jobs:
           dotnet workload install maui-windows maui-android --version 11.0.101.1
           dotnet workload --info
       - name: Build Windows Release
-        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+        run: dotnet build src/user/client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
 
   build-user-client-ios:
     name: iOS user client simulator
@@ -440,7 +440,7 @@ jobs:
           dotnet workload install maui-ios maui-maccatalyst maui-android --version 11.0.101.1
           dotnet workload --info
       - name: Build iOS simulator Release
-        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-ios -r iossimulator-arm64
+        run: dotnet build src/user/client/FinanceAI.csproj -c Release -f net11.0-ios -r iossimulator-arm64
 
   build-user-client-maccatalyst:
     name: Mac Catalyst user client
@@ -482,4 +482,4 @@ jobs:
           dotnet workload install maui-maccatalyst maui-ios maui-android --version 11.0.101.1
           dotnet workload --info
       - name: Build Mac Catalyst Release
-        run: dotnet build src/user_client/FinanceAI.csproj -c Release -f net11.0-maccatalyst
+        run: dotnet build src/user/client/FinanceAI.csproj -c Release -f net11.0-maccatalyst

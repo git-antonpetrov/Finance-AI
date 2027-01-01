@@ -11,7 +11,7 @@ from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import hashes
 
-from src.user_server.factors import (
+from src.user.server.factors import (
     WebAuthnConfig,
     b64url_encode,
     build_totp_uri,
@@ -21,7 +21,7 @@ from src.user_server.factors import (
     totp_code_for_step,
     verify_totp_code,
 )
-from src.user_server.identity import IdentityError
+from src.user.server.identity import IdentityError
 from tests.user_server.test_postgres import database, service
 
 __all__ = ["database", "service"]
@@ -177,7 +177,7 @@ def test_totp_backup_and_contact_primitives() -> None:
         raise AssertionError("invalid email accepted")
     try:
         b64url_encode(b"abc")
-        from src.user_server.factors import b64url_decode
+        from src.user.server.factors import b64url_decode
 
         b64url_decode("@@@")
     except IdentityError:

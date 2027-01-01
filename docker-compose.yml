@@ -168,7 +168,7 @@ services:
     profiles: ["user"]
     build:
       context: .
-      dockerfile: src/user_delivery/Dockerfile
+      dockerfile: src/user/delivery/Dockerfile
     container_name: user-delivery
     user: "10001:10001"
     read_only: true
@@ -770,7 +770,7 @@ services:
     profiles: ["user"]
     build:
       context: .
-      dockerfile: src/user_server/Dockerfile
+      dockerfile: src/user/server/Dockerfile
     container_name: user-server
     depends_on:
       root-ca: {condition: service_completed_successfully}
@@ -827,7 +827,7 @@ services:
     profiles: ["user"]
     build:
       context: .
-      dockerfile: src/user_edge/Dockerfile
+      dockerfile: src/user/edge/Dockerfile
     container_name: user-edge
     depends_on:
       user-server: {condition: service_healthy}

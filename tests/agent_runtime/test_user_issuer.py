@@ -26,8 +26,8 @@ from src.agent_runtime.tools.connectors.gateway import ExternalGateway
 from src.common.wire.connector import DriverRequestV2, WireResult, canonical_json
 from src.common.wire.user_issuer import Check, Issue, Lookup, Operation
 from src.connectors import service as connector
-from src.user_server import operator, storage
-from src.user_server.app import create_app
+from src.user.server import operator, storage
+from src.user.server.app import create_app
 from tests.connectors.test_connectors import _public
 from tests.connectors.test_dynamic_runtime import _delegated_tool, delegated as delegated
 from tests.user_server.test_postgres import _serve_uds, database, mobile_chain, service  # noqa: F401

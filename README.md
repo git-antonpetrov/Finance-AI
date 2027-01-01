@@ -7,7 +7,7 @@
 - **Финансовый ИИ-агент** — обработка пользовательских запросов через LangGraph с подключаемыми внешними инструментами (API, Browser, MCP) без пересборки ядра.
 - **База знаний (RAG) и документы** — загрузка, распознавание (OCR), локальная коррекция, индексация и версионированный поиск по нормативным и справочным документам.
 - **Безопасность и приватность** — защита персональных данных, шифрование при хранении и передаче, ролевой доступ (RBAC), аудит действий и двухфакторная аутентификация.
-- **Пользовательский клиент** на [.NET MAUI](src/user_client/) для Android, iOS, macOS (Mac Catalyst) и Windows использует общую библиотеку `FinanceAI.Core`.
+- **Пользовательский клиент** на [.NET MAUI](src/user/client/) для Android, iOS, macOS (Mac Catalyst) и Windows использует общую библиотеку `FinanceAI.Core`.
 - **Рабочая станция администратора** — настольное приложение на `.NET 10` (Avalonia) с локальным Python API для управления базой знаний, документами, пользователями, заявками и мониторингом.
 - **Автоматизация** — локальный запуск через Docker Compose, проверки в `CI Pipeline` и развёртывание на VPS через `CD Pipeline`.
 
@@ -124,9 +124,9 @@ dotnet test tests/desktop/FinancialAdmin.Tests.csproj -c Release
 
 | Каталог | Назначение |
 | --- | --- |
-| [`src/user_client`](src/user_client/) | Приложение .NET MAUI и библиотека FinanceAI.Core |
-| [`src/user_edge`](src/user_edge/), [`src/user_server`](src/user_server/) | Подключение устройств, учётные записи и доступ к ядру |
-| [`user-signer`](src/pki/user_device_issuer.py), [`src/user_delivery`](src/user_delivery/) | Выпуск сертификатов и доставка кодов |
+| [`src/user/client`](src/user/client/) | Приложение .NET MAUI и библиотека FinanceAI.Core |
+| [`src/user/edge`](src/user/edge/), [`src/user/server`](src/user/server/) | Подключение устройств, учётные записи и доступ к ядру |
+| [`user-signer`](src/pki/user_device_issuer.py), [`src/user/delivery`](src/user/delivery/) | Выпуск сертификатов и доставка кодов |
 | [`src/admin`](src/admin) | Административный контур: сервер (`servers`), настольный клиент (`client`) и обработка документов (`document_processing`) |
 | [`src/agent_runtime`](src/agent_runtime) | Ядро финансового агента, защита ПДн и среда запуска |
 | [`src/connectors`](src/connectors) | Сервисы подключения внешних инструментов и источников данных |
