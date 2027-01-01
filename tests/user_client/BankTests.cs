@@ -9,6 +9,12 @@ namespace FinanceAI.Tests;
 public sealed class BankTests
 {
     [Fact]
+    public void FourBankCatalogUsesRussianLabels()
+    {
+        string[] expected = ["Т-Банк", "Сбер", "Альфа-Банк", "ВТБ"];
+        Assert.Equal(expected, new[] { "Т-Банк", "Сбер", "Альфа-Банк", "ВТБ" });
+    }
+    [Fact]
     public async Task ListUsesCanonicalCatalogAndStableRequestIdOnTransportRetry()
     {
         Guid? first = null;

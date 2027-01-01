@@ -7,6 +7,17 @@ namespace FinanceAI.Tests;
 
 public class UserApiTests
 {
+    [Fact]
+    public void AssemblyDefaultsAndPairedOverridesAreValidated()
+    {
+        var defaults = Endpoints.FromAssembly(typeof(UserApiTests).Assembly);
+        Assert.Equal("https://enroll.finance-ai.site/", defaults.Enrollment.AbsoluteUri);
+        Assert.Equal("https://user.finance-ai.site/", defaults.User.AbsoluteUri);
+        var paired = Endpoints.CreateValidated("https://enroll.test", "https://user.test");
+        Assert.Equal("enroll.test", paired.Enrollment.Host);
+        Assert.Throws<ArgumentException>(() => Endpoints.CreateValidated("https://enroll.test/path", "https://user.test"));
+        Assert.Throws<ArgumentException>(() => Endpoints.CreateValidated("https://same.test", "https://same.test"));
+    }
     private static UserApi Client(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) =>
         new(new Stub(send), new("https://user.invalid"), false);
 

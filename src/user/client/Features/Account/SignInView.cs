@@ -98,7 +98,7 @@ internal sealed class SignInView : ScrollView
             {
                 workspace.Challenge = null;
                 workspace.Profile = await workspace.Account.GetAsync(default);
-                workspace.Gate = WorkspaceGate.Ready;
+                workspace.Gate = WorkspaceGate.BankPrompt;
             }
         }
         catch (Exception ex)
@@ -120,7 +120,7 @@ internal sealed class SignInView : ScrollView
             totp.Text = "";
             workspace.Challenge = null;
             workspace.Profile = await workspace.Account.GetAsync(default);
-            workspace.Gate = WorkspaceGate.Ready;
+            workspace.Gate = WorkspaceGate.BankPrompt;
         }
         catch (Exception ex) { workspace.Fail(ex); }
         Render();
@@ -131,10 +131,10 @@ internal sealed class SignInView : ScrollView
     {
         try
         {
-            await workspace.SignIn.VerifyPasskeyAsync(workspace.Challenge!.ChallengeId, options, default);
+            await workspace.SignIn.VerifyPasskeyAsync(workspace.Challenge!.ChallengeId, options, workspace.CeremonyToken);
             workspace.Challenge = null;
             workspace.Profile = await workspace.Account.GetAsync(default);
-            workspace.Gate = WorkspaceGate.Ready;
+            workspace.Gate = WorkspaceGate.BankPrompt;
         }
         catch (Exception ex) { workspace.Fail(ex); }
         Render();

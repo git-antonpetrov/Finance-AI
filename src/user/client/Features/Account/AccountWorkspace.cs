@@ -10,6 +10,7 @@ public enum WorkspaceGate
     SignIn,
     Recovery,
     Locked,
+    BankPrompt,
     Ready
 }
 
@@ -24,6 +25,7 @@ public sealed class AccountWorkspace
     public required LocalLock Lock { get; init; }
     public required IBiometricAuthenticator Biometric { get; init; }
     public required IPasskeyBridge Passkeys { get; init; }
+    public required BankCoordinator Banks { get; init; }
 
     public WorkspaceGate Gate { get; set; } = WorkspaceGate.Preparing;
     public string? Purpose { get; set; }
@@ -41,6 +43,8 @@ public sealed class AccountWorkspace
     public string? Error { get; set; }
     public bool Wide { get; set; }
     public string SettingsSection { get; set; } = "profile";
+    public CancellationToken CeremonyToken => ceremony.Token;
+    private CancellationTokenSource ceremony = new();
 
     public event Action? Changed;
 
@@ -56,6 +60,9 @@ public sealed class AccountWorkspace
 
     public void ClearSecrets()
     {
+        ceremony.Cancel();
+        ceremony.Dispose();
+        ceremony = new();
         Backup = null;
         BackupAcknowledged = false;
         Setup = null;

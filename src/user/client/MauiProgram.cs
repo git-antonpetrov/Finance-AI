@@ -13,7 +13,7 @@ public static class MauiProgram
         var builder = MauiApp.CreateBuilder().UseMauiApp<App>();
         builder.Services.AddSingleton<IProtectedStore, ProtectedStore>();
         builder.Services.AddSingleton<IKeyStore, DeviceIdentity>();
-        builder.Services.AddSingleton(new Endpoints(new("https://enroll.example.org"), new("https://user.example.org")));
+        builder.Services.AddSingleton(_ => Endpoints.FromAssembly(typeof(MauiProgram).Assembly));
         builder.Services.AddSingleton<EnrollmentClient>();
         builder.Services.AddSingleton<RequestJournal>();
         builder.Services.AddSingleton<SessionCoordinator>();
@@ -22,6 +22,8 @@ public static class MauiProgram
         builder.Services.AddSingleton<OnboardingCoordinator>();
         builder.Services.AddSingleton<SignInCoordinator>();
         builder.Services.AddSingleton<UserAccountClient>();
+        builder.Services.AddSingleton<BankClient>();
+        builder.Services.AddSingleton<BankCoordinator>();
         builder.Services.AddSingleton<LocalLock>();
         builder.Services.AddSingleton<OwnerTransport>();
         builder.Services.AddSingleton<DecisionJournal>();
@@ -38,7 +40,8 @@ public static class MauiProgram
             Account = provider.GetRequiredService<UserAccountClient>(),
             Lock = provider.GetRequiredService<LocalLock>(),
             Biometric = provider.GetRequiredService<IBiometricAuthenticator>(),
-            Passkeys = provider.GetRequiredService<IPasskeyBridge>()
+            Passkeys = provider.GetRequiredService<IPasskeyBridge>(),
+            Banks = provider.GetRequiredService<BankCoordinator>()
         });
         return builder.Build();
     }

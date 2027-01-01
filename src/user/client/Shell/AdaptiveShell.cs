@@ -30,6 +30,7 @@ internal sealed class AdaptiveShell : ContentPage
     private readonly OnboardingView onboarding;
     private readonly SignInView signIn;
     private readonly SettingsView settings;
+    private readonly BankView bankView;
     private readonly LockView lockedView;
     private readonly ChatView chatView;
     private readonly AnalyticsView analyticsView;
@@ -41,6 +42,7 @@ internal sealed class AdaptiveShell : ContentPage
     private bool expanded;
     private bool locked;
     private bool workspaceReady;
+    private bool bankCheckRunning;
     private Task cleanup = Task.CompletedTask;
     private CancellationTokenSource activity = new();
 
@@ -54,6 +56,7 @@ internal sealed class AdaptiveShell : ContentPage
         onboarding = new(workspace);
         signIn = new(workspace);
         settings = new(workspace);
+        bankView = new(workspace);
         lockedView = new(workspace);
         chatView = new(chat, workspace);
         analyticsView = new(analytics);
@@ -75,6 +78,7 @@ internal sealed class AdaptiveShell : ContentPage
             content.Add(page);
         content.Add(onboarding);
         content.Add(signIn);
+        content.Add(bankView);
         var prepare = new VerticalStackLayout
         {
             Padding = 16, Spacing = 12, VerticalOptions = LayoutOptions.End, Children = { status, retry }
@@ -109,7 +113,7 @@ internal sealed class AdaptiveShell : ContentPage
                 if (await workspace.SignIn.RestoreAsync(token))
                 {
                     workspace.Profile = await workspace.Account.GetAsync(token);
-                    workspace.Gate = WorkspaceGate.Ready;
+                    await EnterAfterAuthenticationAsync(token);
                 }
                 else if (workspace.SignIn.CertificateRejected)
                 {
@@ -195,6 +199,7 @@ internal sealed class AdaptiveShell : ContentPage
         destinations[2].IsVisible = ready && selected == 2;
         onboarding.IsVisible = workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Recovery or WorkspaceGate.Preparing;
         signIn.IsVisible = workspace.Gate == WorkspaceGate.SignIn;
+        bankView.IsVisible = workspace.Gate == WorkspaceGate.BankPrompt;
         status.IsVisible = workspace.Gate is WorkspaceGate.Preparing or WorkspaceGate.Onboarding;
         retry.IsVisible = retry.IsVisible && workspace.Gate is WorkspaceGate.Onboarding or WorkspaceGate.Preparing;
         if (workspace.Gate == WorkspaceGate.Locked)
@@ -212,6 +217,12 @@ internal sealed class AdaptiveShell : ContentPage
             onboarding.Render();
         if (workspace.Gate == WorkspaceGate.SignIn)
             signIn.Render();
+        if (workspace.Gate == WorkspaceGate.BankPrompt)
+        {
+            bankView.Render();
+            if (!bankCheckRunning)
+                _ = CheckBankPromptAsync(activity.Token);
+        }
         if (workspace.Gate == WorkspaceGate.Ready)
         {
             settings.Render();
@@ -262,6 +273,13 @@ internal sealed class AdaptiveShell : ContentPage
 
     protected override bool OnBackButtonPressed()
     {
+        if (workspace.Gate == WorkspaceGate.BankPrompt)
+        {
+            workspace.Banks.ExitEntry();
+            workspace.Gate = WorkspaceGate.Ready;
+            workspace.Notify();
+            return true;
+        }
         if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && workspace.SettingsSection != "profile" &&
             Width < 900)
         {
@@ -270,6 +288,32 @@ internal sealed class AdaptiveShell : ContentPage
             return true;
         }
         return base.OnBackButtonPressed();
+    }
+
+    private Task EnterAfterAuthenticationAsync(CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        workspace.Gate = WorkspaceGate.BankPrompt;
+        workspace.Notify();
+        return Task.CompletedTask;
+    }
+    private async Task CheckBankPromptAsync(CancellationToken cancellation)
+    {
+        bankCheckRunning = true;
+        try
+        {
+            if (workspace.Profile?.Subject is not { } subject)
+            {
+                workspace.Gate = WorkspaceGate.Ready;
+                return;
+            }
+            var result = await workspace.Banks.LoadAsync(subject, cancellation);
+            if (!result.PromptFirstBank || result.Banks.Any(x => x.Connected) || workspace.Banks.Dismissed)
+                workspace.Gate = WorkspaceGate.Ready;
+        }
+        catch { workspace.Banks.ExitEntry(); workspace.Gate = WorkspaceGate.Ready; }
+        finally { bankCheckRunning = false; }
+        workspace.Notify();
     }
 
     private void Select(int index)

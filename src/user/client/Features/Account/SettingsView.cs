@@ -1,4 +1,5 @@
 using FinanceAI.Core.Account;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace FinanceAI.Features.Account;
@@ -29,11 +30,13 @@ internal sealed class SettingsView : Grid
     private readonly Entry contact = AccountChrome.Field("Новая почта или телефон");
     private readonly Picker channel = new() { Title = "Канал", MinimumHeightRequest = 52 };
     private readonly Entry code = AccountChrome.Field("Код подтверждения");
+    private readonly BankView banks;
     private readonly Label error = AccountChrome.Text("", 16, "Ink");
 
     public SettingsView(AccountWorkspace workspace)
     {
         this.workspace = workspace;
+        banks = new BankView(workspace);
         channel.Items.Add("email");
         channel.Items.Add("sms");
         channel.SelectedIndex = 0;
@@ -71,6 +74,7 @@ internal sealed class SettingsView : Grid
             case "passkeys": RenderFactor("passkey"); break;
             case "backup": RenderBackup(); break;
             case "devices": RenderDevices(); break;
+            case "banks": RenderBanks(); break;
             case "lock": RenderLock(); break;
             case "theme": RenderTheme(); break;
             default: RenderProfile(); break;
@@ -426,6 +430,22 @@ internal sealed class SettingsView : Grid
         }
     }
 
+    private void RenderBanks()
+    {
+        detail.Add(banks);
+        if (workspace.Profile?.Subject is { } subject && workspace.Banks.Current == null)
+            _ = LoadBanksAsync(subject);
+        else
+            banks.Render(true);
+    }
+
+    private async Task LoadBanksAsync(string subject)
+    {
+        try { await workspace.Banks.LoadAsync(subject); }
+        catch (Exception ex) { workspace.Fail(ex); }
+        banks.Render(true);
+    }
+
     private void RenderChallenge()
     {
         if (workspace.Challenge == null)
@@ -446,6 +466,28 @@ internal sealed class SettingsView : Grid
             Render();
         };
         detail.Add(verify);
+        if (workspace.Challenge.Methods.Contains("passkey") && workspace.Challenge.Options is { } options)
+        {
+            var passkey = AccountChrome.Action("Подтвердить ключом доступа");
+            passkey.Clicked += async (_, _) => await VerifyPasskeyReauthAsync(options);
+            detail.Add(passkey);
+        }
+    }
+
+    private async Task VerifyPasskeyReauthAsync(JsonElement options)
+    {
+        try
+        {
+            var credential = await workspace.Account.AssertPasskeyAsync(options, workspace.CeremonyToken);
+            workspace.Grant = await workspace.Account.VerifyReauthAsync(
+                workspace.Challenge!.ChallengeId,
+                new JsonObject { ["kind"] = "passkey", ["credential"] = JsonNode.Parse(credential.GetRawText()) },
+                workspace.GrantAction ?? "", workspace.CeremonyToken);
+            workspace.Grants.Issue(workspace.Grant);
+            workspace.Challenge = null;
+        }
+        catch (Exception ex) { workspace.Fail(ex); }
+        Render();
     }
 
     private async Task ReauthAsync(string action)
@@ -494,7 +536,7 @@ internal sealed class SettingsView : Grid
             workspace.Setup = await workspace.Account.StartFactorAsync(grant.GrantId, method, default);
             if (method == "passkey" && workspace.Setup.Options is { } options)
             {
-                var credential = await workspace.Account.CreatePasskeyAsync(options, default);
+                var credential = await workspace.Account.CreatePasskeyAsync(options, workspace.CeremonyToken);
                 var result = await workspace.Account.VerifyFactorAsync(workspace.Setup.SetupId, null, credential, default);
                 await AfterFactorAsync(result);
             }
