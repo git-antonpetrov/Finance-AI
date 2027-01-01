@@ -1163,3 +1163,83 @@ def test_operator_volume_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     server["environment"]["AGENT_RUNTIME_PROOF_KEY"] = b64encode(bytes(range(32))).decode()
     with pytest.raises(SystemExit):
         deploy.check_operator_keys(config)
+
+
+def _unquoted_env_value(content: str, key: str) -> str:
+    """Возвращает значение ключа без внешних кавычек dotenv."""
+    value = _env_value(content, key)
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+_SYNTHETIC_FINGERPRINT = ":".join(["CD"] * 32)
+_SYNTHETIC_ASSETLINKS = (
+    '[{"relation":["delegate_permission/common.get_login_creds"],'
+    '"target":{"namespace":"android_app","package_name":"org.financeai.client",'
+    f'"sha256_cert_fingerprints":["{_SYNTHETIC_FINGERPRINT}"]}}}}]'
+)
+_SYNTHETIC_APK_HASH = "A" * 43
+
+
+def test_setup_vps_preserves_compact_association_and_webauthn_overrides(tmp_path: Path) -> None:
+    """Сохраняет явный компактный DAL и список origin, включая Android hash."""
+    pytest.importorskip("bcrypt")
+    pytest.importorskip("cryptography")
+    path = tmp_path / ".env"
+    origins = f"https://enroll.finance-ai.site,android:apk-key-hash:{_SYNTHETIC_APK_HASH}"
+    path.write_text(
+        "\n".join(
+            [
+                f"USER_ASSOCIATION_ASSETLINKS='{_SYNTHETIC_ASSETLINKS}'",
+                "USER_WEBAUTHN_RP_ID=enroll.finance-ai.site",
+                f"USER_WEBAUTHN_ORIGINS={origins}",
+                'JWT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"',
+                'JWT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    setup_vps(str(tmp_path))
+    setup_vps(str(tmp_path))
+    content = path.read_text(encoding="utf-8")
+    assert _unquoted_env_value(content, "USER_ASSOCIATION_ASSETLINKS") == _SYNTHETIC_ASSETLINKS
+    assert " " not in _unquoted_env_value(content, "USER_ASSOCIATION_ASSETLINKS")
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_RP_ID") == "enroll.finance-ai.site"
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_ORIGINS") == origins
+
+
+def test_setup_vps_fills_webauthn_defaults_and_compacts_assetlinks(tmp_path: Path) -> None:
+    """Подставляет RP из ENROLL_DOMAIN и уплотняет JSON ассоциации."""
+    pytest.importorskip("bcrypt")
+    pytest.importorskip("cryptography")
+    pretty = json.dumps(json.loads(_SYNTHETIC_ASSETLINKS))
+    path = tmp_path / ".env"
+    path.write_text(
+        "ENROLL_DOMAIN=enroll.example.org\nUSER_DOMAIN=user.example.org\n"
+        f"USER_ASSOCIATION_ASSETLINKS={pretty}\nUSER_WEBAUTHN_RP_ID=\nUSER_WEBAUTHN_ORIGINS=\n",
+        encoding="utf-8",
+    )
+    setup_vps(str(tmp_path))
+    content = path.read_text(encoding="utf-8")
+    assert _unquoted_env_value(content, "USER_ASSOCIATION_ASSETLINKS") == _SYNTHETIC_ASSETLINKS
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_RP_ID") == "enroll.example.org"
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_ORIGINS") == "https://enroll.example.org"
+
+
+@pytest.mark.parametrize("settings", [
+    "USER_ASSOCIATION_ASSETLINKS=not-json",
+    'USER_ASSOCIATION_ASSETLINKS=[{"relation":["delegate_permission/common.get_login_creds"]}]',
+    "USER_WEBAUTHN_ORIGINS=*",
+    "USER_WEBAUTHN_ORIGINS=http://enroll.finance-ai.site",
+    "USER_WEBAUTHN_RP_ID=https://enroll.finance-ai.site",
+    "USER_WEBAUTHN_ORIGINS=https://enroll.finance-ai.site,android:apk-key-hash:debug",
+])
+def test_setup_vps_rejects_unsafe_association_and_webauthn(tmp_path: Path, settings: str) -> None:
+    """Отклоняет повреждённый DAL, маску origin и небезопасный RP до записи файла."""
+    path = tmp_path / ".env"
+    path.write_text(settings + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="USER_ASSOCIATION_ASSETLINKS|USER_WEBAUTHN"):
+        setup_vps(str(tmp_path))
+    assert path.read_text(encoding="utf-8") == settings + "\n"

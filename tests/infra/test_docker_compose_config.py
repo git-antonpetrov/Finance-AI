@@ -1082,3 +1082,75 @@ def test_setup_rejects_shared_mobile_authority(tmp_path: Path, settings: str) ->
     with pytest.raises(ValueError, match="USER_DOMAIN|PROXY_ENROLL_SECRET"):
         setup_vps(str(tmp_path))
     assert path.read_text(encoding="utf-8") == settings
+
+
+def _service_env(service: dict) -> dict[str, str]:
+    """Приводит environment сервиса Compose к словарю строк."""
+    env = service.get("environment", {})
+    if isinstance(env, dict):
+        return {str(key): str(value) for key, value in env.items()}
+    return dict(item.split("=", 1) for item in env)
+
+
+def test_user_association_and_webauthn_are_forwarded_to_single_consumers() -> None:
+    """Передаёт DAL только в user-edge, а RP и origin WebAuthn только в user-server."""
+    root = Path(__file__).resolve().parents[2]
+    services = yaml.safe_load((root / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "USER_ASSOCIATION_ASSETLINKS=" in example
+    assert "USER_WEBAUTHN_RP_ID=enroll.finance-ai.site" in example
+    assert "USER_WEBAUTHN_ORIGINS=https://enroll.finance-ai.site" in example
+    edge_env = _service_env(services["user-edge"])
+    server_env = _service_env(services["user-server"])
+    assert edge_env["USER_ASSOCIATION_ASSETLINKS"] == "${USER_ASSOCIATION_ASSETLINKS:-}"
+    assert "USER_WEBAUTHN_RP_ID" not in edge_env and "USER_WEBAUTHN_ORIGINS" not in edge_env
+    assert server_env["USER_WEBAUTHN_RP_ID"] == "${USER_WEBAUTHN_RP_ID:-${ENROLL_DOMAIN:-enroll.finance-ai.site}}"
+    assert server_env["USER_WEBAUTHN_ORIGINS"] == (
+        "${USER_WEBAUTHN_ORIGINS:-https://${ENROLL_DOMAIN:-enroll.finance-ai.site}}"
+    )
+    assert "USER_ASSOCIATION_ASSETLINKS" not in server_env
+    for name, spec in services.items():
+        blob = str(spec.get("environment", {}))
+        if name != "user-edge":
+            assert "USER_ASSOCIATION_ASSETLINKS" not in blob
+        if name != "user-server":
+            assert "USER_WEBAUTHN_RP_ID" not in blob and "USER_WEBAUTHN_ORIGINS" not in blob
+
+
+def test_compose_preserves_compact_assetlinks_json(tmp_path: Path) -> None:
+    """Проверяет, что компактный JSON DAL переживает dotenv и раскрытие Compose."""
+    compose_cmd = _resolve_compose_command()
+    if compose_cmd is None:
+        pytest.skip("Docker Compose CLI недоступен в текущей тестовой среде")
+    root = Path(__file__).resolve().parents[2]
+    fingerprint = ":".join(["AB"] * 32)
+    assetlinks = (
+        '[{"relation":["delegate_permission/common.get_login_creds"],'
+        '"target":{"namespace":"android_app","package_name":"org.financeai.client",'
+        f'"sha256_cert_fingerprints":["{fingerprint}"]}}}}]'
+    )
+    env_text = (root / ".env.example").read_text(encoding="utf-8")
+    env_text = env_text.replace("USER_ASSOCIATION_ASSETLINKS=\n", f"USER_ASSOCIATION_ASSETLINKS='{assetlinks}'\n")
+    env_text = env_text.replace(
+        "USER_WEBAUTHN_ORIGINS=https://enroll.finance-ai.site\n",
+        "USER_WEBAUTHN_ORIGINS=https://enroll.finance-ai.site,android:apk-key-hash:"
+        + ("A" * 43) + "\n",
+    )
+    (tmp_path / ".env").write_text(env_text, encoding="utf-8")
+    shutil.copy2(root / "docker-compose.yml", tmp_path / "docker-compose.yml")
+    result = subprocess.run(
+        [*compose_cmd, "--profile", "user", "config", "--format", "json"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    rendered = json.loads(result.stdout)
+    edge = rendered["services"]["user-edge"]["environment"]["USER_ASSOCIATION_ASSETLINKS"]
+    server = rendered["services"]["user-server"]["environment"]
+    assert json.loads(edge) == json.loads(assetlinks)
+    assert server["USER_WEBAUTHN_RP_ID"] == "enroll.finance-ai.site"
+    assert server["USER_WEBAUTHN_ORIGINS"].startswith("https://enroll.finance-ai.site,android:apk-key-hash:")
+    assert "USER_ASSOCIATION_ASSETLINKS" not in rendered["services"]["user-server"]["environment"]
+    assert "USER_WEBAUTHN_ORIGINS" not in rendered["services"]["user-edge"]["environment"]

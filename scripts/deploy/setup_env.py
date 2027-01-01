@@ -13,6 +13,7 @@
 """
 
 import base64
+import json
 import os
 import re
 import secrets
@@ -40,6 +41,12 @@ _KNOWN_KMS_PLACEHOLDER = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _BCRYPT_HASH_KEYS = frozenset({"ADMIN_PASSWORD_HASH", "OPERATOR_PASSWORD_HASH", "AUDITOR_PASSWORD_HASH"})
 _BCRYPT_HASH_RE = re.compile(r"\$2[abxy]?\$[0-9]{2}\$[./A-Za-z0-9]{53}")
+_ANDROID_PACKAGE = "org.financeai.client"
+_ASSETLINKS_RELATION = "delegate_permission/common.get_login_creds"
+_FINGERPRINT_RE = re.compile(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){31}$")
+_APK_KEY_HASH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+_ANDROID_ORIGIN_PREFIX = "android:apk-key-hash:"
+_DEBUG_ORIGIN_MARKERS = ("androiddebugkey", "debug")
 _AGENT_RUNTIME_DEFAULTS: dict[str, str] = {
     "AGENT_RUNTIME_CLIENT_ID": "",
     "AGENT_RUNTIME_RAG_URL": "https://admin-server.internal",
@@ -282,7 +289,110 @@ def _format_env_assignment(key: str, value: str) -> str:
         hash_value = value.replace("$$", "$")
         if _BCRYPT_HASH_RE.fullmatch(hash_value):
             value = f"'{hash_value}'"
+    elif value and ('"' in value or value[:1] in {"[", "{"}):
+        value = "'" + value.replace("'", "") + "'"
     return f"{key}={value}\n"
+
+
+def normalize_association_assetlinks(raw: str) -> str:
+    """Проверяет документ Digital Asset Links и возвращает компактный JSON.
+
+    Аргументы:
+        raw: Значение USER_ASSOCIATION_ASSETLINKS. Пустая строка оставляет маршрут закрытым.
+
+    Возвращает:
+        Пустую строку либо компактный JSON-массив с пакетом и отпечатком.
+
+    Вызывает:
+        ValueError: JSON, пакет, relation или отпечаток не соответствуют контракту.
+    """
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("USER_ASSOCIATION_ASSETLINKS должен быть корректным JSON.") from exc
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError("USER_ASSOCIATION_ASSETLINKS должен быть непустым JSON-массивом.")
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise ValueError("USER_ASSOCIATION_ASSETLINKS содержит недопустимый элемент.")
+        relation = item.get("relation")
+        target = item.get("target")
+        if relation != [_ASSETLINKS_RELATION] or not isinstance(target, dict):
+            raise ValueError("USER_ASSOCIATION_ASSETLINKS требует relation get_login_creds и объект target.")
+        if target.get("namespace") != "android_app" or target.get("package_name") != _ANDROID_PACKAGE:
+            raise ValueError("USER_ASSOCIATION_ASSETLINKS должен указывать пакет org.financeai.client.")
+        fingerprints = target.get("sha256_cert_fingerprints")
+        if not isinstance(fingerprints, list) or not fingerprints:
+            raise ValueError("USER_ASSOCIATION_ASSETLINKS требует SHA-256 отпечаток сертификата.")
+        for fingerprint in fingerprints:
+            if not isinstance(fingerprint, str) or not _FINGERPRINT_RE.fullmatch(fingerprint):
+                raise ValueError("USER_ASSOCIATION_ASSETLINKS содержит недопустимый отпечаток сертификата.")
+    compact = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    if " " in compact or "\n" in compact:
+        raise ValueError("USER_ASSOCIATION_ASSETLINKS должен быть компактным JSON.")
+    return compact
+
+
+def normalize_webauthn_rp_id(raw: str, enroll_domain: str) -> str:
+    """Возвращает явный RP ID или DNS-имя регистрации.
+
+    Аргументы:
+        raw: Значение USER_WEBAUTHN_RP_ID.
+        enroll_domain: Уже проверенный ENROLL_DOMAIN.
+
+    Возвращает:
+        Нормализованное DNS-имя RP без схемы и порта.
+
+    Вызывает:
+        ValueError: Имя пустое после подстановки или нарушает правила DNS.
+    """
+    value = raw.strip() or enroll_domain
+    return validate_dns_domain(value, env_name="USER_WEBAUTHN_RP_ID", max_length=MAX_DNS_LENGTH)
+
+
+def normalize_webauthn_origins(raw: str, rp_id: str) -> str:
+    """Проверяет список точных origin WebAuthn и сохраняет явные доверенные значения.
+
+    Аргументы:
+        raw: Значение USER_WEBAUTHN_ORIGINS. Пустая строка даёт HTTPS origin RP.
+        rp_id: Проверенный RP ID.
+
+    Возвращает:
+        Список origin через запятую без пробелов вокруг разделителя.
+
+    Вызывает:
+        ValueError: Origin содержит маску, HTTP, путь или недопустимый хеш APK.
+    """
+    text = raw.strip() or f"https://{rp_id}"
+    if "*" in text:
+        raise ValueError("USER_WEBAUTHN_ORIGINS не должен содержать маску.")
+    origins: list[str] = []
+    for item in text.split(","):
+        origin = item.strip()
+        if not origin:
+            raise ValueError("USER_WEBAUTHN_ORIGINS содержит пустой origin.")
+        lowered = origin.lower()
+        if any(marker in lowered for marker in _DEBUG_ORIGIN_MARKERS):
+            raise ValueError("USER_WEBAUTHN_ORIGINS не должен доверять отладочному ключу.")
+        if origin.startswith(_ANDROID_ORIGIN_PREFIX):
+            digest = origin[len(_ANDROID_ORIGIN_PREFIX):]
+            if not _APK_KEY_HASH_RE.fullmatch(digest):
+                raise ValueError("USER_WEBAUTHN_ORIGINS содержит недопустимый android:apk-key-hash.")
+            origins.append(origin)
+            continue
+        if not origin.startswith("https://"):
+            raise ValueError("USER_WEBAUTHN_ORIGINS принимает только HTTPS origin или android:apk-key-hash.")
+        host = origin[len("https://"):]
+        if not host or any(token in host for token in ("/", "?", "#", "@", ":", "*")):
+            raise ValueError("USER_WEBAUTHN_ORIGINS требует точный HTTPS origin без пути, порта и userinfo.")
+        validate_dns_domain(host, env_name="USER_WEBAUTHN_ORIGINS", max_length=MAX_DNS_LENGTH)
+        origins.append(f"https://{host.lower()}")
+    if len(set(origins)) != len(origins):
+        raise ValueError("USER_WEBAUTHN_ORIGINS содержит повторяющийся origin.")
+    return ",".join(origins)
 
 
 def upsert_env_value(env_path: Path, key: str, value: str) -> None:
@@ -453,6 +563,15 @@ def setup_vps(
     ):
         raise ValueError("USER_DOMAIN и ENROLL_DOMAIN должны различаться между собой и с административными доменами")
     parse_cors_allowed_origins_env(env_dict.get("CORS_ALLOWED_ORIGINS", ""))
+    env_dict["USER_ASSOCIATION_ASSETLINKS"] = normalize_association_assetlinks(
+        env_dict.get("USER_ASSOCIATION_ASSETLINKS", ""),
+    )
+    env_dict["USER_WEBAUTHN_RP_ID"] = normalize_webauthn_rp_id(
+        env_dict.get("USER_WEBAUTHN_RP_ID", ""), env_dict["ENROLL_DOMAIN"],
+    )
+    env_dict["USER_WEBAUTHN_ORIGINS"] = normalize_webauthn_origins(
+        env_dict.get("USER_WEBAUTHN_ORIGINS", ""), env_dict["USER_WEBAUTHN_RP_ID"],
+    )
 
     generated_info: dict[str, str] = {}
     if removed_deprecated:

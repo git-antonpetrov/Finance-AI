@@ -799,6 +799,8 @@ services:
       AGENT_RUNTIME_PROOF_KEY: ${AGENT_RUNTIME_PROOF_KEY:-}
       AGENT_RUNTIME_CONNECTOR_KEY: ${AGENT_RUNTIME_CONNECTOR_KEY:-}
       AGENT_RUNTIME_SOCKET: /app/run/runtime.sock
+      USER_WEBAUTHN_RP_ID: ${USER_WEBAUTHN_RP_ID:-${ENROLL_DOMAIN:-enroll.finance-ai.site}}
+      USER_WEBAUTHN_ORIGINS: ${USER_WEBAUTHN_ORIGINS:-https://${ENROLL_DOMAIN:-enroll.finance-ai.site}}
     volumes:
       - user_server_keys:/app/keys:ro
       - user_state:/app/state:ro
@@ -841,6 +843,7 @@ services:
       PROXY_USER_SECRET: ${PROXY_USER_SECRET:-}
       USER_API_ENABLED: ${USER_API_ENABLED:-false}
       USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
+      USER_ASSOCIATION_ASSETLINKS: ${USER_ASSOCIATION_ASSETLINKS:-}
     volumes:
       - user_mobile_socket:/app/user-mobile:ro
       - user_enroll_socket:/app/user-enroll:ro
