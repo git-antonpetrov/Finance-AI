@@ -20,7 +20,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 import psycopg2
@@ -33,11 +33,11 @@ from src.agent_runtime.jobs.queue import Jobs
 from src.agent_runtime.storage import postgres
 from src.pki.core import CertificateIssuer, RootCAEngine
 from src.user.edge.app import EdgeSettings, create_edge_app
-from src.user.server import entitlements, operator, storage
+from src.user.server import entitlements, mobile, operator, storage
 from src.user.server.app import create_app
 from src.user.server.identity import IdentityError
 from src.user.server.runtime_client import RuntimeClient
-from src.user.server.sessions import token_hash
+from src.user.server.sessions import SessionContext, token_hash
 from src.user.server.settings import Settings
 
 
@@ -50,7 +50,8 @@ def database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     schema = "users_" + uuid4().hex
     migration = Path(__file__).resolve().parents[2] / "src/infra/storage/postgres/user_server.sql"
     sql = migration.read_text(encoding="utf-8")
-    ddl = "\n".join(sql.split(f"\\if :{step}")[1].split("\\endif")[0] for step in ("apply_users", "apply_identity"))
+    steps = ("apply_users", "apply_identity", "apply_banks")
+    ddl = "\n".join(sql.split(f"\\if :{step}")[1].split("\\endif")[0].split("\\else")[0] for step in steps)
     connection = psycopg2.connect(dsn)
     try:
         assert connection.info.dbname == "postgres" and 150000 <= connection.server_version < 160000
@@ -409,12 +410,12 @@ def test_schema_history(service: tuple, monkeypatch: pytest.MonkeyPatch) -> None
     call = client.portal.call
     monkeypatch.setattr(Settings, "from_env", lambda: store.settings)
     monkeypatch.setattr(Settings, "verified_proof_key", lambda self: Ed25519PrivateKey.generate())
-    for versions in ([], [1], [2], [1, 3], [1, 2, 3], [2, 1]):
+    for versions in ([], [1], [2], [1, 3], [1, 2], [1, 2, 3, 4], [3, 1, 2]):
         call(store.pool.execute, "DELETE FROM schema_migrations")
         call(store.pool.execute, "INSERT INTO schema_migrations SELECT unnest($1::int[])", versions)
-        assert call(storage.supported_schema, store.pool) is (versions == [2, 1])
+        assert call(storage.supported_schema, store.pool) is (versions == [3, 1, 2])
         monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b"{}")))
-        if versions != [2, 1]:
+        if versions != [3, 1, 2]:
             with pytest.raises(ValueError, match="unsupported user schema"):
                 call(operator._run, "invalid")
             with (
@@ -650,3 +651,141 @@ def test_backup_race_and_owner_decisions(service: tuple) -> None:
         call(store.throttle, {"ip": b"127.0.0.1", "login": login}, 2, timedelta(minutes=1))
     with pytest.raises(storage.Throttled):
         call(store.throttle, {"login": login}, 2, timedelta(minutes=1))
+
+
+def test_bank_owner_receipts_over_mobile_socket(mobile_chain: tuple) -> None:
+    """Изолирует выбор, завершение приглашения и повторы двух владельцев за шлюзом."""
+    client, _, (first, second) = mobile_chain
+    base = "/user/v1/banks/"
+    headers = {**first, "X-Request-ID": str(uuid4())}
+    empty = {"banks": [], "prompt_first_bank": True}
+    assert client.post(base + "list", headers=headers, json={}).json() == empty
+    conflict = client.post(base + "list", headers={**second, "X-Request-ID": headers["X-Request-ID"]}, json={})
+    assert conflict.status_code == 409 and conflict.json() == {"detail": "request_conflict"}
+    for _ in range(2):
+        dismiss = {**first, "X-Request-ID": str(uuid4())}
+        assert client.post(base + "onboarding/dismiss", headers=dismiss, json={}).json() == {"prompt_first_bank": False}
+    assert client.post(base + "list", headers=headers, json={}).json() == empty
+    fresh = {**first, "X-Request-ID": str(uuid4())}
+    assert client.post(base + "list", headers=fresh, json={}).json() == {**empty, "prompt_first_bank": False}
+    other = {**second, "X-Request-ID": str(uuid4())}
+    assert client.post(base + "list", headers=other, json={}).json() == empty
+
+
+@pytest.fixture
+def bank_session(service: tuple) -> tuple:
+    """Открывает сессию для проверки конкурирующих операций."""
+    client, store, ((headers, fingerprint), _) = service
+    client.portal.call(store.enroll_device, fingerprint)
+    credentials = {"login": "bank-race", "password": secrets.token_hex(20)}
+    tokens = client.post("/user/v1/register", headers=headers, json={**credentials, "consent": True}).json()
+    return client, store, {**headers, "Authorization": "Bearer " + tokens["access_token"]}, tokens, fingerprint, credentials
+
+
+def test_concurrent_bank_writes_and_lost_reply(bank_session: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет откат при обрыве до фиксации и повтор после потери ответа."""
+    client, store, auth, _, _, _ = bank_session
+    call = client.portal.call
+    base = "/user/v1/banks/"
+    body = {"provider_id": "vtb_web"}
+    headers = {**auth, "X-Request-ID": str(uuid4())}
+    finish = storage.IdentityTransaction.finish_request
+
+    async def disconnect(tx: storage.IdentityTransaction, *args: object) -> None:
+        """Прерывает операцию после записи квитанции до выхода из транзакции."""
+        await finish(tx, *args)
+        raise ConnectionResetError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.IdentityTransaction, "finish_request", disconnect)
+        assert client.post(base + "add", headers=headers, json=body).status_code == 503
+    assert not call(store.pool.fetchval, "SELECT 1 FROM bank_connections")
+    assert not call(store.pool.fetchval, "SELECT 1 FROM bank_onboarding")
+    assert not call(store.pool.fetchval, "SELECT 1 FROM request_receipts WHERE request_id=$1",
+                    UUID(headers["X-Request-ID"]))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: client.post(base + "add", headers=headers, json=body), range(2)))
+        assert all(result.json() == {**body, "present": True} for result in results)
+        assert call(store.pool.fetchval, "SELECT count(*) FROM bank_connections") == 1
+        opposite = list(executor.map(
+            lambda path: client.post(base + path, headers={**auth, "X-Request-ID": str(uuid4())}, json=body),
+            ("add", "remove"),
+        ))
+        assert [result.json() for result in opposite] == [{**body, "present": True}, {**body, "present": False}]
+    assert client.post(base + "remove", headers=headers, json=body).status_code == 409
+    changed = {**headers, "Content-Type": "application/json"}
+    assert client.post(base + "add", headers=changed, content=b'{ "provider_id": "vtb_web" } ').status_code == 409
+    for _ in range(2):
+        removed = client.post(base + "remove", headers={**auth, "X-Request-ID": str(uuid4())}, json=body)
+        assert removed.json() == {**body, "present": False}
+    assert client.post(base + "add", headers=headers, json=body).json() == {**body, "present": True}
+    assert not call(store.pool.fetchval, "SELECT 1 FROM bank_connections")
+    assert call(store.pool.fetchval, "SELECT count(*) FROM bank_onboarding") == 1
+
+
+@pytest.mark.parametrize("change", ["logout", "rotate", "device", "expiry", "version"])
+def test_bank_revalidates_session_before_replay(bank_session: tuple, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """Меняет сессию между входной проверкой и транзакцией выдачи сохранённого ответа."""
+    client, store, auth, tokens, fingerprint, _ = bank_session
+    path = "/user/v1/banks/list"
+    headers = {**auth, "X-Request-ID": str(uuid4())}
+    assert client.post(path, headers=headers, json={}).status_code == 200
+    current = mobile.current_context
+    renewed = {}
+
+    async def invalidate(request: Request) -> SessionContext:
+        """Завершает конкурентное изменение сразу после успешной проверки токена."""
+        ctx = await current(request)
+        sessions = request.app.state.sessions
+        if change == "logout":
+            await sessions.authenticate_context(fingerprint, tokens["access_token"], logout=True)
+        elif change == "rotate":
+            renewed.update(await sessions.rotate(fingerprint, tokens["refresh_token"]))
+        elif change == "device":
+            await store.pool.execute("UPDATE devices SET revoked_at=now() WHERE fingerprint=$1", fingerprint)
+        elif change == "expiry":
+            await store.pool.execute("UPDATE sessions SET access_expires_at=clock_timestamp()")
+        else:
+            await store.pool.execute("UPDATE profiles SET security_version=security_version+1")
+        return ctx
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mobile, "current_context", invalidate)
+        assert client.post(path, headers=headers, json={}).status_code == 401
+    if renewed:
+        headers["Authorization"] = "Bearer " + renewed["access_token"]
+        assert client.post(path, headers=headers, json={}).status_code == 409
+        headers["X-Request-ID"] = str(uuid4())
+        assert client.post(path, headers=headers, json={}).status_code == 200
+
+
+def test_bank_renewal_closes_old_device(service: tuple, bank_session: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Завершает смену сертификата после авторизации и проверяет выбор на новом устройстве."""
+    client, store, auth, _, fingerprint, credentials = bank_session
+    _, _, (_, (new_headers, new_fp)) = service
+    call = client.portal.call
+    base = "/user/v1/banks/"
+    body = {"provider_id": "sber_web"}
+    headers = {**auth, "X-Request-ID": str(uuid4())}
+    assert client.post(base + "add", headers=headers, json=body).status_code == 200
+    call(store.pool.execute, """UPDATE devices SET overlap_until=now()+interval '1 hour' WHERE fingerprint=$1""",
+         fingerprint)
+    call(store.pool.execute, """INSERT INTO devices(fingerprint, subject, device_id)
+                                SELECT $1, subject, device_id FROM devices WHERE fingerprint=$2""", new_fp, fingerprint)
+    current = mobile.current_context
+    renewed = {}
+
+    async def switch(request: Request) -> SessionContext:
+        """Завершает перекрытие сертификатов настоящим входом с новым отпечатком."""
+        ctx = await current(request)
+        renewed.update(await request.app.state.sessions.login(new_fp, **credentials))
+        return ctx
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mobile, "current_context", switch)
+        stale = {**auth, "X-Request-ID": str(uuid4())}
+        assert client.post(base + "remove", headers=stale, json=body).status_code == 401
+    fresh = {**new_headers, "Authorization": "Bearer " + renewed["access_token"], "X-Request-ID": str(uuid4())}
+    assert client.post(base + "list", headers=fresh, json={}).json() == {
+        "banks": [{**body, "label": "Сбер", "status": "saved"}], "prompt_first_bank": False,
+    }

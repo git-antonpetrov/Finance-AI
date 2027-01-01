@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
 
-from . import authority, delivery, entitlements, issuer, storage
+from . import authority, bank_routes, delivery, entitlements, issuer, storage
 from .account import AccountService, ResourceMissing, StateConflict
 from .enrollment import IssuerUnavailable, create_enroll_app
 from .identity import IdentityError
@@ -34,6 +34,7 @@ from .storage import Throttled, UserStore
 _NEW_IDENTITY_PREFIXES = (
     "/user/v1/session/",
     "/user/v1/account/",
+    "/user/v1/banks/",
     "/user/v1/devices/",
 )
 
@@ -84,7 +85,7 @@ async def _bounded_request(request: Request, limit: int) -> None:
     ):
         raise ValueError("unexpected body")
     data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique)
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) and not request.scope["path"].startswith("/user/v1/banks/"):
         raise ValueError("expected object")
     json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
     request.state.payload = data
@@ -142,6 +143,7 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
 
     server = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     server.include_router(router)
+    server.include_router(bank_routes.router)
     enroll_app = create_enroll_app()
     enroll_app.state.parent = server
     server.state.enroll_app = enroll_app

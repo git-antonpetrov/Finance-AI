@@ -39,7 +39,7 @@ async def open_pool(settings: Settings) -> asyncpg.Pool:
 
 async def supported_schema(pool: asyncpg.Pool) -> bool:
     """Проверяет всю последовательность миграций до запуска сервиса или команды."""
-    return await pool.fetchval("SELECT array_agg(version ORDER BY version) FROM schema_migrations") == [1, 2]
+    return await pool.fetchval("SELECT array_agg(version ORDER BY version) FROM schema_migrations") == [1, 2, 3]
 
 
 class UserStore:

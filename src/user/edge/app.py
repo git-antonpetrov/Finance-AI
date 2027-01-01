@@ -192,7 +192,9 @@ def create_edge_app(*, settings: EdgeSettings | None = None) -> FastAPI:
         )
         return association_response(document)
 
-    user_paths = _SESSION_PATHS | _OWNER_PATHS | _ACCOUNT_PATHS
+    user_paths = _SESSION_PATHS | _OWNER_PATHS | _ACCOUNT_PATHS | {
+        "/banks/list", "/banks/add", "/banks/remove", "/banks/onboarding/dismiss",
+    }
     for path in sorted(user_paths):
         method = "GET" if path in {"/profile", "/tasks/{task_id:uuid}"} else "POST"
         app.add_api_route("/user/v1" + path, proxy, methods=[method])
