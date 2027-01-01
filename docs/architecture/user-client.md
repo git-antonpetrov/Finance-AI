@@ -1,10 +1,16 @@
 # Пользовательский клиент .NET MAUI
 
-## Целевой контракт
+## Реализованный контракт
 
-Приложение и расширения API пока не реализованы. Действующие входы описаны в [пользовательском сервере](user-server.md) и [API рантайма](runtime-api.md). Разделы «Целевой контракт» этих документов определяют совместимые изменения. Avalonia, его локальный Python-процесс и ручная выдача административных сертификатов остаются самостоятельным контуром.
+Приложение .NET MAUI ([FinanceAI.csproj](../../src/user/client/FinanceAI.csproj)) и серверные расширения API реализованы в `src/user/`. Действующие входы описаны в [пользовательском сервере](user-server.md) и [API рантайма](runtime-api.md). Avalonia, его локальный Python-процесс и ручная выдача административных сертификатов остаются самостоятельным контуром.
 
-Клиент использует два фиксированных HTTPS-адреса из доверенной конфигурации сборки. Имена ниже условные. На `enroll.example.org` он подтверждает личность и получает сертификат. На `user.example.org` он предъявляет его при каждом соединении. Оба сервера требуют обычной системной проверки публичной цепочки, срока и имени. Запрещены перенаправления, выбор сервера из ответа, установка частного корня в системное хранилище и переход на HTTP. Отдельные пулы соединений исключают отправку токена или клиентского сертификата на вход регистрации.
+Клиент использует два фиксированных HTTPS-адреса из доверенной конфигурации сборки (`FinanceEnrollmentOrigin` и `FinanceUserOrigin`, по умолчанию `https://enroll.finance-ai.site` и `https://user.finance-ai.site`). На `enroll.finance-ai.site` он подтверждает личность и получает сертификат. На `user.finance-ai.site` он предъявляет его при каждом соединении. Оба сервера требуют обычной системной проверки публичной цепочки, срока и имени. Запрещены перенаправления, выбор сервера из ответа, установка частного корня в системное хранилище и переход на HTTP. Отдельные пулы соединений исключают отправку токена или клиентского сертификата на вход регистрации.
+
+Для локальной бесплатной сборки подписанного Android APK и генерации `USER_ASSOCIATION_ASSETLINKS` / `USER_WEBAUTHN_ORIGINS` используется [sign_android_local.py](../../scripts/workstation/sign_android_local.py) (`init` создаёт PKCS12-хранилище вне репозитория, `publish` собирает и проверяет APK через `apksigner` и `aapt`).
+
+### Банковский онбординг и список банков
+
+После первого входа (или восстановления сессии, но не при биометрической разблокировке) клиент проверяет `POST /user/v1/banks/list` до открытия чата и навигации. Если список пуст и онбординг не пропущен, предлагается выбрать первый банк из четырёх (`Т-Банк`, `Сбер`, `Альфа-Банк`, `ВТБ`) либо нажать «Пропустить» (кнопка «Перейти в чат» доступна даже при ошибке или офлайне). В разделе «Настройки → Банки» можно просматривать, добавлять и удалять сохранённые банки. В версии v1 сохраняется только выбор банка (`status: "saved"`): банковские пароли, коды из СМС, cookies и данные сессий в приложении не запрашиваются и не хранятся.
 
 ### Сборки
 
@@ -22,7 +28,7 @@
 
 ### Привязка passkey
 
-RP ID равен `enroll.example.org` без схемы и порта на обоих входах. Сервер проверяет точный origin по закрытому списку, тип церемонии, одноразовый challenge, rpIdHash, UP, UV, принадлежность credential и подпись утверждения библиотекой WebAuthn. Не принимает произвольный origin от клиента, cross-origin и отладочные подписи в рабочем профиле.
+RP ID по умолчанию равен `enroll.finance-ai.site` (`USER_WEBAUTHN_RP_ID`) без схемы и порта. Сервер проверяет точный origin по закрытому списку (`USER_WEBAUTHN_ORIGINS`), тип церемонии, одноразовый challenge, rpIdHash, UP, UV, принадлежность credential и подпись утверждения библиотекой WebAuthn. Не принимает произвольный origin от клиента, cross-origin и отладочные подписи в рабочем профиле. На Android реализован нативный мост AndroidX Credential Manager ([PasskeyBridge.cs](../../src/user/client/Platforms/Android/PasskeyBridge.cs)) с генерацией ресурса `asset_statements` в `FinanceAI.csproj`.
 
 - [Android Credential Manager](https://developer.android.com/identity/credential-manager/prerequisites) требует `/.well-known/assetlinks.json` с `delegate_permission/common.get_login_creds`, `android_app`, именем пакета и SHA-256 сертификата подписи приложения из магазина. [Origin](https://developer.android.com/identity/passkeys/create-passkeys) равен `android:apk-key-hash:` плюс base64url SHA-256 DER этого сертификата.
 - [Apple AuthenticationServices](https://developer.apple.com/documentation/AuthenticationServices/supporting-passkeys) требует entitlement `webcredentials:enroll.example.org` и `/.well-known/apple-app-site-association` с `{"webcredentials":{"apps":["TEAMID.bundleID"]}}` для фактических идентификаторов iOS и Catalyst. Разрешён `https://enroll.example.org`.

@@ -189,36 +189,37 @@ class SmsRuAdapter:
     def __init__(
         self,
         api_id: str,
-        sender: str,
+        sender: str | None = None,
         transport: Transport | None = None,
         timeout: float = 10.0,
     ) -> None:
-        """Сохраняет ключ и согласованного отправителя."""
+        """Сохраняет ключ и необязательного согласованного отправителя."""
         self.api_id = api_id
-        self.sender = sender
+        self.sender = sender or None
         self.transport = transport or UrlLibTransport()
         self.timeout = timeout
 
     @classmethod
     def from_environ(cls, transport: Transport | None = None) -> SmsRuAdapter | None:
-        """Создаёт адаптер только при ключе и отправителе SMS.RU."""
+        """Создаёт адаптер при наличии ключа SMS.RU; отправитель необязателен."""
         api_id = os.environ.get("USER_DELIVERY_SMSRU_API_ID", "")
         sender = os.environ.get("USER_DELIVERY_SMSRU_FROM", "")
-        if not api_id or not sender:
+        if not api_id:
             return None
         if not api_id.isascii() or not api_id.isprintable() or len(api_id) < 8:
             return None
-        if not sender.isascii() or not sender.isprintable() or not 1 <= len(sender) <= 11:
+        if sender and (not sender.isascii() or not sender.isprintable() or not 1 <= len(sender) <= 11):
             return None
-        return cls(api_id, sender, transport)
+        return cls(api_id, sender or None, transport)
 
     def send(self, recipient: str, code: str, purpose: str) -> ProviderOutcome:
         """Проверяет статус именно запрошенного номера и сохраняет sms_id."""
         phone = normalize_phone(recipient)
         _subject, text = purpose_message(purpose, code)
-        body = urlencode(
-            {"api_id": self.api_id, "to": phone, "from": self.sender, "msg": text, "json": "1"}
-        ).encode()
+        fields = {"api_id": self.api_id, "to": phone, "msg": text, "json": "1"}
+        if self.sender:
+            fields["from"] = self.sender
+        body = urlencode(fields).encode()
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         try:
             status, raw = self.transport.post(SMSRU_SEND_URL, headers, body, self.timeout)
