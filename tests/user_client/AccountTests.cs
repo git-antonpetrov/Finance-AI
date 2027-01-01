@@ -24,6 +24,40 @@ public class AccountTests
         Assert.Throws<InvalidDataException>(() => PasskeyPayload.RequireCredential(malformed.RootElement, false));
     }
 
+    /// <summary>Проверяет сохранение полей Android Credential Manager при регистрации и входе.</summary>
+    [Theory]
+    [InlineData(true, """{"clientDataJSON":"Yw","attestationObject":"YQ","transports":["internal"]}""")]
+    [InlineData(false, """{"clientDataJSON":"Yw","authenticatorData":"YQ","signature":"cw","userHandle":"dQ"}""")]
+    public void PasskeyPayloadPreservesAndroidCredential(bool registration, string response)
+    {
+        using var document = JsonDocument.Parse($$"""
+            {
+                "id":"Y3JlZA","rawId":"Y3JlZA","type":"public-key",
+                "authenticatorAttachment":"platform","clientExtensionResults":{},
+                "response":{{response}}
+            }
+            """);
+        var result = PasskeyPayload.RequireCredential(document.RootElement, registration);
+        Assert.Equal(document.RootElement.GetRawText(), result.GetRawText());
+    }
+
+    /// <summary>Проверяет отказ при неизвестном поле или неверном типе дополнительного поля.</summary>
+    [Theory]
+    [InlineData("unknown", "{}")]
+    [InlineData("authenticatorAttachment", "{}")]
+    [InlineData("clientExtensionResults", "[]")]
+    public void PasskeyPayloadRejectsInvalidTopLevelField(string name, string value)
+    {
+        using var document = JsonDocument.Parse($$"""
+            {
+                "id":"Y3JlZA","rawId":"Y3JlZA","type":"public-key",
+                "{{name}}":{{value}},
+                "response":{"clientDataJSON":"Yw","authenticatorData":"YQ","signature":"cw"}
+            }
+            """);
+        Assert.Throws<InvalidDataException>(() => PasskeyPayload.RequireCredential(document.RootElement, false));
+    }
+
     [Fact]
     public async Task UnavailablePasskeyHonoursCancellation()
     {

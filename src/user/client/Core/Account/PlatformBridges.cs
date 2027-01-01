@@ -58,6 +58,7 @@ public sealed class UnavailablePasskeyBridge : IPasskeyBridge
 /// <summary>Проверяет, что ответ WebAuthn содержит обязательные поля JSON без секретных журналов.</summary>
 public static class PasskeyPayload
 {
+    /// <summary>Проверяет поля регистрации или входа и возвращает копию ответа WebAuthn.</summary>
     public static JsonElement RequireCredential(JsonElement credential, bool registration)
     {
         if (credential.ValueKind != JsonValueKind.Object)
@@ -71,7 +72,13 @@ public static class PasskeyPayload
             throw new InvalidDataException();
         var response = credential.GetProperty("response");
         if (response.ValueKind != JsonValueKind.Object ||
-            credential.EnumerateObject().Any(p => p.Name is not ("id" or "rawId" or "type" or "response")))
+            credential.EnumerateObject().Any(p => p.Name switch
+            {
+                "id" or "rawId" or "type" or "response" => false,
+                "authenticatorAttachment" => p.Value.ValueKind != JsonValueKind.String,
+                "clientExtensionResults" => p.Value.ValueKind != JsonValueKind.Object,
+                _ => true
+            }))
             throw new InvalidDataException();
         if (registration)
         {

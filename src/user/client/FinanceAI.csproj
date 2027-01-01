@@ -60,11 +60,15 @@
     <PackageReference Include="Xamarin.AndroidX.Fragment.Ktx" Version="1.9.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
   </ItemGroup>
   <Target Name="GenerateFinanceAssetStatements" BeforeTargets="PrepareForBuild" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
-    <Error Condition="'$([System.String]::Copy($(FinanceEnrollmentOrigin)).StartsWith(https://))' != 'True' or '$([System.String]::Copy($(FinanceEnrollmentOrigin)).EndsWith(/))' == 'True'" Text="FinanceEnrollmentOrigin must be a safe HTTPS origin without a trailing slash." />
-    <Error Condition="'$([System.String]::Copy($(FinanceUserOrigin)).StartsWith(https://))' != 'True' or '$([System.String]::Copy($(FinanceUserOrigin)).EndsWith(/))' == 'True'" Text="FinanceUserOrigin must be a safe HTTPS origin without a trailing slash." />
+    <PropertyGroup>
+      <_FinanceOriginPattern>\Ahttps://(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?\z</_FinanceOriginPattern>
+    </PropertyGroup>
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(FinanceEnrollmentOrigin)', '$(_FinanceOriginPattern)'))" Text="FinanceEnrollmentOrigin must be a safe HTTPS origin without a trailing slash." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(FinanceUserOrigin)', '$(_FinanceOriginPattern)'))" Text="FinanceUserOrigin must be a safe HTTPS origin without a trailing slash." />
+    <Error Condition="'$(FinanceEnrollmentOrigin)' == '$(FinanceUserOrigin)'" Text="FinanceEnrollmentOrigin and FinanceUserOrigin must be distinct." />
     <PropertyGroup><FinanceAssetOrigin>$(FinanceEnrollmentOrigin)</FinanceAssetOrigin></PropertyGroup>
     <MakeDir Directories="$(IntermediateOutputPath)res/values" />
-    <WriteLinesToFile File="$(IntermediateOutputPath)res/values/asset_statements.xml" Lines="&lt;resources&gt;&lt;string name=&quot;asset_statements&quot; translatable=&quot;false&quot;&gt;[{&quot;include&quot;:&quot;$(FinanceAssetOrigin)/.well-known/assetlinks.json&quot;}]&lt;/string&gt;&lt;/resources&gt;" Overwrite="true" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)res/values/asset_statements.xml" Lines="&lt;resources&gt;&lt;string name=&quot;asset_statements&quot; translatable=&quot;false&quot;&gt;[{\&quot;include\&quot;:\&quot;$(FinanceAssetOrigin)/.well-known/assetlinks.json\&quot;}]&lt;/string&gt;&lt;/resources&gt;" Overwrite="true" />
   </Target>
   <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
     <AndroidResource Include="$(IntermediateOutputPath)res/values/asset_statements.xml" />

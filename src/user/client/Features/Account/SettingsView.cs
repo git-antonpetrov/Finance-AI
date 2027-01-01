@@ -448,26 +448,30 @@ internal sealed class SettingsView : Grid
     /// <summary>Сбрасывает временное состояние при смене вкладки.</summary>
     public void CloseBanks() => banks.ClearSensitive();
 
+    /// <summary>Показывает доступные способы повторного подтверждения.</summary>
     private void RenderChallenge()
     {
         if (workspace.Challenge == null)
             return;
         detail.Add(AccountChrome.Text("Подтверди второй фактор.", 16, "Muted"));
-        detail.Add(code);
-        var verify = AccountChrome.Action("Подтвердить действие", true);
-        verify.Clicked += async (_, _) =>
+        if (workspace.Challenge.Methods.Contains("totp"))
         {
-            try
+            detail.Add(code);
+            var verify = AccountChrome.Action("Подтвердить действие", true);
+            verify.Clicked += async (_, _) =>
             {
-                workspace.Grant = await workspace.Account.VerifyReauthAsync(workspace.Challenge.ChallengeId,
-                    new JsonObject { ["kind"] = "totp", ["code"] = code.Text }, workspace.GrantAction ?? "", default);
-                workspace.Grants.Issue(workspace.Grant);
-                workspace.Challenge = null;
-            }
-            catch (Exception ex) { workspace.Fail(ex); }
-            Render();
-        };
-        detail.Add(verify);
+                try
+                {
+                    workspace.Grant = await workspace.Account.VerifyReauthAsync(workspace.Challenge.ChallengeId,
+                        new JsonObject { ["kind"] = "totp", ["code"] = code.Text }, workspace.GrantAction ?? "", default);
+                    workspace.Grants.Issue(workspace.Grant);
+                    workspace.Challenge = null;
+                }
+                catch (Exception ex) { workspace.Fail(ex); }
+                Render();
+            };
+            detail.Add(verify);
+        }
         if (workspace.Challenge.Methods.Contains("passkey") && workspace.Challenge.Options is { } options)
         {
             var passkey = AccountChrome.Action("Подтвердить ключом доступа");
