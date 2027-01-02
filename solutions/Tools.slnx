@@ -120,6 +120,9 @@
     <File Path="../.agents/skills/deslop-ui/LICENSE" />
     <File Path="../.agents/skills/deslop-ui/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Docker Hygiene/">
+    <File Path="../.agents/skills/docker-hygiene/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Documentation Sync/">
     <File Path="../.agents/skills/docs-sync/SKILL.md" />
   </Folder>

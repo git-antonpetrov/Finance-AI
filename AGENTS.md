@@ -70,6 +70,7 @@ Before working in the corresponding area, open the listed file. If the environme
 | Secret settings, git, logs, certificates, test data | [secrets](.agents/skills/secrets/SKILL.md) |
 | VPS scripts, the release workflow, and its documentation | [deploy](.agents/skills/deploy/SKILL.md) |
 | Running Docker Compose on a developer machine | [local-run](.agents/skills/local-run/SKILL.md) |
+| During and after large tasks or local Docker tests and smoke runs, or when host disk space is low | [docker-hygiene](.agents/skills/docker-hygiene/SKILL.md) |
 | A new import of a third-party Python library, dependency lists, service images, and host dependencies | [dependencies](.agents/skills/dependencies/SKILL.md) |
 | Writing, structure, and style of files in `docs/` and `README.md` | [documentation](.agents/skills/documentation/SKILL.md) |
 | Changing a contract, operations, or agent instructions | [docs-sync](.agents/skills/docs-sync/SKILL.md) |

@@ -25,6 +25,7 @@ All providers use the same [project skills](../../.agents/skills). Open the link
 | Architect | [software-architect](../../.agents/skills/software-architect/SKILL.md) | File map with service boundaries, owners and tests |
 | Plan reviewer | [plan-review](../../.agents/skills/plan-review/SKILL.md) | Independent verdict for the submitted revision |
 | All roles | [task-handoff](../../.agents/skills/task-handoff/SKILL.md) | Verified checkpoint and single-owner transfer |
+| All roles | [docker-hygiene](../../.agents/skills/docker-hygiene/SKILL.md) | Workers remove disposable test resources. The manager or dev-lead checks disk space and coordinates cleanup. |
 
 Use the [project register](../../.agents/skills/project-management/SKILL.md) for task state. A handoff can carry pending updates between sessions. Scheduled resumes require a running scheduler.
 
