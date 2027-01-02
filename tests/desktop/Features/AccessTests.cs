@@ -229,7 +229,7 @@ public sealed class AccessTests
                 finally { handler.Resume.TrySetResult(); }
                 await installing;
                 Assert.True(shell.FindControl<Button>("Language")!.IsEnabled);
-                Assert.False(string.IsNullOrEmpty(shell.FindControl<TextBlock>("StatusText")!.Text));
+                Assert.False(string.IsNullOrEmpty(shell.FindControl<TextBlock>("ToastText")!.Text));
                 await AvaloniaHeadlessFixture.WaitIdleAsync(shell);
                 Assert.True(handler.CertificateInstalled);
                 Assert.Empty(shell.OwnedWindows);
@@ -1615,12 +1615,13 @@ public sealed class AccessTests
             try
             {
                 shell.Show();
-                var toastText = shell.FindControl<TextBlock>("StatusText")!;
-                var statusStrip = shell.FindControl<Border>("StatusStrip")!;
+                var toastText = shell.FindControl<TextBlock>("ToastText")!;
+                var toastBanner = shell.FindControl<Border>("ToastBanner")!;
                 Assert.DoesNotContain("Загрузка", toastText.Text ?? "");
                 Assert.DoesNotContain("Loading", toastText.Text ?? "");
                 Assert.True(string.IsNullOrEmpty(toastText.Text));
-                Assert.Equal(96, statusStrip.Height);
+                Assert.Equal(0, toastBanner.Opacity);
+                Assert.False(toastBanner.IsVisible);
                 await AvaloniaHeadlessFixture.WaitIdleAsync(shell);
                 Assert.Empty(shell.GetVisualDescendants().OfType<ProgressBar>());
 
@@ -1632,30 +1633,30 @@ public sealed class AccessTests
             finally { shell.Close(); }
         }));
 
-    /// <summary>Проверяет закреплённую полосу состояния: высота 96, живой текст, отсутствие плавающего слоя и стабильная позиция страницы.</summary>
+    /// <summary>Проверяет верхний плавающий тост: без сдвига страницы, сброс таймера и автоскрытие.</summary>
     [Fact]
-    public Task DockedStatusStripKeepsReservedHeightWithoutOverlayOrLayoutShift() => AvaloniaHeadlessFixture.WithIsolatedProfileAsync(() =>
+    public Task GlobalToastAppearsAtWindowTopWithoutLayoutShiftResetsTimerAndAutoHides() => AvaloniaHeadlessFixture.WithIsolatedProfileAsync(() =>
         AvaloniaHeadlessFixture.RunAsync(async () =>
         {
             using var handler = new ShellHandler { Authenticated = false, Configured = true };
             var shell = new Shell(new LocalApi(12456, "test-secret", () => true, handler));
             try
             {
+                Assert.Equal(TimeSpan.FromMilliseconds(2500), shell.ToastDuration);
+                shell.ToastDuration = TimeSpan.FromMilliseconds(150);
+                shell.ToastFadeDuration = TimeSpan.FromMilliseconds(35);
                 shell.Show();
                 await AvaloniaHeadlessFixture.WaitIdleAsync(shell);
                 shell.UpdateLayout();
 
-                var statusStrip = shell.FindControl<Border>("StatusStrip")!;
-                var statusText = shell.FindControl<TextBlock>("StatusText")!;
-                var dismiss = shell.FindControl<Button>("DismissStatus")!;
+                var toastBanner = shell.FindControl<Border>("ToastBanner")!;
+                var toastText = shell.FindControl<TextBlock>("ToastText")!;
                 var page = shell.FindControl<ContentControl>("Page")!;
-                Assert.Null(shell.FindControl<Border>("ToastBanner"));
-                Assert.Equal(96, statusStrip.Height);
-                Assert.Equal(96, statusStrip.Bounds.Height, 1);
-                Assert.Equal(0, statusStrip.ZIndex);
-                Assert.Equal(Avalonia.Automation.AutomationLiveSetting.Polite,
-                    Avalonia.Automation.AutomationProperties.GetLiveSetting(statusText));
-                Assert.False(dismiss.IsVisible);
+                Assert.Null(shell.FindControl<Border>("StatusStrip"));
+                Assert.False(toastBanner.IsVisible);
+                Assert.Equal(0, toastBanner.Opacity);
+                Assert.False(toastBanner.IsHitTestVisible);
+                Assert.Equal(30, toastBanner.ZIndex);
                 double pageY = page.TranslatePoint(new Point(0, 0), shell)!.Value.Y;
 
                 var signIn = Assert.IsType<SignInView>(page.Content);
@@ -1663,27 +1664,28 @@ public sealed class AccessTests
                 var loginCard = signIn.FindControl<Border>("LoginCard")!;
                 Assert.Null(signIn.FindControl<Border>("SignInError"));
                 double loginY = loginCard.TranslatePoint(new Point(0, 0), shell)!.Value.Y;
-                Assert.Equal(signInModel.Text.Login, signIn.FindControl<Button>("SignIn")!.Content);
 
                 signInModel.Message = "Ошибка входа";
+                await AvaloniaHeadlessFixture.WaitOpacityAsync(toastBanner, 1);
                 shell.UpdateLayout();
-                Assert.Equal("Ошибка входа", statusText.Text);
-                Assert.Contains("error", statusStrip.Classes);
-                Assert.True(dismiss.IsVisible);
-                Assert.Equal(96, statusStrip.Bounds.Height, 1);
+                Assert.Equal("Ошибка входа", toastText.Text);
+                Assert.True(toastBanner.IsVisible);
+                Assert.Equal(1, toastBanner.Opacity, 2);
+                Assert.True(toastBanner.IsHitTestVisible);
+                Assert.Contains("error", toastBanner.Classes);
                 Assert.Equal(pageY, page.TranslatePoint(new Point(0, 0), shell)!.Value.Y, 1);
                 Assert.Equal(loginY, loginCard.TranslatePoint(new Point(0, 0), shell)!.Value.Y, 1);
 
+                await Task.Delay(80);
                 signInModel.Message = "Повторная ошибка";
-                shell.UpdateLayout();
-                Assert.Equal("Повторная ошибка", statusText.Text);
-                Assert.Equal("Повторная ошибка", signInModel.Message);
+                await AvaloniaHeadlessFixture.WaitOpacityAsync(toastBanner, 1);
+                Assert.Equal("Повторная ошибка", toastText.Text);
+                Assert.Equal(1, toastBanner.Opacity, 2);
 
-                dismiss.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                shell.UpdateLayout();
-                Assert.True(string.IsNullOrEmpty(statusText.Text));
-                Assert.False(dismiss.IsVisible);
-                Assert.Equal(96, statusStrip.Bounds.Height, 1);
+                await AvaloniaHeadlessFixture.WaitOpacityAsync(toastBanner, 0);
+                Assert.Equal(0, toastBanner.Opacity, 2);
+                Assert.False(toastBanner.IsHitTestVisible);
+                await WaitToastHiddenAsync(toastBanner);
                 Assert.Equal("Повторная ошибка", signInModel.Message);
 
                 shell.Navigate(Route.Enrollment);
@@ -1696,19 +1698,40 @@ public sealed class AccessTests
                 double enrollmentY = enrollmentCard.TranslatePoint(new Point(0, 0), shell)!.Value.Y;
 
                 enrollmentModel.Message = "Ошибка сертификата";
+                await AvaloniaHeadlessFixture.WaitOpacityAsync(toastBanner, 1);
                 shell.UpdateLayout();
-                Assert.Equal("Ошибка сертификата", statusText.Text);
+                Assert.Equal("Ошибка сертификата", toastText.Text);
+                Assert.Equal(1, toastBanner.Opacity, 2);
                 Assert.Equal(enrollmentY, enrollmentCard.TranslatePoint(new Point(0, 0), shell)!.Value.Y, 1);
-                Assert.Equal(96, statusStrip.Bounds.Height, 1);
 
+                await AvaloniaHeadlessFixture.WaitOpacityAsync(toastBanner, 0);
+                Assert.Equal(0, toastBanner.Opacity, 2);
+                Assert.False(toastBanner.IsHitTestVisible);
+                await WaitToastHiddenAsync(toastBanner);
+
+                shell.ToastFadeDuration = TimeSpan.FromMilliseconds(120);
                 shell.ShowToast("Отменяемая ошибка", isError: true);
                 shell.Navigate(Route.Login);
                 await AvaloniaHeadlessFixture.WaitIdleAsync(shell);
-                Assert.True(string.IsNullOrEmpty(statusText.Text));
-                Assert.Equal(96, statusStrip.Height);
+                await AvaloniaHeadlessFixture.WaitOpacityAsync(toastBanner, 0);
+                Assert.Equal(0, toastBanner.Opacity, 2);
+                Assert.False(toastBanner.IsHitTestVisible);
+                await WaitToastHiddenAsync(toastBanner);
             }
             finally { shell.Close(); }
         }));
+
+    /// <summary>Ожидает скрытия тоста после завершения fade-out.</summary>
+    private static async Task WaitToastHiddenAsync(Border toastBanner, int timeoutMs = 2_000)
+    {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        while (toastBanner.IsVisible)
+        {
+            if (stopwatch.ElapsedMilliseconds > timeoutMs)
+                throw new TimeoutException($"Тост остался видимым за {timeoutMs} мс.");
+            await Task.Delay(5);
+        }
+    }
 
     /// <summary>Проверяет размещение кнопок и чекбокса в блоке HasPending в один ряд без переноса на RU и EN.</summary>
     [Theory]

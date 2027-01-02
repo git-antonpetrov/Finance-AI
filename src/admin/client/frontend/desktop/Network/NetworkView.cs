@@ -16,8 +16,7 @@ internal sealed partial class NetworkView : UserControl
 {
     private NetworkLayout? layout;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(30) };
-    private const double SelectionStripHeight = 72;
-    private double MapTop => Toolbar.Bounds.Height + SelectionStripHeight + 12;
+    private double MapTop => Toolbar.Bounds.Height + 12;
     private bool Filtered => ObservedOnly.IsChecked == true;
     private bool english;
     private DesktopText Labels => DesktopText.For(english);
@@ -62,7 +61,6 @@ internal sealed partial class NetworkView : UserControl
         Unloaded += (_, _) => timer.Stop();
         Toolbar.SizeChanged += (_, _) => { if (autoFit) Fit(); };
         SetLanguage(false);
-        Select(null);
         ActualThemeVariantChanged += (_, _) => InvalidateVisual();
         SizeChanged += (_, _) => { if (autoFit) Fit(); };
     }
@@ -81,8 +79,6 @@ internal sealed partial class NetworkView : UserControl
         ToolTip.SetTip(ActualSize, T("Исходный масштаб", "Actual size"));
         ToolTip.SetTip(FitMap, Labels.MapHelp);
         AutomationProperties.SetName(this, Labels.MapName);
-        SelectionHint.Text = Labels.MapSelectionHint;
-        SelectionStrip.Height = SelectionStripHeight;
         UpdateLegend();
         SetHover(null);
         InvalidateVisual();
@@ -261,8 +257,7 @@ internal sealed partial class NetworkView : UserControl
     {
         selected = target;
         Selection.Text = Describe(target);
-        SelectionHint.IsVisible = target == null;
-        SelectionStrip.Height = SelectionStripHeight;
+        SelectionPanel.IsVisible = target != null;
         InvalidateVisual();
     }
 
