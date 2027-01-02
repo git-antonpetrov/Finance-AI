@@ -82,7 +82,9 @@ def verify_signed_request(request: Request, body: bytes) -> tuple[str, bytes]:
     if not hmac.compare_digest(fingerprint, cert_info["fingerprint"].lower()) or (
         certificate.serial_number not in parse_serial_number(cert_info["serial"])
     ):
-        raise HTTPException(status_code=403, detail="Сертификат клиента поиска недействителен", headers=NO_STORE_HEADERS)
+        raise HTTPException(
+            status_code=403, detail="Сертификат клиента поиска недействителен", headers=NO_STORE_HEADERS,
+        )
     validate_x509_certificate_chain(certificate, redis_conn=request.app.state.redis)
     canonical = request_payload(request.method, request.url.path, timestamp, nonce, body)
     if not verify_digital_signature(certificate, signature, canonical):

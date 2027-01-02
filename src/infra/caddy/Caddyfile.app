@@ -154,6 +154,7 @@ import mobile-{$USER_API_ENABLED:false}
     }
     @user_api path /user/v1/*
     @unsafe_user_path expression `!{http.request.orig_uri}.matches('^/user/v1/[a-zA-Z0-9_/-]+$') || {http.request.orig_uri}.contains('//')`
+    @live_banks path /user/v1/banks/live /user/v1/banks/live/*
     @user_api_disabled expression "{$USER_API_ENABLED:false}" != "true"
     @user_client header_regexp X-Edge-Client-Subject "(^|,)OU=user_device(,|$)"
     @non_user_client not header_regexp X-Edge-Client-Subject "(^|,)OU=user_device(,|$)"
@@ -183,6 +184,7 @@ import mobile-{$USER_API_ENABLED:false}
         # Вложенный route сохраняет порядок: выключенный API отвечает 404 любому сертификату.
         handle @user_api {
             route {
+                respond @live_banks "Not Found" 404
                 respond @user_api_disabled "Not Found" 404
                 abort @non_user_client
                 abort @unsafe_user_path

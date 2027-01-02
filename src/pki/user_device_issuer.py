@@ -301,7 +301,8 @@ class UserDeviceIssuer:
         _validate_attempt(request["attempt_id"])
         if not isinstance(request["csr_sha256"], str) or not SHA256_RE.fullmatch(request["csr_sha256"]):
             raise IssuanceError("invalid_csr")
-        if not self.database_path.exists() and not self.ca_cert_path.exists() and not (self.public_dir / "ca.crt").exists():
+        if (not self.database_path.exists() and not self.ca_cert_path.exists()
+                and not (self.public_dir / "ca.crt").exists()):
             raise IssuanceError("not_found")
         with closing(self._journal()) as db:
             row = db.execute(

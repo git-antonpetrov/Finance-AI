@@ -22,3 +22,5 @@
 !src/connectors/drivers.py
 !src/connectors/probe.py
 !src/connectors/requirements.txt
+!src/common/wire/provider_control.py
+!src/connectors/mcp/token_store.py

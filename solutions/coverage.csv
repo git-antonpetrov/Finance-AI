@@ -32,6 +32,7 @@ Tools,scripts,PUT,pyproj
 Solutions,scripts/check_solutions.py,UT,pyproj
 Tests,tests,CSDRKPUTM,pyproj
 Containers,docker-compose.yml,CSDRKPUTM,items
+Containers,docker-compose.live.yml,CSDRKPUTM,items
 Automation,.github,PUT,items
 Admin.Package,src/admin/__init__.py,CSDUT,pyproj
 Documentation,docs,CSDRKPUTM,items

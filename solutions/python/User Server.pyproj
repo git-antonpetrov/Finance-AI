@@ -70,11 +70,20 @@
     <Compile Include="..\..\src\user\server\issuer.py">
       <Link>issuer.py</Link>
     </Compile>
+    <Compile Include="..\..\src\user\server\live_settings.py">
+      <Link>live_settings.py</Link>
+    </Compile>
     <Compile Include="..\..\src\user\server\mobile.py">
       <Link>mobile.py</Link>
     </Compile>
     <Compile Include="..\..\src\user\server\operator.py">
       <Link>operator.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\provider_control.py">
+      <Link>provider_control.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\provider_lifecycle.py">
+      <Link>provider_lifecycle.py</Link>
     </Compile>
     <Compile Include="..\..\src\user\server\recovery.py">
       <Link>recovery.py</Link>

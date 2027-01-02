@@ -71,7 +71,9 @@ async def lifespan(_app: FastAPI):
         if not resolve_proxy_secret("PROXY_RAG_SECRET"):
             raise RuntimeError("STRICT_SECURITY: PROXY_RAG_SECRET must be set")
         if redis_blacklist is None:
-            raise RuntimeError("STRICT_SECURITY: Redis is required for RAG certificate revocation and replay protection")
+            raise RuntimeError(
+                "STRICT_SECURITY: Redis is required for RAG certificate revocation and replay protection"
+            )
 
     listener_task = None
     if redis_blacklist is not None:

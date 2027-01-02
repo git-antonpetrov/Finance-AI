@@ -5,7 +5,6 @@ from hashlib import sha256
 from importlib import import_module
 from io import BytesIO
 import json
-from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 

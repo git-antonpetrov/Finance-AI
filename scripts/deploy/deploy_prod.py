@@ -17,6 +17,8 @@ import time
 from base64 import b64decode
 from pathlib import Path
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -32,6 +34,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from setup_env import setup_vps, upsert_env_value  # noqa: E402
+
+from src.connectors.browser.banks import ORIGINS  # noqa: E402
 
 CONTAINER_UID = 10001
 CONTAINER_GID = 10001
@@ -463,14 +467,14 @@ ONE_SHOTS = {"root-ca", "document-storage-init"}
 PUBLIC_KEYS = ("AGENT_RUNTIME_ISSUER_KEY", "AGENT_RUNTIME_PROOF_KEY", "AGENT_RUNTIME_CONNECTOR_KEY")
 
 
-def release_profiles(env_path: Path) -> list[str]:
+def _release_settings(env_path: Path) -> dict[str, str]:
     """Выбирает профили только по явным настройкам проекта и отклоняет противоречия."""
     settings: dict[str, str] = {}
     if env_path.exists():
         for line in env_path.read_text(encoding="utf-8").splitlines():
             key, sep, value = line.strip().partition("=")
             key = key.strip().removeprefix("export ").strip()
-            if key not in {"COMPOSE_PROFILES", "USER_API_ENABLED"}:
+            if key not in {"COMPOSE_PROFILES", "USER_API_ENABLED", "USER_LIVE_PROVIDERS"}:
                 continue
             if not sep or key in settings or line.strip().startswith("export "):
                 sys.exit(f"Некорректная или повторная настройка {key} в .env")
@@ -478,6 +482,14 @@ def release_profiles(env_path: Path) -> list[str]:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
                 value = value[1:-1]
             settings[key] = value
+    if settings.get("USER_LIVE_PROVIDERS", "false") not in {"true", "false"}:
+        sys.exit("Проверьте USER_LIVE_PROVIDERS")
+    return settings
+
+
+def release_profiles(env_path: Path) -> list[str]:
+    """Отклоняет неполный набор профилей до подготовки секретов."""
+    settings = _release_settings(env_path)
     enabled = settings.get("USER_API_ENABLED", "false")
     raw = settings.get("COMPOSE_PROFILES", "")
     profiles = {item.strip() for item in raw.split(",")} if raw else set()
@@ -485,6 +497,8 @@ def release_profiles(env_path: Path) -> list[str]:
         sys.exit("Недопустимый профиль в COMPOSE_PROFILES")
     if profiles & PROVIDERS and "connectors" not in profiles:
         sys.exit("Профиль поставщика требует connectors")
+    if settings.get("USER_LIVE_PROVIDERS") == "true" and not LIVE_PROFILES <= profiles:
+        sys.exit("USER_LIVE_PROVIDERS требует все профили поставщиков и user")
     if enabled == "true":
         profiles.add("user")
     elif enabled != "false" or "user" in profiles:
@@ -536,7 +550,152 @@ def check_operator_keys(config: dict) -> None:
         sys.exit("Проверьте доступ к томам user_server_keys и user_state, права и пары ключей оператора.")
 
 
-def release_services(config: dict, profiles: list[str]) -> list[str]:
+LIVE_PROFILES = {"user", "connectors", "tinvest", "tbank", "sber", "alfa", "vtb"}
+LIVE_ONLY = {"provider-publisher", "tinvest-token-writer"}
+
+
+def _private_path(path: Path, *, directory: bool) -> None:
+    """Проверяет владельца, тип и права без перехода по ссылкам."""
+    info = path.lstat()
+    valid = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if (not valid or path.resolve(strict=True) != path or info.st_uid != CONTAINER_UID
+            or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600)):
+        raise ValueError("Небезопасный путь поставщика")
+
+
+def _live_keys(root: Path, public: str, ca_file: str) -> None:
+    """Проверяет приватные каталоги, ключи профилей и пару издателя до запуска Compose."""
+    directories = ["publisher", "publisher/state", "connectors/browser", "connectors/mcp",
+                   "tinvest/tokens", "tinvest/ca"]
+    for provider in ORIGINS:
+        directories.extend([f"banks/{provider}/profiles", f"banks/{provider}/keys"])
+    for directory in directories:
+        path = root / directory
+        _private_path(path, directory=True)
+        for child in path.iterdir():
+            if child != root / "publisher/state":
+                _private_path(child, directory=False)
+    if ca_file:
+        relative = Path(ca_file).relative_to("/app/ca")
+        if len(relative.parts) != 1 or ".." in relative.parts:
+            raise ValueError("Недопустимый путь CA")
+        _private_path(root / "tinvest/ca" / relative, directory=False)
+    profiles = set()
+    for provider in ORIGINS:
+        key = root / "banks" / provider / "keys/profile.key"
+        if key.stat().st_size != 32:
+            raise ValueError("Неверная длина ключа профиля")
+        raw = key.read_bytes()
+        if len(set(raw)) < 2 or raw in profiles:
+            raise ValueError("Недопустимый ключ профиля")
+        profiles.add(raw)
+    publisher = root / "publisher"
+    if {p.name for p in publisher.iterdir()} - {"state", "key.pem", "passphrase"}:
+        raise ValueError("Посторонний файл в каталоге издателя")
+    secret = publisher / "passphrase"
+    password = secret.read_bytes().removesuffix(b"\n") if secret.exists() else None
+    signer = load_pem_private_key((publisher / "key.pem").read_bytes(), password)
+    expected = b64decode(public, validate=True)
+    if not isinstance(signer, Ed25519PrivateKey) or signer.public_key().public_bytes_raw() != expected:
+        raise ValueError("Несовпадение ключа издателя")
+
+
+def _live_services(services: dict, profiles: list[str], source: Path, project: Path) -> None:
+    """Сверяет эффективную модель, включая обязательные сокеты и права подключений."""
+    required = LIVE_ONLY | {"connector-browser", "connector-mcp", "tinvest-mcp-driver"}
+    required.update(p.replace("_", "-") + "-driver" for p in ORIGINS)
+    if not LIVE_PROFILES <= set(profiles) or not required <= services.keys():
+        raise ValueError("Неполный набор поставщиков")
+    root = source / ".secrets"
+    public = services["user-server"]["environment"]["AGENT_RUNTIME_CONNECTOR_KEY"]
+    for name in required:
+        service = services[name]
+        health = service.get("healthcheck", {})
+        if (not service.get("read_only") or service.get("ports") or health.get("disable")
+                or not health.get("test") or health["test"][0] == "NONE"):
+            raise ValueError("Нет проверки готовности или нарушена изоляция")
+        if name in LIVE_ONLY and service.get("network_mode") != "none":
+            raise ValueError("Посторонняя сеть")
+        if name != "tinvest-token-writer" and service["environment"]["AGENT_RUNTIME_CONNECTOR_KEY"] != public:
+            raise ValueError("Несогласованный ключ каталога")
+    origins = services["connector-browser"]["environment"]["CONNECTOR_BROWSER_ORIGINS"]
+    pairs = json.loads(origins, object_pairs_hook=lambda items: items)
+    if not origins.lstrip().startswith("{") or len(pairs) != len(ORIGINS) or dict(pairs) != ORIGINS:
+        raise ValueError("Неверные адреса банков")
+    publisher = services["provider-publisher"]["environment"]
+    allowed = publisher["LIVE_COMMIT_PROVIDERS"].split(",") if publisher["LIVE_COMMIT_PROVIDERS"] else []
+    if len(set(allowed)) != len(allowed) or not set(allowed) <= ORIGINS.keys():
+        raise ValueError("Неверный список банков")
+    writes = publisher["AGENT_RUNTIME_CONNECTOR_WRITES"]
+    if writes not in {"true", "false"} or writes != services["agent-runtime"]["environment"][
+        "AGENT_RUNTIME_CONNECTOR_WRITES"
+    ] or (writes == "true" and not allowed):
+        raise ValueError("Проверьте разрешение записи")
+
+    approved: set[tuple[str, str]] = set()
+
+    def mount(name: str, target: str, source: str, readonly: bool) -> None:
+        """Проверяет единственное подключение по заданному пути."""
+        item, = [m for m in services[name]["volumes"] if m["target"] == target]
+        kind = "volume" if source.startswith("live_") else "bind"
+        expected = source if kind == "volume" else str(root / source)
+        if item["type"] != kind or item["source"] != expected or item.get("read_only", False) != readonly:
+            raise ValueError("Неверное подключение")
+        approved.add((name, target))
+
+    def endpoint(name: str, variable: str, provider: str, role: str, filename: str, readonly: bool) -> None:
+        """Проверяет адрес процесса и соответствующий том."""
+        target = f"/app/live/{provider}/{role}"
+        if variable and services[name]["environment"].get(variable) != f"{target}/{filename}.sock":
+            raise ValueError("Неверный адрес сокета")
+        mount(name, target, f"live_{provider}_{role}", readonly)
+
+    for kind in ("browser", "mcp"):
+        mount(f"connector-{kind}", "/app/catalog", f"connectors/{kind}", True)
+        mount("provider-publisher", f"/app/catalog/{kind}", f"connectors/{kind}", False)
+    mount("provider-publisher", "/app/publisher", "publisher", True)
+    mount("provider-publisher", "/app/publisher/state", "publisher/state", False)
+    for name in ("provider-publisher", "user-server"):
+        mount(name, "/app/live/publisher", "live_publisher", name == "provider-publisher")
+    for provider in (*ORIGINS, "tinvest_mcp"):
+        bank = provider in ORIGINS
+        driver = provider.replace("_", "-") + "-driver"
+        role = "control" if bank else "writer"
+        endpoint("user-server", "", provider, role, "control", True)
+        endpoint("user-server", "", provider, "check", "check", False)
+        if bank:
+            endpoint(driver, "BROWSER_CONTROL_SOCKET", provider, role, "control", False)
+            endpoint(driver, "BROWSER_CHECK_SOCKET", provider, "check", "check", True)
+            mount(driver, "/app/catalog", "connectors/browser", True)
+            mount(driver, "/app/keys", f"banks/{provider}/keys", True)
+            mount(driver, "/app/profiles", f"banks/{provider}/profiles", False)
+        else:
+            writer = "tinvest-token-writer"
+            endpoint(writer, "TINVEST_CONTROL_SOCKET", provider, role, "control", False)
+            for name in (writer, driver):
+                endpoint(name, "PROVIDER_CHECK_SOCKET", provider, "check", "check", True)
+                endpoint(name, "TINVEST_PROBE_SOCKET", provider, "probe", "probe", name == writer)
+                mount(name, "/app/tokens", "tinvest/tokens", name == driver)
+            mount(driver, "/app/catalog", "connectors/mcp", True)
+            mount(driver, "/app/ca", "tinvest/ca", True)
+    private = [root / name for name in ("publisher", "banks", "tinvest", "connectors/browser", "connectors/mcp")]
+    for name, service in services.items():
+        for item in service.get("volumes", []):
+            if (name, item["target"]) in approved:
+                continue
+            origin = item.get("source", "")
+            if name in LIVE_ONLY or origin.startswith("live_") or item["target"].startswith("/app/live/"):
+                raise ValueError("Постороннее подключение закрытого канала")
+            if item["type"] == "bind":
+                path = Path(origin)
+                if any(path.is_relative_to(parent) or parent.is_relative_to(path) for parent in private):
+                    raise ValueError("Постороннее подключение приватного каталога")
+    _live_keys(project / ".secrets", public, services["tinvest-mcp-driver"]["environment"]["TINVEST_CA_FILE"])
+
+
+def release_services(
+    config: dict, profiles: list[str], live: bool = False, *, source: Path | None = None, project: Path | None = None,
+) -> list[str]:
     """Проверяет состав разрешённой модели Compose до запуска контейнеров."""
     services = set(config["services"])
     required = ONE_SHOTS | {"document-worker", "caddy-app", "caddy-rag", "agent-runtime"}
@@ -547,6 +706,18 @@ def release_services(config: dict, profiles: list[str]) -> list[str]:
     for name in ("postgres-db", "caddy-app", "user-edge"):
         if name in services and config["services"][name]["environment"]["USER_API_ENABLED"] != expected:
             sys.exit("Значение USER_API_ENABLED в Compose не соответствует профилям выпуска")
+    for name in ("user-edge", "user-server"):
+        if name in services and config["services"][name]["environment"].get("USER_LIVE_PROVIDERS", "false") != (
+            "true" if live else "false"
+        ):
+            sys.exit("Несоответствие USER_LIVE_PROVIDERS в Compose")
+    if live:
+        try:
+            _live_services(config["services"], profiles, source or PROJECT_ROOT, project or PROJECT_ROOT)
+        except (KeyError, OSError, ValueError, TypeError, UnsupportedAlgorithm):
+            sys.exit("Проверьте профили, адреса, ключи, права и подключения поставщиков")
+    elif services & LIVE_ONLY:
+        sys.exit("Неожиданные сервисы поставщиков")
     if "user" in profiles:
         check_operator_keys(config)
     return sorted(services)
@@ -808,7 +979,10 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
 
     print("\n[2/4] Секреты окружения и устаревшие хостовые ключи...")
     profiles = release_profiles(PROJECT_ROOT / ".env")
-    for key in ("COMPOSE_PROFILES", "USER_API_ENABLED", *PUBLIC_KEYS):
+    live = _release_settings(PROJECT_ROOT / ".env").get("USER_LIVE_PROVIDERS") == "true"
+    for key in ("COMPOSE_PROFILES", "USER_API_ENABLED", "USER_LIVE_PROVIDERS", "LIVE_COMMIT_PROVIDERS",
+                "USER_DEFAULT_TIER", "USER_DEFAULT_MODES", "CONNECTOR_BROWSER_ORIGINS", "TINVEST_CA_FILE",
+                "AGENT_RUNTIME_CONNECTOR_WRITES", *PUBLIC_KEYS):
         os.environ.pop(key, None)
     remove_legacy_host_certs(PROJECT_ROOT)
     sec_info = setup_vps(str(PROJECT_ROOT))
@@ -827,6 +1001,8 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
     docker_bin = "docker"
 
     compose_cmd.extend(["--env-file", str(PROJECT_ROOT / ".env"), "-f", str(PROJECT_ROOT / "docker-compose.yml")])
+    if live:
+        compose_cmd.extend(["-f", str(PROJECT_ROOT / "docker-compose.live.yml")])
     for profile in profiles:
         compose_cmd.extend(["--profile", profile])
     validation = subprocess.run(
@@ -834,7 +1010,7 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
     )
     if validation.returncode:
         sys.exit("Docker Compose не принял конфигурацию.")
-    services = release_services(json.loads(validation.stdout), profiles)
+    services = release_services(json.loads(validation.stdout), profiles, live)
     up_cmd = compose_cmd + ["up", "-d"]
     up_cmd.extend(["--no-build", "--pull", "never"] if skip_build else ["--build"])
     up_cmd.append("--remove-orphans")
@@ -846,6 +1022,18 @@ def run_deployment(skip_build: bool = False, no_docker: bool = False, timeout: i
 
     print("\n[4/4] Ожидание healthcheck и ответа Caddy /health внутри контейнера...")
     wait_ready(compose_cmd, services, timeout)
+    if live:
+        verify = (
+            "from src.user.server.live_settings import LiveSettings, Provider, get_args; "
+            "config = LiveSettings.from_env(); config.validate(); config.check_socket(config.publisher); "
+            "[config.check_socket(config.path(p, r)) for p in get_args(Provider) for r in ('control', 'check')]"
+        )
+        result = subprocess.run(
+            compose_cmd + ["exec", "-T", "user-server", "python", "-c", verify],
+            cwd=str(PROJECT_ROOT), capture_output=True, check=False,
+        )
+        if result.returncode:
+            sys.exit("Закрытые сокеты поставщиков не готовы")
     _, admin_restarted = sync_rag_client_cert_sha256(PROJECT_ROOT, docker_bin, compose_cmd)
     if admin_restarted:
         wait_ready(compose_cmd, services, timeout)

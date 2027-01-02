@@ -227,6 +227,7 @@
   </Folder>
   <Folder Name="/Configuration/Containers/">
     <File Path="docker-compose.yml" />
+    <File Path="docker-compose.live.yml" />
     <File Path=".dockerignore" />
   </Folder>
   <Folder Name="/Configuration/Development/">
@@ -378,6 +379,8 @@
     <File Path="scripts/monitoring/systemd/financial-monitoring@.timer" />
   </Folder>
   <Folder Name="/Scripts/Security/">
+    <File Path="scripts/security/Publisher.Dockerfile" />
+    <File Path="scripts/security/Publisher.Dockerfile.dockerignore" />
     <File Path="scripts/security/issue_admin_device_cert.sh" />
   </Folder>
   <Folder Name="/Scripts/Workstation/">

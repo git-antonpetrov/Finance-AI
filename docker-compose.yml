@@ -785,6 +785,9 @@ services:
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=700"]
     environment:
       USER_DB_PASSWORD: ${USER_DB_PASSWORD:-}
+      USER_DEFAULT_TIER: ${USER_DEFAULT_TIER:-Free}
+      USER_DEFAULT_MODES: ${USER_DEFAULT_MODES:-}
+      USER_LIVE_PROVIDERS: ${USER_LIVE_PROVIDERS:-false}
       USER_CA_FILE: /app/certs/ca.crt
       USER_SIGNER_SECRET: ${USER_SIGNER_SECRET:-}
       USER_SIGNER_SOCKET: /app/user-signer/signer.sock
@@ -842,6 +845,7 @@ services:
       USER_ENROLL_SOCKET: /app/user-enroll/enroll.sock
       PROXY_USER_SECRET: ${PROXY_USER_SECRET:-}
       USER_API_ENABLED: ${USER_API_ENABLED:-false}
+      USER_LIVE_PROVIDERS: ${USER_LIVE_PROVIDERS:-false}
       USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
       USER_ASSOCIATION_ASSETLINKS: ${USER_ASSOCIATION_ASSETLINKS:-}
     volumes:

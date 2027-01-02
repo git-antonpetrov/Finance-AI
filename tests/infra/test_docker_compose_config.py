@@ -1154,3 +1154,36 @@ def test_compose_preserves_compact_assetlinks_json(tmp_path: Path) -> None:
     assert server["USER_WEBAUTHN_ORIGINS"].startswith("https://enroll.finance-ai.site,android:apk-key-hash:")
     assert "USER_ASSOCIATION_ASSETLINKS" not in rendered["services"]["user-server"]["environment"]
     assert "USER_WEBAUTHN_ORIGINS" not in rendered["services"]["user-edge"]["environment"]
+
+
+def test_live_mount_matrix() -> None:
+    """Проверяет границы приватных томов и единственного писателя для каждого сокета."""
+    base = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf8"))["services"]
+    overlay = yaml.safe_load(Path("docker-compose.live.yml").read_text(encoding="utf8"))
+    services = overlay["services"]
+    assert set(services) - set(base) == {"tinvest-token-writer", "provider-publisher"}
+    assert "/app/live/" not in str(base)
+    for name in ("user-edge", "user-server"):
+        assert base[name]["environment"]["USER_LIVE_PROVIDERS"] == "${USER_LIVE_PROVIDERS:-false}"
+    for name in ("tinvest-token-writer", "provider-publisher"):
+        assert services[name]["read_only"] and services[name]["network_mode"] == "none"
+        assert services[name]["healthcheck"]["test"] and not services[name].get("ports")
+    for volume in overlay["volumes"]:
+        peers = {name: mount.endswith(":ro") for name, spec in services.items()
+                 for mount in spec.get("volumes", []) if isinstance(mount, str) and mount.startswith(volume + ":")}
+        assert list(peers.values()).count(False) == 1
+        if volume == "live_tinvest_mcp_probe":
+            assert peers == {"tinvest-mcp-driver": False, "tinvest-token-writer": True}
+        elif volume == "live_tinvest_mcp_check":
+            assert peers == {"user-server": False, "tinvest-token-writer": True, "tinvest-mcp-driver": True}
+        else:
+            assert len(peers) == 2 and "user-server" in peers
+    binds = {(name, m["target"]): m.get("read_only", False) for name, spec in services.items()
+             for m in spec.get("volumes", []) if isinstance(m, dict)}
+    assert binds == {
+        ("tinvest-token-writer", "/app/tokens"): False,
+        ("provider-publisher", "/app/publisher"): True,
+        ("provider-publisher", "/app/publisher/state"): False,
+        ("provider-publisher", "/app/catalog/browser"): False,
+        ("provider-publisher", "/app/catalog/mcp"): False,
+    }

@@ -46,6 +46,9 @@
     <Compile Include="..\..\src\connectors\browser\interaction.py">
       <Link>Browser\interaction.py</Link>
     </Compile>
+    <Compile Include="..\..\src\connectors\browser\owner_login.py">
+      <Link>Browser\owner_login.py</Link>
+    </Compile>
     <Compile Include="..\..\src\connectors\browser\profiles.py">
       <Link>Browser\profiles.py</Link>
     </Compile>
@@ -63,6 +66,9 @@
     </Compile>
     <Compile Include="..\..\src\connectors\mcp\tinvest_driver.py">
       <Link>MCP\tinvest_driver.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\connectors\mcp\token_store.py">
+      <Link>MCP\token_store.py</Link>
     </Compile>
     <Compile Include="..\..\src\connectors\probe.py">
       <Link>probe.py</Link>

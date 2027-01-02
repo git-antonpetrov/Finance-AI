@@ -211,6 +211,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_knowledge_limits.py">
       <Link>Agent Runtime\test_knowledge_limits.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_live_provider_loop.py">
+      <Link>Agent Runtime\test_live_provider_loop.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_m1_end_to_end.py">
       <Link>Agent Runtime\test_m1_end_to_end.py</Link>
     </Compile>
@@ -276,6 +279,15 @@
     </Compile>
     <Compile Include="..\..\tests\connectors\test_llm_json.py">
       <Link>Connectors\test_llm_json.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_owner_login.py">
+      <Link>Connectors\test_owner_login.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_provider_control.py">
+      <Link>Connectors\test_provider_control.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_provider_publisher.py">
+      <Link>Connectors\test_provider_publisher.py</Link>
     </Compile>
     <Compile Include="..\..\tests\connectors\test_sandbox_driver.py">
       <Link>Connectors\test_sandbox_driver.py</Link>
@@ -616,6 +628,9 @@
     <Compile Include="..\..\tests\smoke\smoke_installed_processor.py">
       <Link>Smoke\smoke_installed_processor.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\smoke\smoke_live_providers.py">
+      <Link>Smoke\smoke_live_providers.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\smoke\smoke_ocr.py">
       <Link>Smoke\smoke_ocr.py</Link>
     </Compile>
@@ -667,8 +682,14 @@
     <Compile Include="..\..\tests\user_server\test_postgres.py">
       <Link>User Server\test_postgres.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\user_server\test_provider_lifecycle.py">
+      <Link>User Server\test_provider_lifecycle.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\user_server\test_recovery.py">
       <Link>User Server\test_recovery.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_registration_defaults.py">
+      <Link>User Server\test_registration_defaults.py</Link>
     </Compile>
     <Compile Include="..\..\tests\user_server\test_runtime_client.py">
       <Link>User Server\test_runtime_client.py</Link>

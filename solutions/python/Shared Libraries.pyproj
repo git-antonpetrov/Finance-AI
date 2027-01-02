@@ -70,6 +70,9 @@
     <Compile Include="..\..\src\common\wire\connector.py">
       <Link>Wire\connector.py</Link>
     </Compile>
+    <Compile Include="..\..\src\common\wire\provider_control.py">
+      <Link>Wire\provider_control.py</Link>
+    </Compile>
     <Compile Include="..\..\src\common\wire\rag.py">
       <Link>Wire\rag.py</Link>
     </Compile>

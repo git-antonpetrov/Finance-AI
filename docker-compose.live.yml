@@ -1,0 +1,180 @@
+# Подключается только вместе со всеми профилями поставщиков.
+x-private: &private
+  user: "10001:10001"
+  read_only: true
+  network_mode: none
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  mem_limit: 256m
+  pids_limit: 48
+
+x-catalog-health: &catalog-health
+  test:
+    - CMD
+    - python
+    - -c
+    - |
+      import httpx
+      from pathlib import Path
+      from src.connectors.probe import main
+      main()
+      with httpx.Client(transport=httpx.HTTPTransport(uds='/app/run/connector.sock'), timeout=3) as client:
+          response = client.get('http://localhost/v1/list_tools').raise_for_status()
+          if response.content != Path('/app/catalog/catalog.json').read_bytes():
+              raise SystemExit(1)
+  interval: 15s
+  timeout: 8s
+  retries: 4
+
+services:
+  connector-browser:
+    healthcheck: *catalog-health
+  connector-mcp:
+    healthcheck: *catalog-health
+
+  user-server:
+    volumes:
+      - live_tbank_web_check:/app/live/tbank_web/check
+      - live_tbank_web_control:/app/live/tbank_web/control:ro
+      - live_sber_web_check:/app/live/sber_web/check
+      - live_sber_web_control:/app/live/sber_web/control:ro
+      - live_alfa_web_check:/app/live/alfa_web/check
+      - live_alfa_web_control:/app/live/alfa_web/control:ro
+      - live_vtb_web_check:/app/live/vtb_web/check
+      - live_vtb_web_control:/app/live/vtb_web/control:ro
+      - live_tinvest_mcp_check:/app/live/tinvest_mcp/check
+      - live_tinvest_mcp_writer:/app/live/tinvest_mcp/writer:ro
+      - live_publisher:/app/live/publisher
+
+  tbank-web-driver:
+    environment:
+      BROWSER_CONTROL_SOCKET: /app/live/tbank_web/control/control.sock
+      BROWSER_CHECK_SOCKET: /app/live/tbank_web/check/check.sock
+    volumes:
+      - live_tbank_web_control:/app/live/tbank_web/control
+      - live_tbank_web_check:/app/live/tbank_web/check:ro
+
+  sber-web-driver:
+    environment:
+      BROWSER_CONTROL_SOCKET: /app/live/sber_web/control/control.sock
+      BROWSER_CHECK_SOCKET: /app/live/sber_web/check/check.sock
+    volumes:
+      - live_sber_web_control:/app/live/sber_web/control
+      - live_sber_web_check:/app/live/sber_web/check:ro
+
+  alfa-web-driver:
+    environment:
+      BROWSER_CONTROL_SOCKET: /app/live/alfa_web/control/control.sock
+      BROWSER_CHECK_SOCKET: /app/live/alfa_web/check/check.sock
+    volumes:
+      - live_alfa_web_control:/app/live/alfa_web/control
+      - live_alfa_web_check:/app/live/alfa_web/check:ro
+
+  vtb-web-driver:
+    environment:
+      BROWSER_CONTROL_SOCKET: /app/live/vtb_web/control/control.sock
+      BROWSER_CHECK_SOCKET: /app/live/vtb_web/check/check.sock
+    volumes:
+      - live_vtb_web_control:/app/live/vtb_web/control
+      - live_vtb_web_check:/app/live/vtb_web/check:ro
+
+  tinvest-mcp-driver:
+    environment:
+      PROVIDER_CHECK_SOCKET: /app/live/tinvest_mcp/check/check.sock
+      TINVEST_PROBE_SOCKET: /app/live/tinvest_mcp/probe/probe.sock
+    volumes:
+      - live_tinvest_mcp_probe:/app/live/tinvest_mcp/probe
+      - live_tinvest_mcp_check:/app/live/tinvest_mcp/check:ro
+
+  tinvest-token-writer:
+    <<: *private
+    build:
+      context: .
+      dockerfile: src/connectors/Dockerfile
+    command: ["python", "-m", "src.connectors.mcp.token_store"]
+    environment:
+      TINVEST_TOKEN_DIR: /app/tokens
+      PROVIDER_CHECK_SOCKET: /app/live/tinvest_mcp/check/check.sock
+      TINVEST_PROBE_SOCKET: /app/live/tinvest_mcp/probe/probe.sock
+      TINVEST_CONTROL_SOCKET: /app/live/tinvest_mcp/writer/control.sock
+    volumes:
+      - live_tinvest_mcp_writer:/app/live/tinvest_mcp/writer
+      - live_tinvest_mcp_probe:/app/live/tinvest_mcp/probe:ro
+      - live_tinvest_mcp_check:/app/live/tinvest_mcp/check:ro
+      - type: bind
+        source: ./.secrets/tinvest/tokens
+        target: /app/tokens
+        bind: {create_host_path: false}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, stat
+          for name in ('PROVIDER_CHECK_SOCKET', 'TINVEST_PROBE_SOCKET', 'TINVEST_CONTROL_SOCKET'):
+              info = os.lstat(os.environ[name])
+              if info.st_uid != 10001 or info.st_mode != stat.S_IFSOCK | 0o600:
+                  raise SystemExit(1)
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  provider-publisher:
+    <<: *private
+    build:
+      context: .
+      dockerfile: scripts/security/Publisher.Dockerfile
+    environment:
+      AGENT_RUNTIME_CONNECTOR_KEY: ${AGENT_RUNTIME_CONNECTOR_KEY:?Missing connector public key}
+      AGENT_RUNTIME_CONNECTOR_WRITES: ${AGENT_RUNTIME_CONNECTOR_WRITES:-false}
+      LIVE_COMMIT_PROVIDERS: ${LIVE_COMMIT_PROVIDERS:-}
+    volumes:
+      - live_publisher:/app/live/publisher:ro
+      - type: bind
+        source: ./.secrets/publisher
+        target: /app/publisher
+        bind: {create_host_path: false}
+        read_only: true
+      - type: bind
+        source: ./.secrets/publisher/state
+        target: /app/publisher/state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./.secrets/connectors/browser
+        target: /app/catalog/browser
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./.secrets/connectors/mcp
+        target: /app/catalog/mcp
+        bind: {create_host_path: false}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from scripts.security.provider_publisher import load_config, exchange, _request, verify_catalog
+          config = load_config()
+          for kind, directory in config['directories'].items():
+              if not exchange(config['sock'], _request('desired', kind, {})).ok:
+                  raise SystemExit(1)
+              verify_catalog((directory / 'catalog.json').read_bytes(), kind, config['public_key'])
+      interval: 15s
+      timeout: 10s
+      retries: 4
+
+volumes:
+  live_tbank_web_check: {}
+  live_tbank_web_control: {}
+  live_sber_web_check: {}
+  live_sber_web_control: {}
+  live_alfa_web_check: {}
+  live_alfa_web_control: {}
+  live_vtb_web_check: {}
+  live_vtb_web_control: {}
+  live_tinvest_mcp_check: {}
+  live_tinvest_mcp_writer: {}
+  live_publisher: {}
+  live_tinvest_mcp_probe: {}

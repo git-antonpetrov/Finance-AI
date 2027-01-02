@@ -364,6 +364,13 @@ jobs:
           dotnet workload --info
       - name: Build Android Release
         run: dotnet build src/user/client/FinanceAI.csproj -c Release -f net11.0-android
+      - name: Publish FinanceAI android-unsigned
+        run: dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-android -p:AndroidPackageFormats=apk -o artifacts/android-unsigned
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FinanceAI-android-unsigned
+          path: artifacts/android-unsigned/*.apk
+          if-no-files-found: error
 
   build-user-client-windows:
     name: Windows user client
@@ -398,6 +405,13 @@ jobs:
           dotnet workload --info
       - name: Build Windows Release
         run: dotnet build src/user/client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+      - name: Publish FinanceAI windows
+        run: dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0 -p:WindowsPackageType=None -o artifacts/windows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FinanceAI-windows
+          path: artifacts/windows/**/*
+          if-no-files-found: error
 
   build-user-client-ios:
     name: iOS user client simulator

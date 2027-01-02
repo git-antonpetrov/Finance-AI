@@ -196,6 +196,7 @@ ROOT_FILES = {
     "pyrightconfig.json": "Configuration/Code Quality",
     "pytest.ini": "Configuration/Testing",
     "docker-compose.yml": "Configuration/Containers",
+    "docker-compose.live.yml": "Configuration/Containers",
     ".dockerignore": "Configuration/Containers",
 }
 
