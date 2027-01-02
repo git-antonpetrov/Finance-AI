@@ -9,8 +9,11 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import stat
+import threading
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 import httpx
@@ -18,6 +21,9 @@ import httpx
 from src.common.wire.connector import (
     MAX_WIRE_BYTES, DeclaredToolV2, DriverRequestV2, VerifiedCatalog, WireResult, canonical_json, mcp_payload,
     provider_schemas, validate_payload, verify_driver,
+)
+from src.common.wire.provider_control import (
+    ControlRequest, ControlResponse, recv_frame, send_frame,
 )
 from ..service import authorize_driver, authorize_driver_tool, read_catalog, read_message, serve
 from .client import call_tool, execute, execution_session, list_tools, open_accounts
@@ -28,6 +34,8 @@ from .discovery import (
 
 _PROVIDER = "tinvest_mcp"
 _MAX_ORDERS = 65_536
+_TOKEN_PATTERN = re.compile(rb"[A-Za-z0-9._~+/-]+=*(?:\r?\n)?")
+_TOKEN_TEXT = re.compile(r"^[A-Za-z0-9._~+/-]+=*$")
 
 
 def token_name(owner: str, connection: str) -> str:
@@ -36,21 +44,107 @@ def token_name(owner: str, connection: str) -> str:
     return hashlib.sha256(binding).hexdigest() + ".token"
 
 
+def _token_bytes(token: str) -> bytes:
+    """Проверяет длину и алфавит токена до записи или сравнения."""
+    if not isinstance(token, str) or not 1 <= len(token) <= 4096 or not _TOKEN_TEXT.fullmatch(token):
+        raise ValueError("Неверный формат токена.")
+    payload = token.encode("ascii")
+    if any(byte < 33 or byte == 127 for byte in payload):
+        raise ValueError("Неверный формат токена.")
+    return payload
+
+
+def _private_directory(directory: Path) -> None:
+    """Требует отдельный каталог владельца без доступа группы и остальных."""
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Нужен приватный каталог токенов.")
+
+
 def _token(directory: Path, owner: str, connection: str) -> str:
     """Читает текущий токен без следования по ссылке и кеширования между вызовами."""
     path = directory / token_name(owner, connection)
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("Небезопасный файл токена.")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(descriptor)
+        current = os.fstat(descriptor)
         if (
-            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_nlink != 1
+            not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
+            or current.st_mode & 0o077 or current.st_nlink != 1
         ):
             raise ValueError("Небезопасный файл токена.")
         token = stream.read(4097)
-    if len(token) > 4096 or not re.fullmatch(rb"[A-Za-z0-9._~+/-]+=*(?:\r?\n)?", token):
+    if len(token) > 4096 or not _TOKEN_PATTERN.fullmatch(token):
         raise ValueError("Неверный формат токена.")
     return token.strip().decode("ascii")
+
+
+def bind_socket(path: Path) -> socket.socket:
+    """Привязывает локальный сокет в приватном каталоге владельца."""
+    os.umask(0o077)
+    info = path.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("У сокета должен быть отдельный приватный каталог владельца.")
+    if path.exists() or path.is_symlink():
+        if path.is_socket() and not path.is_symlink():
+            path.unlink()
+        else:
+            raise ValueError("Путь сокета занят.")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    path.chmod(0o600)
+    server.listen(16)
+    return server
+
+
+def exchange(path: Path, request: ControlRequest, *, provider: str | None = None) -> ControlResponse:
+    """Отправляет одну команду на закрытый сокет и проверяет ответ."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.settimeout(10)
+        channel.connect(str(path))
+        send_frame(channel, request)
+        reply = recv_frame(channel, request)
+    if not isinstance(reply, ControlResponse):
+        raise ValueError("Ожидался ответ управления.")
+    if provider is not None and isinstance(request, ControlRequest) and request.provider != provider:
+        raise PermissionError("Запрос для другого поставщика.")
+    return reply
+
+
+def lookup_generation(path: Path, owner: str, connection: str) -> int:
+    """Узнаёт действующее поколение подключения по закрытому сокету допуска."""
+    request = ControlRequest(
+        v=1, id=str(uuid4()), op="lookup", owner=owner, provider=_PROVIDER,
+        connection=connection, generation=0, data={},
+    )
+    reply = exchange(path, request, provider=_PROVIDER)
+    if not reply.ok or reply.data is None:
+        raise PermissionError("Поколение подключения недоступно.")
+    return int(reply.data["generation"])
+
+
+def admit(path: Path, owner: str, connection: str, generation: int, phase: str) -> bool:
+    """Сверяет поколение и этап использования до чувствительного перехода."""
+    current = lookup_generation(path, owner, connection)
+    if generation not in (0, current):
+        return False
+    request = ControlRequest(
+        v=1, id=str(uuid4()), op="admit", owner=owner, provider=_PROVIDER,
+        connection=connection, generation=current, data={"phase": phase},
+    )
+    reply = exchange(path, request, provider=_PROVIDER)
+    return bool(reply.ok and reply.data and reply.data.get("allowed") is True)
+
+
+def require_admit(path: Path | None, owner: str, connection: str, phase: str) -> None:
+    """Сохраняет автономный режим без сокета допуска и иначе закрывает отказ."""
+    if path is None:
+        return
+    generation = lookup_generation(path, owner, connection)
+    if not admit(path, owner, connection, generation, phase):
+        raise PermissionError("Подключение не допущено.")
 
 
 async def discover(
@@ -278,9 +372,94 @@ def _command(body: dict) -> tuple[str, DriverRequestV2]:
     return meta["method"], command
 
 
+async def probe_broker(
+    owner: str, connection: str, tokens: Path, context: ssl.SSLContext, *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """Проверяет TLS, сессию MCP, страницы методов и доступ к счетам без выдачи данных."""
+    token = _token(tokens, owner, connection)
+    methods = await list_tools(token, context, transport=transport)
+    if not {"invest_list_accounts", "invest_get_portfolio"} <= methods.keys():
+        raise ValueError("Недоступен обязательный инструмент T-Invest.")
+    async with execution_session(token, context, transport) as (client, current):
+        if not {"invest_list_accounts", "invest_get_portfolio"} <= current.keys():
+            raise ValueError("Недоступен обязательный инструмент T-Invest.")
+        listing = await call_tool(client, "invest_list_accounts", {"status": "ACCOUNT_STATUS_OPEN"}, 6)
+        for account in open_accounts(listing):
+            portfolio = await call_tool(
+                client, "invest_get_portfolio", {"accountId": account, "responseView": ["BASE"]}, 7,
+            )
+            total = portfolio.get("totalAmountPortfolio")
+            if not isinstance(total, dict):
+                raise ValueError("Нет стоимости портфеля.")
+
+
+def _probe_state(error: BaseException) -> str:
+    """Отличает отсутствие токена от временного отказа брокера или TLS."""
+    if isinstance(error, FileNotFoundError):
+        return "token_required"
+    text = str(error).lower()
+    if isinstance(error, ValueError) and ("токен" in text or "не принял запрос" in text):
+        return "token_required"
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in {401, 403}:
+        return "token_required"
+    return "unavailable"
+
+
+def handle_probe(
+    request: ControlRequest, tokens: Path, context: ssl.SSLContext, *,
+    check_socket: Path | None = None, transport: httpx.AsyncBaseTransport | None = None,
+) -> ControlResponse:
+    """Отвечает на закрытую проверку подключения без учётных данных и номеров счетов."""
+    if request.op != "probe" or request.provider != _PROVIDER:
+        return ControlResponse(v=1, id=request.id, ok=False, error="invalid")
+    try:
+        require_admit(check_socket, request.owner, request.connection, "provision")
+        asyncio.run(probe_broker(
+            request.owner, request.connection, tokens, context, transport=transport,
+        ))
+        if check_socket is not None:
+            require_admit(check_socket, request.owner, request.connection, "return")
+        return ControlResponse(v=1, id=request.id, ok=True, data={"state": "ready", "expires_at": None})
+    except PermissionError:
+        return ControlResponse(v=1, id=request.id, ok=False, error="denied")
+    except (ValueError, OSError, httpx.HTTPError, ssl.SSLError, TimeoutError) as error:
+        return ControlResponse(
+            v=1, id=request.id, ok=True, data={"state": _probe_state(error), "expires_at": None},
+        )
+
+
+def serve_probe(
+    path: Path, tokens: Path, context: ssl.SSLContext, *,
+    check_socket: Path | None = None, transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """Слушает закрытый сокет проверки отдельно от исполнения команд."""
+    server = bind_socket(path)
+    try:
+        while True:
+            connection, _ = server.accept()
+            with connection:
+                try:
+                    request = recv_frame(connection, ControlRequest, provider=_PROVIDER)
+                    if not isinstance(request, ControlRequest):
+                        continue
+                    send_frame(
+                        connection,
+                        handle_probe(
+                            request, tokens, context, check_socket=check_socket, transport=transport,
+                        ),
+                        request=request,
+                    )
+                except (PermissionError, TimeoutError, ValueError, OSError):
+                    continue
+    finally:
+        server.close()
+        path.unlink(missing_ok=True)
+
+
 def create_app(
     key: str, catalog: Path, tokens: Path, context: ssl.SSLContext, *,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx.AsyncBaseTransport | None = None, check_socket: Path | None = None,
 ) -> FastAPI:
     """Отделяет внутренний конверт от разрешённых входных и выходных данных T-Invest."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -300,8 +479,9 @@ def create_app(
             signed = authorize_driver_tool(command, _PROVIDER, key, catalog, method)
             if signed.mcp_method is None:
                 action = authorize_driver(command, _PROVIDER, key, catalog)
+            require_admit(check_socket, command.client_id, command.connection_id, "use")
             token = _token(tokens, command.client_id, command.connection_id)
-        except (ValueError, OSError):
+        except (ValueError, OSError, PermissionError):
             raise HTTPException(403, "operation_not_allowed") from None
         try:
             if signed.mcp_method is None:
@@ -311,12 +491,13 @@ def create_app(
             else:
                 async with execution_session(token, context, transport) as (client, methods):
                     result = await _dynamic(client, methods, command, method, key, catalog, orders)
+            require_admit(check_socket, command.client_id, command.connection_id, "return")
             response = {
                 "jsonrpc": "2.0", "id": command.operation_id, "result": {"structuredContent": result.model_dump()},
             }
             if len(canonical_json(response)) <= MAX_WIRE_BYTES:
                 return response
-        except (ValueError, OSError, httpx.HTTPError, RecursionError):
+        except (ValueError, OSError, httpx.HTTPError, RecursionError, PermissionError):
             pass
         result = WireResult(operation_id=command.operation_id, status="uncertain", data={})
         return {"jsonrpc": "2.0", "id": command.operation_id, "result": {"structuredContent": result.model_dump()}}
@@ -342,10 +523,15 @@ def main() -> None:
         inventory = asyncio.run(discover(*args.discover, tokens, context))
         print(canonical_json(inventory.model_dump()).decode())
         return
+    check = Path(os.environ["PROVIDER_CHECK_SOCKET"]) if os.environ.get("PROVIDER_CHECK_SOCKET") else None
     app = create_app(
         os.environ["AGENT_RUNTIME_CONNECTOR_KEY"], Path(os.getenv("CONNECTOR_CATALOG", "/app/catalog/catalog.json")),
-        tokens, context,
+        tokens, context, check_socket=check,
     )
+    if probe := os.environ.get("TINVEST_PROBE_SOCKET"):
+        threading.Thread(
+            target=serve_probe, args=(Path(probe), tokens, context), kwargs={"check_socket": check}, daemon=True,
+        ).start()
     serve(app, Path(os.getenv("CONNECTOR_SOCKET", "/app/run/tinvest_mcp.sock")))
 
 
