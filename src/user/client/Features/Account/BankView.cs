@@ -2,15 +2,18 @@
 
 namespace FinanceAI.Features.Account;
 
-/// <summary>ÐŸÐ¾ÐºÐ°Ð·Ñ‹Ð²Ð°ÐµÑ‚ Ð²Ñ‹Ð±Ð¾Ñ€ Ð±Ð°Ð½ÐºÐ° Ð¸ Ð¿Ð¾Ð´Ñ‚Ð²ÐµÑ€Ð¶Ð´ÐµÐ½Ð¸Ðµ Ð¸Ð·Ð¼ÐµÐ½ÐµÐ½Ð¸Ñ ÑÐ¿Ð¸ÑÐºÐ° Ð±ÐµÐ· Ð±Ð°Ð½ÐºÐ¾Ð²ÑÐºÐ¸Ñ… ÑÐµÐºÑ€ÐµÑ‚Ð¾Ð².</summary>
+/// <summary>Показывает выбор поставщика, статусы и подтверждение без банковских секретов.</summary>
 internal sealed class BankView : ContentView
 {
-    private const string Privacy = BankClient.Disclosure + "\n\nFinance AI Ð½Ðµ ÑÐ¾Ð±Ð¸Ñ€Ð°ÐµÑ‚ Ð¸ Ð½Ðµ Ñ…Ñ€Ð°Ð½Ð¸Ñ‚ Ð±Ð°Ð½ÐºÐ¾Ð²ÑÐºÐ¸Ðµ Ð¿Ð°Ñ€Ð¾Ð»Ð¸, ÐºÐ¾Ð´Ñ‹ Ð¸Ð· Ð¡ÐœÐ¡, " +
-        "Ñ„Ð°Ð¹Ð»Ñ‹ cookie Ð¸ Ð´Ð°Ð½Ð½Ñ‹Ðµ Ð±Ð°Ð½ÐºÐ¾Ð²ÑÐºÐ¸Ñ… ÑÐµÑÑÐ¸Ð¹. Ð’Ñ…Ð¾Ð´Ð¸ Ð² Ð±Ð°Ð½Ðº Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ð½Ð° ÑÐ°Ð¹Ñ‚Ðµ Ð¸Ð»Ð¸ Ð² Ð¿Ñ€Ð¸Ð»Ð¾Ð¶ÐµÐ½Ð¸Ð¸ Ð±Ð°Ð½ÐºÐ°.";
     private readonly AccountWorkspace workspace;
     private readonly VerticalStackLayout stack = AccountChrome.Column();
+    private readonly ProviderLoginView login = new();
     private readonly bool settingsMode;
     private BankConnection? review;
+    private BankConnection? pendingRemove;
+    private bool adding;
+    private bool replacing;
+    private bool confirmingReplace;
     private string? owner;
     private string? error;
     private string? notice;
@@ -19,7 +22,7 @@ internal sealed class BankView : ContentView
     private int generation;
     private CancellationTokenSource? read;
 
-    /// <summary>Ð˜ÑÐ¿Ð¾Ð»ÑŒÐ·ÑƒÐµÑ‚ Ð¿Ñ€Ð¾ÐºÑ€ÑƒÑ‚ÐºÑƒ Ñ€Ð¾Ð´Ð¸Ñ‚ÐµÐ»ÑŒÑÐºÐ¾Ð³Ð¾ ÑÐºÑ€Ð°Ð½Ð°.</summary>
+    /// <summary>Использует прокрутку родительского экрана.</summary>
     public BankView(AccountWorkspace workspace, bool settingsMode = false)
     {
         this.workspace = workspace;
@@ -28,34 +31,38 @@ internal sealed class BankView : ContentView
         workspace.Lock.RegisterClear(ClearSensitive);
     }
 
-    /// <summary>ÐÐ°Ñ‡Ð¸Ð½Ð°ÐµÑ‚ Ð¾Ð´Ð½Ñƒ Ð¿Ñ€Ð¾Ð²ÐµÑ€ÐºÑƒ Ð¿Ñ€Ð¸ Ð²Ñ…Ð¾Ð´Ðµ Ð¸Ð»Ð¸ Ð¾Ñ‚ÐºÑ€Ñ‹Ñ‚Ð¸Ð¸ Ñ€Ð°Ð·Ð´ÐµÐ»Ð°.</summary>
+    /// <summary>Начинает одну проверку при входе или открытии раздела.</summary>
     public void Open()
     {
-        if (owner != null && owner == workspace.Profile?.Subject) return;
+        if (owner != null && owner == workspace.Profile?.Subject)
+            return;
         ClearSensitive();
         owner = workspace.Profile?.Subject;
         if (owner == null)
         {
-            if (!settingsMode) Exit(false);
-            else stack.Add(AccountChrome.Text("Ð—Ð°Ð³Ñ€ÑƒÐ¶Ð°ÐµÐ¼ Ð±Ð°Ð½ÐºÐ¸â€¦", 16, "Muted"));
+            if (!settingsMode)
+                Exit(false);
+            else
+                stack.Add(AccountChrome.Text("Загружаем банки…", 16, "Muted"));
             return;
         }
+
         _ = LoadAsync();
     }
 
-    /// <summary>ÐŸÑ€Ð¾Ð²ÐµÑ€ÑÐµÑ‚ Ð°ÐºÑ‚ÑƒÐ°Ð»ÑŒÐ½Ð¾ÑÑ‚ÑŒ Ñ€ÐµÐ·ÑƒÐ»ÑŒÑ‚Ð°Ñ‚Ð° Ð¿Ð¾ÑÐ»Ðµ ÑÐ¼ÐµÐ½Ñ‹ ÑÐºÑ€Ð°Ð½Ð° Ð¸Ð»Ð¸ Ð²Ð»Ð°Ð´ÐµÐ»ÑŒÑ†Ð°.</summary>
+    /// <summary>Проверяет актуальность результата после смены экрана или владельца.</summary>
     private bool Active(int entry) => generation == entry && owner == workspace.Profile?.Subject &&
         workspace.Gate == (settingsMode ? WorkspaceGate.Ready : WorkspaceGate.BankPrompt) &&
         (!settingsMode || workspace.SettingsSection == "banks");
 
-    /// <summary>ÐžÐ±Ð½Ð¾Ð²Ð»ÑÐµÑ‚ ÑÐ¿Ð¸ÑÐ¾Ðº Ð±ÐµÐ· Ð¿Ð¾Ð²Ñ‚Ð¾Ñ€Ð½Ð¾Ð¹ Ð¾Ñ‚Ð¿Ñ€Ð°Ð²ÐºÐ¸ Ð¿Ñ€ÐµÐ´Ñ‹Ð´ÑƒÑ‰ÐµÐ³Ð¾ Ð¸Ð·Ð¼ÐµÐ½ÐµÐ½Ð¸Ñ.</summary>
+    /// <summary>Обновляет список без повторной отправки предыдущего изменения.</summary>
     private async Task LoadAsync()
     {
-        if (busy || owner == null) return;
+        if (busy || owner == null)
+            return;
         int entry = generation;
         busy = true;
         error = notice = null;
-        review = null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(workspace.CeremonyToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         read = timeout;
@@ -63,27 +70,30 @@ internal sealed class BankView : ContentView
         try
         {
             var result = await workspace.Banks.LoadAsync(owner, timeout.Token);
-            if (!Active(entry)) return;
+            if (!Active(entry))
+                return;
             if (!settingsMode && (!result.PromptFirstBank || workspace.Banks.Dismissed ||
                 result.Banks.Any(x => x.Connected)))
             {
                 Exit(false);
                 return;
             }
+
             checkedPrompt = true;
         }
         catch (AccountFault fault) when (fault.Status == 401)
         {
-            if (!Active(entry)) return;
+            if (!Active(entry))
+                return;
             ClearSensitive();
             workspace.Gate = WorkspaceGate.SignIn;
             workspace.Notify();
         }
         catch (Exception)
         {
-            if (!Active(entry)) return;
-            if (!settingsMode) { Exit(false); return; }
-            error = "ÐÐµ ÑƒÐ´Ð°Ð»Ð¾ÑÑŒ Ð·Ð°Ð³Ñ€ÑƒÐ·Ð¸Ñ‚ÑŒ Ð±Ð°Ð½ÐºÐ¸.";
+            if (!Active(entry))
+                return;
+            error = "Результат пока неизвестен.";
         }
         finally
         {
@@ -91,91 +101,231 @@ internal sealed class BankView : ContentView
             {
                 read = null;
                 busy = false;
-                if (Active(entry)) Render();
+                if (Active(entry))
+                    Render();
             }
         }
     }
 
-    /// <summary>ÐžÑ‚Ð¾Ð±Ñ€Ð°Ð¶Ð°ÐµÑ‚ Ð¿Ñ€Ð¾Ð²ÐµÑ€ÐºÑƒ, Ð²Ñ‹Ð±Ð¾Ñ€, Ð¿Ð¾Ð´Ñ‚Ð²ÐµÑ€Ð¶Ð´ÐµÐ½Ð¸Ðµ Ð¸Ð»Ð¸ Ð²Ð¾ÑÑÑ‚Ð°Ð½Ð¾Ð²Ð»ÐµÐ½Ð¸Ðµ Ð¿Ð¾ÑÐ»Ðµ Ð¾ÑˆÐ¸Ð±ÐºÐ¸.</summary>
+    /// <summary>Отображает проверку, выбор, подтверждение, вход или восстановление после ошибки.</summary>
     private void Render(BankConnection? focus = null)
     {
         stack.Clear();
         if (error != null)
         {
             stack.Add(AccountChrome.Text(error, 16, "Ink"));
-            if (!settingsMode) AddExit();
-            AddAction("ÐŸÐ¾Ð²Ñ‚Ð¾Ñ€Ð¸Ñ‚ÑŒ", () => _ = LoadAsync());
+            if (!settingsMode)
+                AddExit(forceChat: true);
+            AddAction("Обновить статус", () => _ = LoadAsync());
+            AddAction("Проверить статус", () => _ = LoadAsync());
             return;
         }
+
         var current = workspace.Banks.Current;
         if (read != null || current == null)
         {
-            stack.Add(AccountChrome.Text(settingsMode ? "Ð—Ð°Ð³Ñ€ÑƒÐ¶Ð°ÐµÐ¼ Ð±Ð°Ð½ÐºÐ¸â€¦" : "ÐŸÑ€Ð¾Ð²ÐµÑ€ÑÐµÐ¼ Ð¿Ð¾Ð´ÐºÐ»ÑŽÑ‡ÐµÐ½Ð¸Ñâ€¦", 16, "Muted"));
-            if (!settingsMode) AddExit();
+            stack.Add(AccountChrome.Text(settingsMode ? "Загружаем банки…" : "Проверяем подключения…", 16, "Muted"));
+            if (!settingsMode)
+                AddExit(forceChat: true);
             return;
         }
+
         if (busy)
         {
-            stack.Add(AccountChrome.Text(review?.Connected == true ? "Ð£Ð´Ð°Ð»ÑÐµÐ¼ Ð±Ð°Ð½Ðºâ€¦" : "Ð¡Ð¾Ñ…Ñ€Ð°Ð½ÑÐµÐ¼ Ð²Ñ‹Ð±Ð¾Ñ€â€¦", 16, "Muted"));
-            if (!settingsMode) AddExit();
+            stack.Add(AccountChrome.Text("Подключается…", 16, "Muted"));
+            if (!settingsMode)
+                AddExit(forceChat: true);
             return;
         }
+
+        if (login.IsActive)
+        {
+            stack.Add(login);
+            if (login.TokenMode)
+            {
+                AddAction(login.ReplaceMode ? "Заменить токен" : "Подключить Т-Инвестиции",
+                    () => _ = SubmitTokenAsync(), true);
+                AddAction("Назад", CancelReview);
+            }
+            else
+                AddLoginActions();
+            if (!settingsMode)
+                AddExit();
+            return;
+        }
+
+        if (confirmingReplace)
+        {
+            stack.Add(AccountChrome.Title("Заменить токен Т-Инвестиции"));
+            stack.Add(AccountChrome.Text(
+                "Сначала подключение будет удалено. Если повторное подключение не удастся, прежний токен останется недоступен.",
+                16, "Ink"));
+            FocusAfterLayout(AddAction("Отмена", CancelReview));
+            AddAction("Заменить токен", () => _ = ConfirmReplaceAsync(), true);
+            return;
+        }
+
+        if (pendingRemove is { } removing)
+        {
+            bool broker = removing.Bank.ProviderId == "tinvest_mcp";
+            stack.Add(AccountChrome.Title(broker
+                ? "Удалить подключение к Т-Инвестиции?"
+                : "Удалить банк из списка?"));
+            stack.Add(AccountChrome.Text(
+                broker
+                    ? "Токен будет удалён из Finance AI и больше не будет использоваться. Чтобы отозвать его у брокера, удали токен в личном кабинете Т-Инвестиций."
+                    : removing.Bank.Name,
+                16, "Ink"));
+            FocusAfterLayout(AddAction("Отмена", CancelReview));
+            AddAction(broker ? "Удалить токен" : "Удалить", () => _ = RemoveAsync(removing));
+            return;
+        }
+
         if (review is { } selected)
         {
-            if (selected.Connected)
-            {
-                stack.Add(AccountChrome.Title("Ð£Ð´Ð°Ð»Ð¸Ñ‚ÑŒ Ð±Ð°Ð½Ðº Ð¸Ð· ÑÐ¿Ð¸ÑÐºÐ°?"));
-                stack.Add(AccountChrome.Text(selected.Bank.Name, 16, "Ink"));
-                FocusAfterLayout(AddAction("ÐžÑ‚Ð¼ÐµÐ½Ð°", CancelReview));
-                AddAction("Ð£Ð´Ð°Ð»Ð¸Ñ‚ÑŒ", () => _ = SaveAsync(selected));
-                return;
-            }
-            stack.Add(AccountChrome.Title($"Ð¡Ð¾Ñ…Ñ€Ð°Ð½Ð¸Ñ‚ÑŒ Ð²Ñ‹Ð±Ð¾Ñ€ Ð±Ð°Ð½ÐºÐ° Â«{selected.Bank.Name}Â»?"));
-            AddPrivacy();
-            AddAction("Ð¡Ð¾Ñ…Ñ€Ð°Ð½Ð¸Ñ‚ÑŒ", () => _ = SaveAsync(selected), true);
-            AddAction("ÐÐ°Ð·Ð°Ð´", CancelReview);
-            if (!settingsMode) AddExit();
+            RenderReview(selected);
             return;
         }
 
         if (settingsMode)
+            RenderSettings(current, focus);
+        else
+            RenderChoice(current, focus);
+    }
+
+    private void RenderChoice(BankListResult current, BankConnection? focus)
+    {
+        stack.Add(AccountChrome.Title("Подключи первый банк или инвестиции"));
+        stack.Add(AccountChrome.Text(
+            "Выбери банк или подключи Т-Инвестиции. Можно сразу перейти в чат, а добавить всё позже в разделе «Настройки» → «Банки и инвестиции».",
+            16, "Muted"));
+        AddPrivacy();
+        AddExit();
+        foreach (var bank in current.Banks)
         {
-            if (notice != null) stack.Add(AccountChrome.Text(notice, 16, "Ink"));
-            if (!current.Banks.Any(x => x.Connected))
-                stack.Add(AccountChrome.Text("ÐŸÐ¾ÐºÐ° Ð½ÐµÑ‚ ÑÐ¾Ñ…Ñ€Ð°Ð½Ñ‘Ð½Ð½Ñ‹Ñ… Ð±Ð°Ð½ÐºÐ¾Ð².", 16, "Muted"));
-            foreach (var saved in current.Banks.Where(x => x.Connected))
+            var button = AddAction(bank.Bank.Name, () => Select(bank));
+            SemanticProperties.SetHint(button, "Проверить выбор подключения");
+            if (focus == bank)
+                FocusAfterLayout(button);
+        }
+    }
+
+    private void RenderSettings(BankListResult current, BankConnection? focus)
+    {
+        if (notice != null)
+            stack.Add(AccountChrome.Text(notice, 16, "Ink"));
+        var connected = current.Banks.Where(x => x.State != "absent").ToArray();
+        if (connected.Length == 0)
+            stack.Add(AccountChrome.Text("Пока нет подключённых банков или инвестиций.", 16, "Muted"));
+        if (adding)
+        {
+            stack.Add(AccountChrome.Text("Добавить подключение", 16, "Ink"));
+            foreach (var bank in current.Banks)
             {
-                stack.Add(AccountChrome.Text(saved.Bank.Name, 16, "Ink"));
-                var remove = AddAction("Ð£Ð´Ð°Ð»Ð¸Ñ‚ÑŒ", () => Select(saved));
-                SemanticProperties.SetDescription(remove, $"Ð£Ð´Ð°Ð»Ð¸Ñ‚ÑŒ Ð±Ð°Ð½Ðº Â«{saved.Bank.Name}Â» Ð¸Ð· ÑÐ¿Ð¸ÑÐºÐ°");
-                if (focus == saved) FocusAfterLayout(remove);
+                if (bank.State != "absent")
+                {
+                    stack.Add(AccountChrome.Text($"{bank.Bank.Name} · {BankClient.StatusLabel(bank.State)}", 16, "Muted"));
+                    continue;
+                }
+
+                var choice = AddAction(bank.Bank.Name, () => Select(bank));
+                if (focus == bank)
+                    FocusAfterLayout(choice);
             }
-            bool full = current.Banks.All(x => x.Connected);
-            stack.Add(AccountChrome.Text(full ? "Ð’ÑÐµ Ð±Ð°Ð½ÐºÐ¸ ÑƒÐ¶Ðµ Ð´Ð¾Ð±Ð°Ð²Ð»ÐµÐ½Ñ‹." : "Ð”Ð¾Ð±Ð°Ð²Ð¸Ñ‚ÑŒ Ð±Ð°Ð½Ðº", 16, "Ink"));
+
+            AddAction("Назад", CancelReview);
+            return;
+        }
+
+        if (connected.Length == current.Banks.Count)
+            stack.Add(AccountChrome.Text("Все подключения уже добавлены.", 16, "Muted"));
+        else
+            AddAction("Добавить подключение", () => { adding = true; Render(); });
+
+        foreach (var saved in connected)
+        {
+            stack.Add(AccountChrome.Text(saved.Bank.Name, 16, "Ink"));
+            var badge = AccountChrome.Text(BankClient.StatusLabel(saved.State), 16, "Muted");
+            SemanticProperties.SetDescription(badge, $"{saved.Bank.Name}, {BankClient.StatusLabel(saved.State)}");
+            stack.Add(badge);
+            if (saved.State is "login_required" or "auth_required")
+            {
+                AddAction("Обновить статус", () => _ = LoadAsync());
+                AddAction("Подтвердить вход", () => _ = OpenLoginAsync(saved));
+            }
+
+            if (saved.Bank.ProviderId == "tinvest_mcp")
+            {
+                if (saved.State == "token_required")
+                    AddAction("Подключить Т-Инвестиции", () => OpenToken(saved, replace: false));
+                AddAction("Заменить токен", () =>
+                {
+                    confirmingReplace = true;
+                    Render();
+                });
+                AddAction("Удалить токен", () =>
+                {
+                    pendingRemove = saved;
+                    Render();
+                });
+            }
+            else
+                AddAction("Удалить", () =>
+                {
+                    pendingRemove = saved;
+                    Render();
+                });
+            if (focus?.Bank.ProviderId == saved.Bank.ProviderId &&
+                stack.Children.OfType<Button>().LastOrDefault() is { } last)
+                FocusAfterLayout(last);
+        }
+    }
+
+    private void RenderReview(BankConnection selected)
+    {
+        bool broker = selected.Bank.ProviderId == "tinvest_mcp";
+        stack.Add(AccountChrome.Title(broker
+            ? "Подключить Т-Инвестиции"
+            : $"Подключить банк «{selected.Bank.Name}»?"));
+        if (broker)
+        {
+            stack.Add(AccountChrome.Text(BankClient.InvestDisclosure, 16, "Muted"));
+            AddAction("Подключить Т-Инвестиции", () => OpenToken(selected, replace: false), true);
         }
         else
         {
-            stack.Add(AccountChrome.Title("Ð’Ñ‹Ð±ÐµÑ€Ð¸ Ð¿ÐµÑ€Ð²Ñ‹Ð¹ Ð±Ð°Ð½Ðº"));
-            stack.Add(AccountChrome.Text("Ð”Ð¾Ð±Ð°Ð²Ð¸Ñ‚ÑŒ Ð±Ð°Ð½Ðº Ð¿Ð¾Ð·Ð¶Ðµ Ð¼Ð¾Ð¶Ð½Ð¾ Ð² Ñ€Ð°Ð·Ð´ÐµÐ»Ðµ Â«ÐÐ°ÑÑ‚Ñ€Ð¾Ð¹ÐºÐ¸Â» â†’ Â«Ð‘Ð°Ð½ÐºÐ¸Â».", 16, "Muted"));
             AddPrivacy();
-            AddExit();
+            if (selected.State != "absent")
+                stack.Add(AccountChrome.Text(BankClient.StatusLabel(selected.State), 16, "Muted"));
+            AddAction("Подключить", () => _ = ConnectAsync(selected), true);
         }
-        foreach (var bank in current.Banks.Where(x => !x.Connected))
+
+        AddAction("Назад", CancelReview);
+        if (!settingsMode)
+            AddExit();
+        if (selected.State is "login_required" or "auth_required")
         {
-            var button = AddAction(bank.Bank.Name, () => Select(bank));
-            SemanticProperties.SetHint(button, "ÐŸÑ€Ð¾Ð²ÐµÑ€Ð¸Ñ‚ÑŒ Ð²Ñ‹Ð±Ð¾Ñ€ Ð±Ð°Ð½ÐºÐ°");
-            if (focus == bank) FocusAfterLayout(button);
+            AddAction("Обновить статус", () => _ = LoadAsync());
+            AddAction("Подтвердить вход", () => _ = OpenLoginAsync(selected));
         }
     }
 
-    /// <summary>ÐžÐ±ÑŠÑÑÐ½ÑÐµÑ‚ Ð³Ñ€Ð°Ð½Ð¸Ñ†Ñ‹ ÑÐ¾Ñ…Ñ€Ð°Ð½ÑÐµÐ¼Ñ‹Ñ… Ð´Ð°Ð½Ð½Ñ‹Ñ….</summary>
+    /// <summary>Показывает обе границы конфиденциальности до выбора.</summary>
     private void AddPrivacy()
     {
-        stack.Add(AccountChrome.Text("Ð¡Ð¾Ñ…Ñ€Ð°Ð½ÑÐµÑ‚ÑÑ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ð²Ñ‹Ð±Ð¾Ñ€ Ð±Ð°Ð½ÐºÐ°.", 16, "Ink"));
-        stack.Add(AccountChrome.Text(Privacy, 16, "Muted"));
+        stack.Add(AccountChrome.Text(BankClient.Disclosure, 16, "Muted"));
+        stack.Add(AccountChrome.Text(BankClient.InvestDisclosure, 16, "Muted"));
     }
 
-    /// <summary>Ð¡Ð¾Ð·Ð´Ð°Ñ‘Ñ‚ Ð´Ð¾ÑÑ‚ÑƒÐ¿Ð½Ð¾Ðµ Ð´ÐµÐ¹ÑÑ‚Ð²Ð¸Ðµ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ð´Ð»Ñ Ñ‚ÐµÐºÑƒÑ‰ÐµÐ³Ð¾ ÑÐºÑ€Ð°Ð½Ð°.</summary>
+    private void AddLoginActions()
+    {
+        AddAction("Отправить ввод", () => _ = login.SubmitTypedAsync(workspace));
+        AddAction("Enter", () => _ = login.SendControlAsync(workspace, "enter"));
+        AddAction("Отмена", () => _ = CancelLoginAsync());
+        AddAction("Обновить статус", () => _ = LoadAsync());
+    }
+
+    /// <summary>Создаёт доступное действие только для текущего экрана.</summary>
     private Button AddAction(string title, Action action, bool primary = false)
     {
         var button = AccountChrome.Action(title, primary);
@@ -184,80 +334,111 @@ internal sealed class BankView : ContentView
         int entry = generation;
         button.Clicked += (_, _) =>
         {
-            if (Active(entry) && button.Parent == stack) action();
+            if (Active(entry) && (button.Parent == stack || login.IsActive))
+                action();
         };
         stack.Add(button);
         return button;
     }
 
-    /// <summary>ÐŸÐµÑ€ÐµÐ½Ð¾ÑÐ¸Ñ‚ Ñ„Ð¾ÐºÑƒÑ Ð¿Ð¾ÑÐ»Ðµ Ð¿Ð¾Ð´ÐºÐ»ÑŽÑ‡ÐµÐ½Ð¸Ñ ÐºÐ½Ð¾Ð¿ÐºÐ¸ Ðº Ð¾ÐºÐ½Ñƒ.</summary>
+    /// <summary>Переносит фокус после подключения кнопки к окну.</summary>
     private void FocusAfterLayout(Button button) => Dispatcher.Dispatch(() =>
     {
-        if (button.Parent == stack) button.Focus();
+        if (button.Parent == stack)
+            button.Focus();
     });
 
-    /// <summary>ÐžÑÑ‚Ð°Ð²Ð»ÑÐµÑ‚ Ð²Ñ‹Ñ…Ð¾Ð´ Ð´Ð¾ÑÑ‚ÑƒÐ¿Ð½Ñ‹Ð¼ Ð²Ð¾ Ð²Ñ€ÐµÐ¼Ñ Ð·Ð°Ð¿Ñ€Ð¾ÑÐ°.</summary>
-    private void AddExit() => AddAction(!checkedPrompt || busy || error != null ? "ÐŸÐµÑ€ÐµÐ¹Ñ‚Ð¸ Ð² Ñ‡Ð°Ñ‚" : "ÐŸÑ€Ð¾Ð¿ÑƒÑÑ‚Ð¸Ñ‚ÑŒ",
-        () => Exit(checkedPrompt));
+    /// <summary>Оставляет выход доступным во время запроса.</summary>
+    private void AddExit(bool forceChat = false) =>
+        AddAction(!checkedPrompt || busy || error != null || forceChat ? "Перейти в чат" : "Пропустить",
+            () => Exit(checkedPrompt && error == null && !busy));
 
-    /// <summary>ÐžÑ‚ÐºÑ€Ñ‹Ð²Ð°ÐµÑ‚ Ð¿Ð¾Ð´Ñ‚Ð²ÐµÑ€Ð¶Ð´ÐµÐ½Ð¸Ðµ Ð±ÐµÐ· Ð·Ð°Ð¿Ð¸ÑÐ¸.</summary>
+    /// <summary>Открывает подтверждение без записи.</summary>
     private void Select(BankConnection bank)
     {
+        adding = false;
         review = bank;
         Render();
     }
 
-    /// <summary>Ð’Ð¾Ð·Ð²Ñ€Ð°Ñ‰Ð°ÐµÑ‚ Ñ„Ð¾ÐºÑƒÑ Ð½Ð° Ð²Ñ‹Ð±Ñ€Ð°Ð½Ð½Ñ‹Ð¹ Ð±Ð°Ð½Ðº.</summary>
+    /// <summary>Возвращает фокус на выбранного поставщика.</summary>
     private void CancelReview()
     {
-        var previous = review;
+        var previous = review ?? pendingRemove;
         review = null;
+        pendingRemove = null;
+        adding = false;
+        confirmingReplace = false;
+        replacing = false;
+        login.Clear();
         Render(previous);
     }
 
-    /// <summary>ÐžÐ±Ñ€Ð°Ð±Ð°Ñ‚Ñ‹Ð²Ð°ÐµÑ‚ ÑÐ¸ÑÑ‚ÐµÐ¼Ð½Ñ‹Ð¹ Ð²Ð¾Ð·Ð²Ñ€Ð°Ñ‚ Ð´Ð¾ Ñ€Ð¾Ð´Ð¸Ñ‚ÐµÐ»ÑŒÑÐºÐ¾Ð¹ Ð½Ð°Ð²Ð¸Ð³Ð°Ñ†Ð¸Ð¸.</summary>
+    /// <summary>Обрабатывает системный возврат до родительской навигации.</summary>
     public bool HandleBack()
     {
-        if (review != null && !busy && error == null) CancelReview();
-        else if (!settingsMode) Exit(checkedPrompt);
-        else return false;
-        return true;
+        if (login.IsActive || review != null || pendingRemove != null || adding || confirmingReplace)
+        {
+            if (!busy)
+                CancelReview();
+            else if (!settingsMode)
+                Exit(false);
+            return true;
+        }
+
+        if (!settingsMode)
+        {
+            Exit(checkedPrompt && error == null && !busy);
+            return true;
+        }
+
+        return false;
     }
 
-    /// <summary>ÐžÑ‚Ð¿Ñ€Ð°Ð²Ð»ÑÐµÑ‚ Ð¿Ð¾Ð´Ñ‚Ð²ÐµÑ€Ð¶Ð´Ñ‘Ð½Ð½Ð¾Ðµ Ð¸Ð·Ð¼ÐµÐ½ÐµÐ½Ð¸Ðµ Ð¾Ð´Ð¸Ð½ Ñ€Ð°Ð· Ð¸ Ð¿Ñ€Ð¾Ð²ÐµÑ€ÑÐµÑ‚ Ð¾Ð±Ð½Ð¾Ð²Ð»Ñ‘Ð½Ð½Ñ‹Ð¹ ÑÐ¿Ð¸ÑÐ¾Ðº.</summary>
-    private async Task SaveAsync(BankConnection selected)
+    private async Task ConnectAsync(BankConnection selected)
     {
-        if (busy || owner == null) return;
+        if (busy || owner == null)
+            return;
         int entry = generation;
         busy = true;
         Render();
         try
         {
-            string id = selected.Bank.ProviderId;
-            var token = workspace.CeremonyToken;
             if (!settingsMode)
+                await workspace.Banks.SaveFirstAsync(owner, selected.Bank.ProviderId, workspace.CeremonyToken);
+            else
+                await workspace.Banks.AddAsync(owner, selected.Bank.ProviderId, workspace.CeremonyToken);
+            if (!Active(entry))
+                return;
+            var current = await workspace.Banks.LoadAsync(owner, workspace.CeremonyToken);
+            if (!Active(entry))
+                return;
+            var link = current.Banks.Single(x => x.Bank.ProviderId == selected.Bank.ProviderId);
+            if (link.State is "login_required" or "auth_required")
             {
-                await workspace.Banks.SaveFirstAsync(owner, id, token);
-                if (!Active(entry)) return;
-                Exit(false);
-                SemanticScreenReader.Default.Announce("Ð‘Ð°Ð½Ðº ÑÐ¾Ñ…Ñ€Ð°Ð½Ñ‘Ð½");
+                busy = false;
+                review = link;
+                await OpenLoginAsync(link);
                 return;
             }
-            if (selected.Connected) await workspace.Banks.RemoveAsync(owner, id, token);
-            else await workspace.Banks.AddAsync(owner, id, token);
-            if (!Active(entry)) return;
-            if (workspace.Banks.Current?.Banks.Any(x => x.Bank.ProviderId == id && x.Connected != selected.Connected) != true)
-                throw new InvalidDataException();
-            notice = selected.Connected ? "Ð‘Ð°Ð½Ðº ÑƒÐ´Ð°Ð»Ñ‘Ð½ Ð¸Ð· ÑÐ¿Ð¸ÑÐºÐ°" : "Ð‘Ð°Ð½Ðº ÑÐ¾Ñ…Ñ€Ð°Ð½Ñ‘Ð½";
+
+            notice = link.State == "ready" ? "Готово" : BankClient.StatusLabel(link.State);
+            if (!settingsMode && link.State == "ready")
+            {
+                Exit(false);
+                SemanticScreenReader.Default.Announce("Готово");
+                return;
+            }
         }
         catch (Exception)
         {
-            if (!Active(entry)) return;
-            error = "Ð ÐµÐ·ÑƒÐ»ÑŒÑ‚Ð°Ñ‚ Ð¿Ð¾ÐºÐ° Ð½ÐµÐ¸Ð·Ð²ÐµÑÑ‚ÐµÐ½. ÐžÐ±Ð½Ð¾Ð²Ð¸ ÑÐ¿Ð¸ÑÐ¾Ðº Ð±Ð°Ð½ÐºÐ¾Ð².";
+            if (!Active(entry))
+                return;
+            error = "Результат пока неизвестен.";
         }
         finally
         {
-            if (Active(entry))
+            if (Active(entry) && !login.IsActive)
             {
                 busy = false;
                 review = null;
@@ -266,36 +447,200 @@ internal sealed class BankView : ContentView
         }
     }
 
-    /// <summary>ÐžÑ‚ÐºÑ€Ñ‹Ð²Ð°ÐµÑ‚ Ñ‡Ð°Ñ‚ ÑÑ€Ð°Ð·Ñƒ, Ð½Ðµ Ð¾Ð¶Ð¸Ð´Ð°Ñ Ð·Ð°Ð¿Ð¸ÑÐ¸ Ñ€ÐµÑˆÐµÐ½Ð¸Ñ Ð¾ Ð¿Ñ€Ð¾Ð¿ÑƒÑÐºÐµ.</summary>
+    private async Task RemoveAsync(BankConnection selected)
+    {
+        if (busy || owner == null)
+            return;
+        int entry = generation;
+        busy = true;
+        Render();
+        try
+        {
+            await workspace.Banks.RemoveAsync(owner, selected.Bank.ProviderId, workspace.CeremonyToken);
+            if (!Active(entry))
+                return;
+            notice = selected.Bank.ProviderId == "tinvest_mcp"
+                ? "Подключение Т-Инвестиции удалено."
+                : "Банк удалён из списка";
+            SemanticScreenReader.Default.Announce(notice);
+        }
+        catch (Exception)
+        {
+            if (!Active(entry))
+                return;
+            error = "Результат пока неизвестен.";
+        }
+        finally
+        {
+            if (Active(entry))
+            {
+                busy = false;
+                pendingRemove = null;
+                review = null;
+                Render();
+            }
+        }
+    }
+
+    private void OpenToken(BankConnection selected, bool replace)
+    {
+        if (owner == null)
+            return;
+        review = selected;
+        replacing = replace;
+        login.ShowToken(owner, replace);
+        Render();
+    }
+
+    private async Task ConfirmReplaceAsync()
+    {
+        if (busy || owner == null)
+            return;
+        int entry = generation;
+        busy = true;
+        confirmingReplace = false;
+        Render();
+        try
+        {
+            var link = await workspace.Banks.ReplaceTokenAsync(owner, workspace.CeremonyToken);
+            if (!Active(entry))
+                return;
+            busy = false;
+            OpenToken(link, replace: true);
+        }
+        catch (Exception)
+        {
+            if (!Active(entry))
+                return;
+            error = "Результат пока неизвестен.";
+            busy = false;
+            Render();
+        }
+    }
+
+    private async Task SubmitTokenAsync()
+    {
+        if (busy || owner == null)
+            return;
+        if (!login.TryReadToken(out string token, out string message))
+        {
+            error = message;
+            Render();
+            return;
+        }
+
+        int entry = generation;
+        var current = workspace.Banks.Current?.Banks.Single(x => x.Bank.ProviderId == "tinvest_mcp");
+        busy = true;
+        login.Clear();
+        Render();
+        try
+        {
+            if (current is null)
+                throw new InvalidOperationException();
+            if (!replacing && current.State == "absent")
+            {
+                if (!settingsMode)
+                    await workspace.Banks.SaveFirstAsync(owner, "tinvest_mcp", workspace.CeremonyToken);
+                else
+                    await workspace.Banks.AddAsync(owner, "tinvest_mcp", workspace.CeremonyToken);
+                current = (await workspace.Banks.LoadAsync(owner, workspace.CeremonyToken))
+                    .Banks.Single(x => x.Bank.ProviderId == "tinvest_mcp");
+            }
+
+            var result = await workspace.Banks.SubmitTokenAsync(
+                owner, current.Generation, token, workspace.CeremonyToken);
+            token = string.Empty;
+            if (!Active(entry))
+                return;
+            if (result.State != "ready")
+            {
+                error = result.State == "unavailable"
+                    ? ProviderLoginView.RejectedToken
+                    : "Результат пока неизвестен.";
+                return;
+            }
+
+            notice = replacing ? "Токен Т-Инвестиции заменён." : "Т-Инвестиции подключены.";
+            SemanticScreenReader.Default.Announce(notice);
+            if (!settingsMode)
+            {
+                Exit(false);
+                return;
+            }
+        }
+        catch (Exception)
+        {
+            token = string.Empty;
+            if (!Active(entry))
+                return;
+            error = "Результат пока неизвестен.";
+        }
+        finally
+        {
+            if (Active(entry))
+            {
+                busy = false;
+                review = null;
+                replacing = false;
+                Render();
+            }
+        }
+    }
+
+    private async Task OpenLoginAsync(BankConnection selected)
+    {
+        if (owner == null)
+            return;
+        review = selected;
+        await login.ShowLoginAsync(workspace, owner, selected, workspace.CeremonyToken);
+        if (owner != null)
+            Render();
+    }
+
+    private async Task CancelLoginAsync()
+    {
+        try { await login.SendControlAsync(workspace, "cancel"); }
+        catch (Exception) { /* Отмена очищает локальный экран даже при обрыве. */ }
+        login.Clear();
+        review = null;
+        _ = LoadAsync();
+    }
+
+    /// <summary>Открывает чат сразу, не ожидая записи решения о пропуске.</summary>
     private void Exit(bool dismiss)
     {
-        if (workspace.Gate != WorkspaceGate.BankPrompt) return;
+        if (workspace.Gate != WorkspaceGate.BankPrompt)
+            return;
         string? subject = owner;
         ClearSensitive();
-        if (dismiss && subject != null) _ = DismissAsync(subject, workspace.CeremonyToken);
+        if (dismiss && subject != null)
+            _ = DismissAsync(subject, workspace.CeremonyToken);
         workspace.Gate = WorkspaceGate.Ready;
         workspace.Notify();
     }
 
-    /// <summary>ÐžÑÑ‚Ð°Ð²Ð»ÑÐµÑ‚ Ð¾Ñ‚Ð»Ð¾Ð¶ÐµÐ½Ð½ÑƒÑŽ ÑÐ¸Ð½Ñ…Ñ€Ð¾Ð½Ð¸Ð·Ð°Ñ†Ð¸ÑŽ ÐºÐ¾Ð¾Ñ€Ð´Ð¸Ð½Ð°Ñ‚Ð¾Ñ€Ñƒ Ð¿Ñ€Ð¸ Ð½ÐµÐ´Ð¾ÑÑ‚ÑƒÐ¿Ð½Ð¾ÑÑ‚Ð¸ ÑÐµÑ‚Ð¸.</summary>
+    /// <summary>Оставляет отложенную синхронизацию координатору при недоступности сети.</summary>
     private async Task DismissAsync(string subject, CancellationToken token)
     {
         try { await workspace.Banks.DismissAsync(subject, token); }
-        catch (Exception) { /* ÐžÑˆÐ¸Ð±ÐºÐ° Ð·Ð°Ð¿Ð¸ÑÐ¸ Ð½Ðµ Ð´Ð¾Ð»Ð¶Ð½Ð° Ð±Ð»Ð¾ÐºÐ¸Ñ€Ð¾Ð²Ð°Ñ‚ÑŒ Ñ‡Ð°Ñ‚. */ }
+        catch (Exception) { /* Ошибка записи не должна блокировать чат. */ }
     }
 
-    /// <summary>Ð¡Ð±Ñ€Ð°ÑÑ‹Ð²Ð°ÐµÑ‚ Ð²Ñ‹Ð±Ð¾Ñ€, Ð¿Ð¾Ð´Ñ‚Ð²ÐµÑ€Ð¶Ð´ÐµÐ½Ð¸Ðµ Ð¸ ÑƒÑÑ‚Ð°Ñ€ÐµÐ²ÑˆÐ¸Ðµ Ð¾Ð±Ñ€Ð°Ð±Ð¾Ñ‚Ñ‡Ð¸ÐºÐ¸ Ð¿Ñ€Ð¸ Ð²Ñ‹Ñ…Ð¾Ð´Ðµ Ð¸Ð»Ð¸ Ð±Ð»Ð¾ÐºÐ¸Ñ€Ð¾Ð²ÐºÐµ.</summary>
+    /// <summary>Сбрасывает выбор, вход, токен и устаревшие обработчики при выходе или блокировке.</summary>
     public void ClearSensitive()
     {
         generation++;
         read?.Cancel();
         read = null;
-        if (owner != null) workspace.Banks.ExitEntry();
+        login.Clear();
+        if (owner != null)
+            workspace.Banks.ExitEntry();
         owner = null;
-        checkedPrompt = busy = false;
-        review = null;
+        checkedPrompt = busy = adding = replacing = confirmingReplace = false;
+        review = pendingRemove = null;
         error = notice = null;
         stack.Clear();
+        _ = workspace.Banks.ClearSensitiveStateAsync();
     }
 }
-
