@@ -67,29 +67,50 @@ async def prepare(store: UserStore, subject: UUID, tier: str | None = None, mode
         changed = tier is not None and (not old or tier != old["tier"] or modes != old["modes"])
         if old and not changed and datetime.fromisoformat(old["expires_at"]) > now + _RENEW:
             return UUID(old["snapshot_id"])
-        rid = uuid4()
-        version = old["version"] + 1 if old else 1
-        body = {
-            "snapshot_id": str(rid), "version": version, "expires_at": (now + _LIFETIME).isoformat(),
-            "tier": tier if changed else old["tier"] if old else "Free",
-            "modes": modes if changed else old["modes"] if old else {},
-        }
-        if len(canonical(body)) > 65536:
-            raise ValueError("snapshot too large")
-        snapshot = {**body, "epoch": old["epoch"] + int(changed) if old else 1}
-        await db.execute(
-            """INSERT INTO owner_state(subject,kind,key_hash,version,payload_ciphertext)
-               VALUES ($1,'entitlements',$2,$3,$4) ON CONFLICT(subject,kind,key_hash)
-               DO UPDATE SET version=excluded.version,payload_ciphertext=excluded.payload_ciphertext""",
-            subject, _KEY, version, store.seal(snapshot, b"entitlements:" + subject.bytes),
+        return await _write_snapshot(
+            db, store, subject, now,
+            tier if changed else old["tier"] if old else "Free",
+            modes if changed else old["modes"] if old else {},
+            old["version"] + 1 if old else 1,
+            old["epoch"] + int(changed) if old else 1,
         )
-        await db.execute(
-            """INSERT INTO outbox(request_id,subject,kind,dedup_hash,payload_ciphertext)
-               VALUES ($1,$2,'entitlements',$3,$4)""",
-            rid, subject, hashlib.sha256(rid.bytes).digest(),
-            store.seal(body, b"entitlements:" + subject.bytes + rid.bytes),
-        )
-        return rid
+
+
+async def seed_registration(db: asyncpg.Connection, store: UserStore, subject: UUID) -> UUID:
+    """Сохраняет начальные права в транзакции вставки нового профиля."""
+    now = await db.fetchval("SELECT clock_timestamp()")
+    return await _write_snapshot(
+        db, store, subject, now, store.settings.default_tier, store.settings.default_modes, version=1, epoch=1,
+    )
+
+
+async def _write_snapshot(
+    db: asyncpg.Connection, store: UserStore, subject: UUID, now: datetime,
+    tier: str, modes: dict, version: int, epoch: int,
+) -> UUID:
+    """Записывает снимок и точное тело доставки под общей блокировкой профиля."""
+    rid = uuid4()
+    body = {
+        "snapshot_id": str(rid), "version": version, "expires_at": (now + _LIFETIME).isoformat(),
+        "tier": tier,
+        "modes": modes,
+    }
+    if len(canonical(body)) > 65536:
+        raise ValueError("snapshot too large")
+    snapshot = {**body, "epoch": epoch}
+    await db.execute(
+        """INSERT INTO owner_state(subject,kind,key_hash,version,payload_ciphertext)
+           VALUES ($1,'entitlements',$2,$3,$4) ON CONFLICT(subject,kind,key_hash)
+           DO UPDATE SET version=excluded.version,payload_ciphertext=excluded.payload_ciphertext""",
+        subject, _KEY, version, store.seal(snapshot, b"entitlements:" + subject.bytes),
+    )
+    await db.execute(
+        """INSERT INTO outbox(request_id,subject,kind,dedup_hash,payload_ciphertext)
+           VALUES ($1,$2,'entitlements',$3,$4)""",
+        rid, subject, hashlib.sha256(rid.bytes).digest(),
+        store.seal(body, b"entitlements:" + subject.bytes + rid.bytes),
+    )
+    return rid
 
 
 async def deliver(store: UserStore, settings: Settings, rid: UUID) -> bool:

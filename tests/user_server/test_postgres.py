@@ -50,8 +50,9 @@ def database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     schema = "users_" + uuid4().hex
     migration = Path(__file__).resolve().parents[2] / "src/infra/storage/postgres/user_server.sql"
     sql = migration.read_text(encoding="utf-8")
-    steps = ("apply_users", "apply_identity", "apply_banks")
+    steps = ("apply_users", "apply_identity", "apply_banks", "apply_providers")
     ddl = "\n".join(sql.split(f"\\if :{step}")[1].split("\\endif")[0].split("\\else")[0] for step in steps)
+    ddl += "\n" + sql.rsplit("\\if :apply_providers", 1)[1].split("\\endif")[0]
     connection = psycopg2.connect(dsn)
     try:
         assert connection.info.dbname == "postgres" and 150000 <= connection.server_version < 160000
@@ -410,12 +411,12 @@ def test_schema_history(service: tuple, monkeypatch: pytest.MonkeyPatch) -> None
     call = client.portal.call
     monkeypatch.setattr(Settings, "from_env", lambda: store.settings)
     monkeypatch.setattr(Settings, "verified_proof_key", lambda self: Ed25519PrivateKey.generate())
-    for versions in ([], [1], [2], [1, 3], [1, 2], [1, 2, 3, 4], [3, 1, 2]):
+    for versions in ([], [1], [2], [1, 3], [1, 2], [1, 2, 3], [1, 2, 4], [1, 2, 3, 4, 5], [3, 1, 2, 4]):
         call(store.pool.execute, "DELETE FROM schema_migrations")
         call(store.pool.execute, "INSERT INTO schema_migrations SELECT unnest($1::int[])", versions)
-        assert call(storage.supported_schema, store.pool) is (versions == [3, 1, 2])
+        assert call(storage.supported_schema, store.pool) is (versions == [3, 1, 2, 4])
         monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b"{}")))
-        if versions != [3, 1, 2]:
+        if versions != [3, 1, 2, 4]:
             with pytest.raises(ValueError, match="unsupported user schema"):
                 call(operator._run, "invalid")
             with (

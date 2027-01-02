@@ -15,7 +15,7 @@ from .factors import format_rfc3339
 from .identity import IdentityError, verify_device_certificate
 from .enrollment import complete_renewal, decode_csr, finish_issuance, verify_device_proof
 from .runtime_client import RuntimeProtocolError, validate_request_id
-from .sessions import SessionContext, request_digest, token_hash
+from .sessions import SessionContext, request_digest
 
 
 class Credentials(BaseModel):
@@ -307,14 +307,7 @@ async def register(request: Request) -> dict[str, str]:
     if not details.consent:
         raise HTTPException(422, "consent required")
     state = request.app.state
-    tokens = await state.sessions.register(identity, details.login, details.password, details.profile)
-    # Восстановление находит профиль даже при остановке между фиксацией регистрации и созданием снимка.
-    subject = await state.user_store.pool.fetchval(
-        "SELECT subject FROM sessions WHERE access_hash=$1", token_hash(tokens["access_token"]),
-    )
-    if subject is None:
-        raise IdentityError("invalid session")
-    rid = await entitlements.prepare(state.user_store, subject)
+    tokens, rid = await state.sessions.register(identity, details.login, details.password, details.profile)
     await entitlements.deliver(state.user_store, state.settings, rid)
     return tokens
 

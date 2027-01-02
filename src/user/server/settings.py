@@ -4,6 +4,7 @@ from base64 import b64decode
 from dataclasses import dataclass, field
 from functools import cached_property
 import hmac
+import json
 import os
 from pathlib import Path
 import stat
@@ -11,6 +12,24 @@ import stat
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+_ACTIONS = frozenset({"transfer_self", "transfer_third_party", "payment", "balance_distribution", "investment"})
+
+
+def _default_modes(raw: str) -> dict[str, str]:
+    """Разбирает объект JSON и отклоняет повторяющиеся ключи до преобразования в словарь."""
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        """Проверяет уникальность имён после декодирования JSON."""
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate USER_DEFAULT_MODES key")
+        return result
+
+    try:
+        return json.loads(raw or "{}", object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid USER_DEFAULT_MODES") from None
 
 
 def _read_key(path: Path) -> bytes:
@@ -49,9 +68,18 @@ class Settings:
     delivery_secret: str | None = field(default=None, repr=False)
     trusted_ca_files: tuple[Path, ...] = ()
     device_ca_file: Path | None = None
+    default_tier: str = "Free"
+    default_modes: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Отклоняет пустые секреты и несовместимые сроки действия."""
+        if self.default_tier not in ("Free", "Pro", "Max", "Ultra"):
+            raise ValueError("invalid USER_DEFAULT_TIER")
+        if not isinstance(self.default_modes, dict) or any(
+            action not in _ACTIONS or mode not in ("manual", "disabled")
+            for action, mode in self.default_modes.items()
+        ):
+            raise ValueError("invalid USER_DEFAULT_MODES")
         if not self.password.strip() or self.password.startswith("change_this_"):
             raise ValueError("USER_DB_PASSWORD is required")
         if len(self.state_key) != 32 or len(set(self.state_key)) < 2:
@@ -137,6 +165,8 @@ class Settings:
             Path(os.getenv("USER_CA_FILE", "/app/certs/ca.crt")),
             os.environ["USER_DB_PASSWORD"],
             _read_key(Path(os.environ["USER_STATE_KEY_FILE"])),
+            default_tier=os.getenv("USER_DEFAULT_TIER", "Free"),
+            default_modes=_default_modes(os.getenv("USER_DEFAULT_MODES", "")),
             runtime_socket=os.getenv("AGENT_RUNTIME_SOCKET", "/app/run/runtime.sock"),
             runtime_key_file=api,
             proof_key_file=proof,
