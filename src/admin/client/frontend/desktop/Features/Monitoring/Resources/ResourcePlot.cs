@@ -29,7 +29,6 @@ internal sealed class ResourcePlot : Control
         IBrush Brush(string key) => (IBrush)this.FindResource(ActualThemeVariant, key)!;
         var accent = Brush("AccentBrush");
         var alert = Brush("FailureBrush");
-        var muted = Brush("Muted");
         var empty = Brush("Outline");
         if (IsFocused)
             context.DrawRectangle(null, new Pen(accent, 2), new Rect(Bounds.Size).Deflate(1));
@@ -52,7 +51,7 @@ internal sealed class ResourcePlot : Control
         {
             double x = (pair.Columns - pair.Hints.Length + i) * width;
             DrawBar(x, pair.First.Samples[i], pair.First.Maximum, accent);
-            DrawBar(x + width / 2, pair.Second.Samples[i], pair.Second.Maximum, muted);
+            DrawBar(x + width / 2, pair.Second.Samples[i], pair.Second.Maximum, alert);
         }
 
         void DrawBar(double left, double? sample, double maximum, IBrush brush)

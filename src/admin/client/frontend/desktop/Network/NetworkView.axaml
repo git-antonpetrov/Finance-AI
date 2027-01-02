@@ -1,7 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="FinancialAdmin.Desktop.NetworkView" x:ClassModifier="internal">
-    <Grid RowDefinitions="Auto,Auto,*">
-        <StackPanel x:Name="Toolbar" Spacing="10">
+    <Grid>
+        <StackPanel x:Name="Toolbar" VerticalAlignment="Top" Spacing="10">
             <TextBlock x:Name="Title" Classes="heading"/>
             <TextBlock x:Name="Subtitle" Classes="muted" TextWrapping="Wrap"/>
             <DockPanel Margin="0,16,0,0">
@@ -25,14 +25,9 @@
             </WrapPanel>
             <TextBlock x:Name="Notice" Classes="muted" TextWrapping="Wrap" IsVisible="False"/>
         </StackPanel>
-        <Border x:Name="SelectionStrip" Grid.Row="1" Height="72" Padding="8,6" Margin="0,8,0,0"
-                Background="{DynamicResource PanelSurface}" BorderBrush="{DynamicResource Outline}" BorderThickness="1">
-            <ScrollViewer MaxHeight="60" VerticalScrollBarVisibility="Auto">
-                <Grid>
-                    <TextBlock x:Name="SelectionHint" Classes="muted" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="Selection" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                </Grid>
-            </ScrollViewer>
-        </Border>
+        <Border x:Name="SelectionPanel" Classes="card" VerticalAlignment="Bottom" HorizontalAlignment="Right"
+            Margin="8" MaxWidth="400" IsHitTestVisible="False" IsVisible="False">
+        <TextBlock x:Name="Selection" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+    </Border>
     </Grid>
 </UserControl>

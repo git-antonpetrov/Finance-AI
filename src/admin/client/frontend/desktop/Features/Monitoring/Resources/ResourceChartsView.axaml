@@ -32,7 +32,7 @@
                             <WrapPanel>
                                 <TextBlock Classes="h2" Text="{Binding Title}" IsVisible="{Binding Title, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Margin="0,0,18,0"/>
                                 <TextBlock Text="{Binding First.Title}" Margin="0,0,14,0" Foreground="{DynamicResource AccentBrush}"/>
-                                <TextBlock Text="{Binding Second.Title}" Foreground="{DynamicResource Muted}"/>
+                                <TextBlock Text="{Binding Second.Title}" Foreground="{DynamicResource FailureBrush}"/>
                             </WrapPanel>
                             <ui:ResourcePlot IsVisible="{Binding HasSamples}" Height="86" Focusable="True" AutomationProperties.Name="{Binding Description}"/>
                             <DockPanel>

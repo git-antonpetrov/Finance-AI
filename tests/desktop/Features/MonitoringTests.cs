@@ -797,6 +797,14 @@ public sealed class MonitoringTests
             window.UpdateLayout();
             var resources = Assert.IsType<ResourceChartsViewModel>(model.Report);
             Assert.Contains("0 –", resources.Groups[0].ScaleCaption);
+            Assert.True(window.TryFindResource("FailureBrush", window.ActualThemeVariant, out object? failObj));
+            var fail = Assert.IsAssignableFrom<ISolidColorBrush>(failObj).Color;
+            foreach (var group in resources.Groups)
+            {
+                var second = view.GetVisualDescendants().OfType<TextBlock>()
+                    .Single(block => block.Text == group.Second.Title);
+                Assert.Equal(fail, Assert.IsAssignableFrom<ISolidColorBrush>(second.Foreground).Color);
+            }
             Assert.All(view.GetVisualDescendants().OfType<ResourcePlot>().Where(item => item.DataContext is UsageMeter),
                 meter => Assert.False(meter.Focusable));
             var plot = view.GetVisualDescendants().OfType<ResourcePlot>().First(item => item.Bounds.Height >= 80);
