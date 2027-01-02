@@ -4,6 +4,7 @@ import base64
 import os
 from pathlib import Path
 import socket
+import struct
 import threading
 import time
 
@@ -13,10 +14,29 @@ import pytest
 
 from scripts.security.provider_publisher import load_config, publish_kind, reconcile
 from scripts.security.sign_connector_catalog import load_signer, read_high_water
+from src.common.wire import provider_control
 from src.common.wire.connector import verify_catalog
 from src.common.wire.provider_control import PublishRequest, PublishResponse, recv_frame, send_frame
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Блокировки и UDS проверяются в Linux")
+
+
+@pytest.fixture(autouse=True)
+def _allow_runner_uid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Допускает UID текущего процесса pytest на CI-раннере, где UID отличается от 10001."""
+    if os.name != "posix" or os.geteuid() == 10001:
+        return
+    expected = os.geteuid()
+
+    def _verify_test_peer(sock: socket.socket) -> None:
+        if sock.family != socket.AF_UNIX or not hasattr(socket, "SO_PEERCRED"):
+            raise PermissionError("Недоступна проверка локального процесса.")
+        credentials = struct.Struct("iII")
+        _, uid, _ = credentials.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+        if uid != expected:
+            raise PermissionError("Недопустимый UID локального процесса.")
+
+    monkeypatch.setattr(provider_control, "verify_peer", _verify_test_peer)
 
 _OWNER_A = "00000000-0000-4000-8000-00000000000a"
 _OWNER_B = "00000000-0000-4000-8000-00000000000b"

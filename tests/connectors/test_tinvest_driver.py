@@ -22,16 +22,36 @@ from src.common.wire.connector import (
 )
 from src.connectors.drivers import driver_envelope, parse_response
 from src.connectors.mcp import client as mcp, discovery
+from src.common.wire import provider_control
 from src.common.wire.provider_control import ControlRequest, ControlResponse, recv_frame, send_frame
 from src.connectors.mcp.tinvest_driver import (
     create_app, discover, handle_probe, resolve_method, serve_probe, token_name,
 )
 from src.connectors.mcp import token_store
 import socket
+import struct
 import threading
 from uuid import uuid4
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Права и UDS проверяются в Linux")
+
+
+@pytest.fixture(autouse=True)
+def _allow_runner_uid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Допускает UID текущего процесса pytest на CI-раннере, где UID отличается от 10001."""
+    if os.name != "posix" or os.geteuid() == 10001:
+        return
+    expected = os.geteuid()
+
+    def _verify_test_peer(sock: socket.socket) -> None:
+        if sock.family != socket.AF_UNIX or not hasattr(socket, "SO_PEERCRED"):
+            raise PermissionError("Недоступна проверка локального процесса.")
+        credentials = struct.Struct("iII")
+        _, uid, _ = credentials.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+        if uid != expected:
+            raise PermissionError("Недопустимый UID локального процесса.")
+
+    monkeypatch.setattr(provider_control, "verify_peer", _verify_test_peer)
 
 
 def _setup(directory: Path, handler, *, portfolio: bool = False) -> tuple[TestClient, dict, Path]:
