@@ -613,6 +613,7 @@ internal sealed class BankView : ContentView
         int entry = generation;
         if (state == "login_expired" || providerId == null)
         {
+            review = null;
             _ = LoadAsync();
             return;
         }

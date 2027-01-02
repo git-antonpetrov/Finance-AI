@@ -165,7 +165,7 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
             subject,
             entry,
             providerId,
-            state => state is "ready" or "unavailable" or "login_required" or "auth_required",
+            state => state is "ready" or "unavailable" or "login_required" or "auth_required" or "absent",
             cancellation,
             pollDelay);
         return RequireLink(current, providerId);

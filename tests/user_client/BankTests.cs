@@ -588,6 +588,38 @@ public sealed class BankTests
         Assert.DoesNotContain("AddPrivacy();", body);
     }
 
+    /// <summary>Сбрасывает подтверждение после истечения входа и сразу завершает ожидание на absent.</summary>
+    [Fact]
+    public async Task ExpiredLoginClearsReviewAndAbsentSettlesImmediately()
+    {
+        string bank = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Features/Account/BankView.cs"));
+        int finish = bank.IndexOf("private async Task FinishLoginAsync", StringComparison.Ordinal);
+        int cancel = bank.IndexOf("private async Task CancelLoginAsync", StringComparison.Ordinal);
+        Assert.True(finish >= 0 && cancel > finish);
+        string body = bank[finish..cancel];
+        int expired = body.IndexOf("state == \"login_expired\"", StringComparison.Ordinal);
+        int cleared = body.IndexOf("review = null;", expired, StringComparison.Ordinal);
+        int load = body.IndexOf("_ = LoadAsync();", expired, StringComparison.Ordinal);
+        Assert.True(expired >= 0 && cleared > expired && load > cleared);
+
+        int lists = 0;
+        var store = new MemoryStore();
+        var client = await ClientAsync(store, request =>
+        {
+            Assert.EndsWith("/banks/live/list", request.RequestUri!.AbsolutePath);
+            lists++;
+            return Reply(LiveList(false, sber: "absent", generation: 2));
+        });
+        var coordinator = new BankCoordinator(client, store);
+        await coordinator.LoadAsync("owner");
+        var started = DateTime.UtcNow;
+        var link = await coordinator.WaitUntilLoginSettledAsync(
+            "owner", "sber_web", default, TimeSpan.FromMilliseconds(500));
+        Assert.Equal("absent", link.State);
+        Assert.Equal(2, lists);
+        Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(2));
+    }
+
     /// <summary>Находит корень репозитория относительно каталога тестов.</summary>
     private static string RepoRoot()
     {
