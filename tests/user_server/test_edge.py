@@ -406,3 +406,29 @@ def test_android_assetlinks_public_exact_get(monkeypatch: pytest.MonkeyPatch) ->
         for invalid in (path + "/", path + "?query=1", path.replace("asset", "%61sset")):
             assert client.get(invalid).status_code == 404
     assert not captured
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_live_allowlist(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    """Проверяет точный набор путей и отсутствие пересылки при выключенном флаге."""
+    captured = {}
+    _install_upstream(monkeypatch, captured)
+    monkeypatch.setenv("USER_LIVE_PROVIDERS", str(enabled).lower())
+    monkeypatch.setenv("PROXY_USER_SECRET", _USER_SECRET)
+    headers = {"X-Proxy-Secret": _USER_SECRET, "X-Request-ID": str(uuid4()), **_cert_header()}
+    base = "/user/v1/banks/live/"
+    with TestClient(create_edge_app(), follow_redirects=False) as client:
+        for suffix in ("list", "connect", "login/start", "login/frame", "login/input", "token", "disconnect"):
+            captured.clear()
+            path = base + suffix
+            assert client.get(path, headers=headers).status_code == (405 if enabled else 404)
+            assert client.post(path + "/", headers=headers, json={}).status_code == 404
+            assert client.post(base + "probe", headers=headers, json={}).status_code == 404
+            assert not captured
+            response = client.post(path, headers=headers, json={})
+            assert response.headers["cache-control"] == "no-store"
+            if enabled:
+                assert response.status_code == 200 and captured["path"] == path
+            else:
+                assert response.status_code == 404 and not captured
+        assert client.post("/user/v1/banks/list", headers=headers, json={}).status_code == 200

@@ -57,19 +57,28 @@ async def execute(
     async with store.pool.acquire() as db, db.transaction():
         tx = IdentityTransaction(store, db)
         cached = await tx.request(request_id, digest)
-        if await lock_device(db, ctx.fingerprint) != ctx.subject:
-            raise IdentityError("invalid device")
-        await tx.owner(ctx.subject, ctx.security_version)
-        if not await db.fetchval(
-            """SELECT 1 FROM sessions WHERE fingerprint=$1 AND access_hash=$2 AND subject=$3
-               AND security_version=$4 AND revoked_at IS NULL AND access_expires_at > clock_timestamp()
-               FOR UPDATE""",
-            ctx.fingerprint, ctx.access_hash, ctx.subject, ctx.security_version,
-        ):
-            raise IdentityError("invalid session")
+        await revalidate(tx, ctx)
         if cached is not None:
             return cached
         body = await _apply(db, ctx.subject, operation, provider_id)
         response = {"status": 200, "body": body}
         await tx.finish_request(request_id, digest, response)
         return response
+
+
+LIVE_CATALOG = {**CATALOG, "tinvest_mcp": "Т-Инвестиции"}
+
+
+async def revalidate(tx: IdentityTransaction, ctx: SessionContext) -> None:
+    """Сверяет устройство, версию защиты и действующую пару под блокировкой."""
+    db = tx.db
+    if await lock_device(db, ctx.fingerprint) != ctx.subject:
+        raise IdentityError("invalid device")
+    await tx.owner(ctx.subject, ctx.security_version)
+    if not await db.fetchval(
+        """SELECT 1 FROM sessions WHERE fingerprint=$1 AND access_hash=$2 AND subject=$3
+           AND security_version=$4 AND revoked_at IS NULL AND access_expires_at > clock_timestamp()
+           FOR UPDATE""",
+        ctx.fingerprint, ctx.access_hash, ctx.subject, ctx.security_version,
+    ):
+        raise IdentityError("invalid session")
