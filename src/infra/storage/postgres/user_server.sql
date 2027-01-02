@@ -43,7 +43,7 @@ LOCK TABLE user_service.schema_migrations IN EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF ARRAY(SELECT version FROM user_service.schema_migrations ORDER BY version)
-        NOT IN (ARRAY[1], ARRAY[1, 2], ARRAY[1, 2, 3]) THEN
+        NOT IN (ARRAY[1], ARRAY[1, 2], ARRAY[1, 2, 3], ARRAY[1, 2, 3, 4]) THEN
         RAISE EXCEPTION 'Несовместимая версия схемы user_db';
     END IF;
 END
@@ -359,9 +359,52 @@ BEGIN
 END
 $$;
 \endif
+SELECT NOT EXISTS (SELECT FROM user_service.schema_migrations WHERE version = 4) AS apply_providers \gset
+\if :apply_providers
+CREATE TABLE user_service.provider_links (
+    subject uuid REFERENCES user_service.profiles(subject) ON DELETE CASCADE,
+    provider_id text CHECK (provider_id IN ('tbank_web', 'sber_web', 'alfa_web', 'vtb_web', 'tinvest_mcp')),
+    connection_id uuid UNIQUE NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    state text NOT NULL,
+    expires_at timestamptz,
+    applied_revision bigint,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (subject, provider_id)
+);
+-- Сохраняет задания очистки после удаления владельца.
+CREATE TABLE user_service.provider_jobs (
+    job_id uuid PRIMARY KEY,
+    subject uuid NOT NULL,
+    provider_id text NOT NULL,
+    connection_id uuid NOT NULL,
+    generation bigint NOT NULL,
+    kind text NOT NULL,
+    attempts int NOT NULL DEFAULT 0,
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz,
+    UNIQUE (connection_id, generation, kind)
+);
+CREATE INDEX provider_jobs_due ON user_service.provider_jobs (next_attempt_at) WHERE completed_at IS NULL;
+CREATE TABLE user_service.provider_publication_epochs (
+    kind text PRIMARY KEY CHECK (kind IN ('browser', 'mcp')),
+    epoch bigint NOT NULL DEFAULT 0,
+    applied_epoch bigint NOT NULL DEFAULT 0,
+    applied_revision bigint,
+    applied_digest text,
+    expires_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO user_service.provider_publication_epochs (kind) VALUES ('browser'), ('mcp');
+INSERT INTO user_service.provider_links (subject, provider_id, connection_id, generation, state)
+SELECT subject, provider_id, gen_random_uuid(), 1, 'saved' FROM user_service.bank_connections;
+\endif
+
 REVOKE ALL ON SCHEMA user_service FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
-REVOKE ALL ON ALL TABLES IN SCHEMA user_service
-    FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app;
+SELECT format('REVOKE ALL ON %s FROM PUBLIC, admin_app, vector_app, document_app, rag_api_app, runtime_app, user_app',
+              oid::regclass)
+FROM pg_class WHERE relnamespace='user_service'::regnamespace AND relkind IN ('r','p','v','m','f')
+    AND relname NOT IN ('provider_links','provider_jobs','provider_publication_epochs') \gexec
 GRANT USAGE ON SCHEMA user_service TO user_app;
 GRANT SELECT, INSERT, DELETE ON user_service.bank_connections TO user_app;
 GRANT SELECT, INSERT ON user_service.bank_onboarding TO user_app;
@@ -387,4 +430,72 @@ GRANT UPDATE (confirmed_at, activated_at, revoked_at) ON user_service.backup_set
 GRANT UPDATE (consumed_at, attempt_id) ON user_service.backup_codes TO user_app;
 GRANT UPDATE (secret_issued, response_ciphertext) ON user_service.request_receipts TO user_app;
 GRANT UPDATE (task_id, receipt_ciphertext, reconciled_at) ON user_service.decision_submissions TO user_app;
+\if :apply_providers
+GRANT SELECT, INSERT ON user_service.provider_links, user_service.provider_jobs,
+    user_service.provider_publication_epochs TO user_app;
+GRANT UPDATE (connection_id, generation, state, expires_at, applied_revision, updated_at)
+    ON user_service.provider_links TO user_app;
+GRANT UPDATE (attempts, next_attempt_at, completed_at) ON user_service.provider_jobs TO user_app;
+GRANT UPDATE (epoch, applied_epoch, applied_revision, applied_digest, expires_at, updated_at)
+    ON user_service.provider_publication_epochs TO user_app;
+\endif
+DO $$
+DECLARE
+    spec record;
+BEGIN
+    FOR spec IN SELECT * FROM (VALUES
+        ('user_service.provider_links'::regclass,
+         ARRAY['subject uuid!', 'provider_id text!', 'connection_id uuid!', 'generation bigint!', 'state text!',
+               'expires_at timestamp with time zone', 'applied_revision bigint', 'updated_at timestamp with time zone!=now()'],
+         ARRAY['PRIMARY KEY (subject, provider_id)', 'UNIQUE (connection_id)',
+               'FOREIGN KEY (subject) REFERENCES user_service.profiles(subject) ON DELETE CASCADE',
+               'CHECK ((generation > 0))',
+               $check$CHECK ((provider_id = ANY (ARRAY['tbank_web'::text, 'sber_web'::text, 'alfa_web'::text, 'vtb_web'::text, 'tinvest_mcp'::text])))$check$],
+         ARRAY['connection_id','generation','state','expires_at','applied_revision','updated_at']),
+        ('user_service.provider_jobs'::regclass,
+         ARRAY['job_id uuid!', 'subject uuid!', 'provider_id text!', 'connection_id uuid!', 'generation bigint!',
+               'kind text!', 'attempts integer!=0', 'next_attempt_at timestamp with time zone!=now()',
+               'completed_at timestamp with time zone'],
+         ARRAY['PRIMARY KEY (job_id)', 'UNIQUE (connection_id, generation, kind)'],
+         ARRAY['attempts','next_attempt_at','completed_at']),
+        ('user_service.provider_publication_epochs'::regclass,
+         ARRAY['kind text!', 'epoch bigint!=0', 'applied_epoch bigint!=0', 'applied_revision bigint',
+               'applied_digest text', 'expires_at timestamp with time zone', 'updated_at timestamp with time zone!=now()'],
+         ARRAY['PRIMARY KEY (kind)', $check$CHECK ((kind = ANY (ARRAY['browser'::text, 'mcp'::text])))$check$],
+         ARRAY['epoch','applied_epoch','applied_revision','applied_digest','expires_at','updated_at'])
+    ) AS expected(relation, columns, constraints, writable)
+    LOOP
+        IF ARRAY(
+            SELECT attname || ' ' || format_type(atttypid, atttypmod) || CASE WHEN attnotnull THEN '!' ELSE '' END
+                   || coalesce('=' || pg_get_expr(adbin, adrelid), '')
+            FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid=attrelid AND adnum=attnum
+            WHERE attrelid=spec.relation AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+        ) <> spec.columns OR ARRAY(
+            SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=spec.relation ORDER BY 1
+        ) <> ARRAY(SELECT unnest(spec.constraints) ORDER BY 1)
+        OR EXISTS (SELECT FROM pg_index WHERE indrelid=spec.relation AND NOT (indisvalid AND indisready))
+        OR NOT has_table_privilege('user_app', spec.relation, 'SELECT')
+        OR NOT has_table_privilege('user_app', spec.relation, 'INSERT')
+        OR has_table_privilege('user_app', spec.relation, 'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR has_any_column_privilege('user_app', spec.relation, 'REFERENCES')
+        OR EXISTS (
+            SELECT FROM pg_attribute WHERE attrelid=spec.relation AND attnum > 0 AND NOT attisdropped
+              AND has_column_privilege('user_app', spec.relation, attnum, 'UPDATE') <> (attname = ANY(spec.writable))
+        ) THEN
+            RAISE EXCEPTION 'Несовместимая структура или права %', spec.relation;
+        END IF;
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT FROM pg_index WHERE indexrelid='user_service.provider_jobs_due'::regclass
+            AND indrelid='user_service.provider_jobs'::regclass AND NOT indisunique AND indnatts=1
+            AND pg_get_indexdef(indexrelid, 1, false)='next_attempt_at'
+            AND pg_get_expr(indpred, indrelid)='(completed_at IS NULL)'
+    ) OR (SELECT count(*) FROM user_service.provider_publication_epochs) <> 2 THEN
+        RAISE EXCEPTION 'Несовместимый индекс заданий или набор эпох публикации';
+    END IF;
+END
+$$;
+\if :apply_providers
+INSERT INTO user_service.schema_migrations (version) VALUES (4);
+\endif
 COMMIT;

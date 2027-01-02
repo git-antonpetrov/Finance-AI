@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
+from . import entitlements
 from .factors import WebAuthnConfig, active_factor_methods, format_rfc3339, verify_enrolled_factor
 from .identity import IdentityError, login_identifier
 from .settings import Settings
@@ -139,7 +140,9 @@ class SessionService:
         """Сохраняет внутренний псевдоним расчёта пароля."""
         return await self.derive_password(password, salt)
 
-    async def register(self, fingerprint: bytes, login: str, password: str, profile: dict) -> dict[str, str]:
+    async def register(
+        self, fingerprint: bytes, login: str, password: str, profile: dict,
+    ) -> tuple[dict[str, str], UUID]:
         """Создаёт профиль, закрепляет устройство и открывает сессию одной транзакцией."""
         await self.store.count_attempt(fingerprint)
         subject, salt = uuid4(), secrets.token_bytes(16)
@@ -164,7 +167,8 @@ class SessionService:
             if created is None:
                 raise RegistrationConflict
             await db.execute("UPDATE devices SET subject=$2 WHERE fingerprint=$1", fingerprint, subject)
-            return await _issue(db, subject, fingerprint, 1, self.store.settings)
+            rid = await entitlements.seed_registration(db, self.store, subject)
+            return await _issue(db, subject, fingerprint, 1, self.store.settings), rid
 
     async def login(self, fingerprint: bytes, login: str, password: str) -> dict[str, str]:
         """Сверяет привязку и пароль; при включённом MFA возвращает ProofRequired без токенов."""

@@ -22,6 +22,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from . import entitlements
 from .factors import (
     WebAuthnConfig,
     active_factor_methods,
@@ -434,6 +435,7 @@ async def finish_issuance(
         raise IssuerUnavailable from None
     if fingerprint.hex() != data.get("fingerprint") or data.get("csr_sha256") != row["csr_sha256"].hex():
         raise IssuerUnavailable
+    snapshot_id = None
     async with store.pool.acquire() as db, db.transaction():
         tx = IdentityTransaction(store, db)
         current = await tx.attempt(attempt_id, row["csr_sha256"])
@@ -461,6 +463,7 @@ async def finish_issuance(
                     store.seal({"login": login_value.strip().casefold()}, b"login:" + subject.bytes),
                     admission_payload["consent_version"],
                 )
+                snapshot_id = await entitlements.seed_registration(db, store, subject)
                 contact = payload["contact"]
                 await tx.verified_contact(subject, contact["channel"], contact["value"])
                 await db.execute(
@@ -469,6 +472,8 @@ async def finish_issuance(
                     subject,
                 )
         device_id = await tx.bind(attempt_id, row["csr_sha256"], subject)
+    if snapshot_id is not None:
+        await entitlements.deliver(store, settings, snapshot_id)
     return 200, _bound_body(attempt_id, device_id, der, fingerprint, not_after)
 
 
