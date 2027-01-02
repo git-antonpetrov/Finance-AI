@@ -16,6 +16,18 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
     public bool Dismissed => dismissed;
     public string? Owner => owner;
 
+    /// <summary>Число попыток сверки списка в пределах бюджета публикации.</summary>
+    internal const int ConvergenceAttempts = 30;
+
+    /// <summary>Пауза между чтениями списка, чтобы не исчерпать лимит запросов.</summary>
+    internal static readonly TimeSpan ConvergencePollDelay = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Ширина CSS-кадра изолированного входа.</summary>
+    internal const int LoginFrameWidth = 720;
+
+    /// <summary>Высота CSS-кадра изолированного входа.</summary>
+    internal const int LoginFrameHeight = 1280;
+
     /// <summary>Загружает список текущего владельца и отбрасывает запоздалый ответ.</summary>
     public async Task<BankListResult> LoadAsync(string subject, CancellationToken cancellation = default)
     {
@@ -84,7 +96,11 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
 
     /// <summary>Отправляет свежий токен только в состоянии token_required нового поколения.</summary>
     public async Task<BankConnection> SubmitTokenAsync(
-        string subject, long expectedGeneration, string token, CancellationToken cancellation = default)
+        string subject,
+        long expectedGeneration,
+        string token,
+        CancellationToken cancellation = default,
+        TimeSpan? pollDelay = null)
     {
         await SetOwnerAsync(subject, cancellation);
         const string providerId = "tinvest_mcp";
@@ -110,8 +126,9 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
                 subject,
                 entry,
                 providerId,
-                state => state is "ready" or "unavailable" or "token_required",
-                cancellation);
+                state => state is "ready" or "unavailable" or "token_required" or "absent",
+                cancellation,
+                pollDelay);
             return RequireLink(current, providerId);
         }
         finally
@@ -134,6 +151,58 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
     public Task<BankLoginFrame> ReadLoginFrameAsync(
         string providerId, long generationValue, Guid loginId, CancellationToken cancellation = default) =>
         client.ReadLoginFrameAsync(providerId, generationValue, loginId, cancellation);
+
+    /// <summary>Ждёт устойчивое состояние банка после завершения изолированного входа.</summary>
+    public async Task<BankConnection> WaitUntilLoginSettledAsync(
+        string subject,
+        string providerId,
+        CancellationToken cancellation = default,
+        TimeSpan? pollDelay = null)
+    {
+        await SetOwnerAsync(subject, cancellation);
+        long entry = generation;
+        var current = await WaitUntilAsync(
+            subject,
+            entry,
+            providerId,
+            state => state is "ready" or "unavailable" or "login_required" or "auth_required",
+            cancellation,
+            pollDelay);
+        return RequireLink(current, providerId);
+    }
+
+    /// <summary>Останавливает опрос кадра, когда вход уже не показывает форму банка.</summary>
+    public static bool StopsLoginFramePoll(string state) =>
+        state is "verifying" or "publishing" or "ready" or "unavailable";
+
+    /// <summary>Возвращает владельца к списку, пока сервер публикует результат входа.</summary>
+    public static bool ReturnsFromLoginFrame(string state) =>
+        state is "verifying" or "publishing" or "ready";
+
+    /// <summary>Распознаёт истекший сеанс входа по коду 410 или detail login_expired.</summary>
+    public static bool IsExpiredLoginFault(AccountFault fault) =>
+        fault.Status == 410 || fault.Detail == "login_expired";
+
+    /// <summary>Переводит касание AspectFit в координаты кадра 720×1280.</summary>
+    public static (int X, int Y)? MapFrameTap(double tapX, double tapY, double viewWidth, double viewHeight)
+    {
+        if (viewWidth <= 0 || viewHeight <= 0)
+            return null;
+        double scale = Math.Min(viewWidth / LoginFrameWidth, viewHeight / LoginFrameHeight);
+        if (scale <= 0)
+            return null;
+        double displayWidth = LoginFrameWidth * scale;
+        double displayHeight = LoginFrameHeight * scale;
+        double offsetX = (viewWidth - displayWidth) / 2;
+        double offsetY = (viewHeight - displayHeight) / 2;
+        double localX = tapX - offsetX;
+        double localY = tapY - offsetY;
+        if (localX < 0 || localY < 0 || localX >= displayWidth || localY >= displayHeight)
+            return null;
+        int x = Math.Clamp((int)(localX / scale), 0, LoginFrameWidth - 1);
+        int y = Math.Clamp((int)(localY / scale), 0, LoginFrameHeight - 1);
+        return (x, y);
+    }
 
     /// <summary>Передаёт событие входа и при обрыве только перечитывает список.</summary>
     public async Task<BankLoginInputResult> SendLoginInputAsync(
@@ -241,23 +310,31 @@ public sealed class BankCoordinator(BankClient client, IProtectedStore store)
     }
 
     private async Task<BankListResult> WaitForStateAsync(
-        string subject, long entry, string providerId, string state, CancellationToken cancellation) =>
-        await WaitUntilAsync(subject, entry, providerId, value => value == state, cancellation);
+        string subject,
+        long entry,
+        string providerId,
+        string state,
+        CancellationToken cancellation,
+        TimeSpan? pollDelay = null) =>
+        await WaitUntilAsync(subject, entry, providerId, value => value == state, cancellation, pollDelay);
 
+    /// <summary>Перечитывает список до устойчивого состояния в пределах 15 секунд.</summary>
     private async Task<BankListResult> WaitUntilAsync(
         string subject,
         long entry,
         string providerId,
         Func<string, bool> ready,
-        CancellationToken cancellation)
+        CancellationToken cancellation,
+        TimeSpan? pollDelay = null)
     {
-        for (int attempt = 0; attempt < 40; attempt++)
+        TimeSpan delay = pollDelay ?? ConvergencePollDelay;
+        for (int attempt = 0; attempt < ConvergenceAttempts; attempt++)
         {
             cancellation.ThrowIfCancellationRequested();
             var current = await ReloadAsync(subject, entry, cancellation);
             if (ready(RequireLink(current, providerId).State))
                 return current;
-            await Task.Delay(50, cancellation);
+            await Task.Delay(delay, cancellation);
         }
 
         throw new TimeoutException("Состояние поставщика не подтверждено.");

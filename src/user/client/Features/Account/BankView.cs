@@ -28,6 +28,7 @@ internal sealed class BankView : ContentView
         this.workspace = workspace;
         this.settingsMode = settingsMode;
         Content = stack;
+        login.LoginEnded += OnLoginEnded;
         workspace.Lock.RegisterClear(ClearSensitive);
     }
 
@@ -294,7 +295,7 @@ internal sealed class BankView : ContentView
         }
         else
         {
-            AddPrivacy();
+            stack.Add(AccountChrome.Text(BankClient.Disclosure, 16, "Muted"));
             if (selected.State != "absent")
                 stack.Add(AccountChrome.Text(BankClient.StatusLabel(selected.State), 16, "Muted"));
             AddAction("Подключить", () => _ = ConnectAsync(selected), true);
@@ -524,8 +525,7 @@ internal sealed class BankView : ContentView
             return;
         if (!login.TryReadToken(out string token, out string message))
         {
-            error = message;
-            Render();
+            login.ShowError(message);
             return;
         }
 
@@ -555,9 +555,11 @@ internal sealed class BankView : ContentView
                 return;
             if (result.State != "ready")
             {
-                error = result.State == "unavailable"
+                error = result.State is "token_required" or "absent"
                     ? ProviderLoginView.RejectedToken
-                    : "Результат пока неизвестен.";
+                    : result.State == "unavailable"
+                        ? "Т-Инвестиции временно недоступны. Проверь статус позже."
+                        : "Результат пока неизвестен.";
                 return;
             }
 
@@ -596,6 +598,64 @@ internal sealed class BankView : ContentView
         await login.ShowLoginAsync(workspace, owner, selected, workspace.CeremonyToken);
         if (owner != null)
             Render();
+    }
+
+    /// <summary>Закрывает кадр входа и сверяет список, пока банк не станет устойчивым.</summary>
+    private void OnLoginEnded(string state) => _ = FinishLoginAsync(state);
+
+    /// <summary>Возвращает владельца к списку банков после кадра или истечения входа.</summary>
+    private async Task FinishLoginAsync(string state)
+    {
+        string? providerId = review?.Bank.ProviderId;
+        login.Clear();
+        if (owner == null)
+            return;
+        int entry = generation;
+        if (state == "login_expired" || providerId == null)
+        {
+            _ = LoadAsync();
+            return;
+        }
+
+        busy = true;
+        error = notice = null;
+        Render();
+        try
+        {
+            var link = await workspace.Banks.WaitUntilLoginSettledAsync(
+                owner, providerId, workspace.CeremonyToken);
+            if (!Active(entry))
+                return;
+            notice = link.State == "ready" ? "Готово" : BankClient.StatusLabel(link.State);
+            if (link.State == "ready")
+            {
+                review = null;
+                if (!settingsMode)
+                {
+                    Exit(false);
+                    SemanticScreenReader.Default.Announce("Готово");
+                    return;
+                }
+            }
+            else if (link.State is "login_required" or "auth_required")
+                review = workspace.Banks.Current?.Banks.Single(x => x.Bank.ProviderId == providerId);
+            else
+                review = null;
+        }
+        catch (Exception)
+        {
+            if (!Active(entry))
+                return;
+            error = "Результат пока неизвестен.";
+        }
+        finally
+        {
+            if (Active(entry))
+            {
+                busy = false;
+                Render();
+            }
+        }
     }
 
     private async Task CancelLoginAsync()

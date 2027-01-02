@@ -27,6 +27,7 @@ internal sealed class ProviderLoginView : ContentView
     private readonly Label status = AccountChrome.Text("", 16, "Muted");
     private readonly Label error = AccountChrome.Text("", 16, "Ink");
     private CancellationTokenSource? poll;
+    private AccountWorkspace? workspace;
     private string? owner;
     private string? providerId;
     private long generation;
@@ -35,10 +36,17 @@ internal sealed class ProviderLoginView : ContentView
     private int viewGeneration;
     private bool replaceMode;
 
+    /// <summary>Сообщает экрану банков, что опрос кадра завершён.</summary>
+    internal event Action<string>? LoginEnded;
+
     /// <summary>Создаёт закрытое поле токена и подписывается на очистку блокировки снаружи.</summary>
     public ProviderLoginView()
     {
         SemanticProperties.SetDescription(token, "Токен API Т-Инвестиции");
+        SemanticProperties.SetDescription(frame, "Кадр входа в банк");
+        var tap = new TapGestureRecognizer();
+        tap.Tapped += OnFrameTapped;
+        frame.GestureRecognizers.Add(tap);
         Content = stack;
         Clear();
     }
@@ -58,11 +66,15 @@ internal sealed class ProviderLoginView : ContentView
         RenderToken();
     }
 
+    /// <summary>Показывает локальную ошибку проверки токена на том же экране.</summary>
+    public void ShowError(string message) => error.Text = message;
+
     /// <summary>Открывает удалённый вход и начинает опрос кадров.</summary>
     public async Task ShowLoginAsync(
         AccountWorkspace workspace, string subject, BankConnection bank, CancellationToken cancellation)
     {
         Clear();
+        this.workspace = workspace;
         owner = subject;
         providerId = bank.Bank.ProviderId;
         generation = bank.Generation;
@@ -112,6 +124,10 @@ internal sealed class ProviderLoginView : ContentView
         return true;
     }
 
+    /// <summary>Переводит касание отображаемого кадра в координаты сервера.</summary>
+    internal static (int X, int Y)? MapFrameTap(double tapX, double tapY, double viewWidth, double viewHeight) =>
+        BankCoordinator.MapFrameTap(tapX, tapY, viewWidth, viewHeight);
+
     /// <summary>Отправляет касание по кадру, если вход ещё активен.</summary>
     public async Task TapAsync(AccountWorkspace workspace, int x, int y)
     {
@@ -133,6 +149,7 @@ internal sealed class ProviderLoginView : ContentView
         status.Text = string.Empty;
         error.Text = string.Empty;
         frame.Source = null;
+        workspace = null;
         owner = null;
         providerId = null;
         generation = 0;
@@ -170,6 +187,7 @@ internal sealed class ProviderLoginView : ContentView
         stack.Add(error);
     }
 
+    /// <summary>Читает кадры, пока вход активен, и останавливается на конечном состоянии или 410.</summary>
     private async Task PollAsync(AccountWorkspace workspace, int entry, CancellationToken cancellation)
     {
         while (!cancellation.IsCancellationRequested && entry == viewGeneration && providerId != null)
@@ -190,11 +208,21 @@ internal sealed class ProviderLoginView : ContentView
                 }
                 else
                     frame.Source = null;
-                if (snapshot.State is "ready" or "unavailable")
+                if (BankCoordinator.StopsLoginFramePoll(snapshot.State))
+                {
+                    LoginEnded?.Invoke(snapshot.State);
                     return;
+                }
             }
             catch (OperationCanceledException)
             {
+                return;
+            }
+            catch (AccountFault fault) when (BankCoordinator.IsExpiredLoginFault(fault))
+            {
+                if (entry != viewGeneration)
+                    return;
+                LoginEnded?.Invoke("login_expired");
                 return;
             }
             catch (Exception)
@@ -207,6 +235,19 @@ internal sealed class ProviderLoginView : ContentView
             try { await Task.Delay(400, cancellation); }
             catch (OperationCanceledException) { return; }
         }
+    }
+
+    /// <summary>Отправляет касание, если точка попала в отображаемый кадр.</summary>
+    private async void OnFrameTapped(object? _, TappedEventArgs e)
+    {
+        if (workspace is null || providerId is null)
+            return;
+        Point? point = e.GetPosition(frame);
+        if (point is null)
+            return;
+        if (MapFrameTap(point.Value.X, point.Value.Y, frame.Width, frame.Height) is not { } mapped)
+            return;
+        await TapAsync(workspace, mapped.X, mapped.Y);
     }
 
     private async Task SendAsync(AccountWorkspace workspace, JsonObject @event)
