@@ -10,7 +10,7 @@ internal sealed class SettingsView : Grid
     private static readonly (string Id, string Title)[] Sections =
     [
         ("profile", "Профиль"),
-        ("banks", "Банки"),
+        ("banks", "Банки и инвестиции"),
         ("password", "Пароль"),
         ("contacts", "Контакты"),
         ("totp", "Приложение"),
@@ -146,6 +146,7 @@ internal sealed class SettingsView : Grid
         {
             await workspace.Session.LockAsync(true);
             workspace.ClearSecrets();
+            banks.ClearSensitive();
             workspace.Profile = null;
             workspace.Gate = WorkspaceGate.SignIn;
             workspace.Notify();
@@ -613,5 +614,6 @@ internal sealed class SettingsView : Grid
         workspace.Setup = null;
         workspace.Grant = null;
         workspace.Grants.Clear();
+        banks.ClearSensitive();
     }
 }

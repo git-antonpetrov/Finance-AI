@@ -170,6 +170,8 @@ internal sealed class AdaptiveShell : ContentPage
             providerMasked = true;
             curtain.IsVisible = false;
             frame.IsVisible = false;
+            bankView.ClearSensitive();
+            settings.CloseBanks();
             return;
         }
 #endif
@@ -196,6 +198,7 @@ internal sealed class AdaptiveShell : ContentPage
     {
         bankView.ClearSensitive();
         settings.CloseBanks();
+        _ = workspace.Banks.ClearSensitiveStateAsync();
         chat.Reset();
         analytics.Reset();
         chatView.ClearSensitive();
@@ -292,6 +295,9 @@ internal sealed class AdaptiveShell : ContentPage
         }
         else if (workspace.Gate is WorkspaceGate.SignIn or WorkspaceGate.Onboarding or WorkspaceGate.Recovery)
         {
+            bankView.ClearSensitive();
+            settings.CloseBanks();
+            _ = workspace.Banks.ClearSensitiveStateAsync(logout: workspace.Gate == WorkspaceGate.SignIn);
             if (workspaceReady)
             {
                 workspaceReady = false;
@@ -322,15 +328,23 @@ internal sealed class AdaptiveShell : ContentPage
         await analyticsView.ActivateAsync();
     }
 
+    /// <summary>Ведёт возврат по карте первого входа и настроек, не запирая пользователя до чата.</summary>
     protected override bool OnBackButtonPressed()
     {
-        if (workspace.Gate == WorkspaceGate.BankPrompt) return bankView.HandleBack();
-        if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && settings.HandleBankBack()) return true;
+        if (workspace.Gate == WorkspaceGate.BankPrompt)
+            return bankView.HandleBack();
+        if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && settings.HandleBankBack())
+            return true;
         if (workspace.Gate == WorkspaceGate.Ready && selected == 2 && workspace.SettingsSection != "profile" &&
             !workspace.Wide)
         {
             workspace.SettingsSection = "profile";
             settings.Render();
+            return true;
+        }
+        if (workspace.Gate == WorkspaceGate.Ready && selected == 2)
+        {
+            Select(0);
             return true;
         }
         return base.OnBackButtonPressed();
