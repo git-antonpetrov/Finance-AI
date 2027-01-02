@@ -10,7 +10,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.common.wire.connector import ExternalTool, canonical_json, decode_json
+from src.common.wire.connector import (
+    BANK_PROVIDERS, ExternalTool, canonical_json, decode_json, provider_action, provider_schemas,
+)
 from ...privacy import TOKEN_REGEX, UNTRUSTED_REF_PLACEHOLDER, PrivacyPrincipal
 from ...shared.models import ModelCallError
 from ...tools.connectors.runtime import DynamicRuntime
@@ -42,6 +44,12 @@ def descriptors(catalog: dict[str, ExternalTool]) -> list[dict]:
     tools = []
     for item in catalog.values():
         descriptor = item.model_dump(mode="json", include=fields)
+        if item.provider_id in BANK_PROVIDERS:
+            action = provider_action(item.provider_id, item.tool_id, item.owners[0], item.connection_id)
+            if action in {"prepare", "accounts"}:
+                continue
+            if action == "commit":
+                descriptor["input_schema"] = provider_schemas(item.provider_id, "prepare")[1]
         if item.kind == "sandbox":
             if item.tool_id.startswith("digital_demo.simulate."):
                 descriptor["input_schema"] = digital_planning.author_schema()
@@ -84,7 +92,8 @@ class Budget:
 
     def admit(self, tool: ExternalTool, arguments: dict, cancel: str | None) -> None:
         """Ограничивает число команд и исключает повтор той же записи после подтверждения."""
-        if self.calls >= MAX_TOOLS or remaining_time() <= 15:
+        cost = 2 if tool.provider_id in BANK_PROVIDERS and tool.effect == "write" else 1
+        if self.calls + cost > MAX_TOOLS or remaining_time() <= 15:
             raise PlanLimit
         if tool.effect == "write":
             digest = hashlib.sha256(canonical_json({
@@ -93,7 +102,7 @@ class Budget:
             if digest in self.writes:
                 raise PlanLimit
             self.writes.append(digest)
-        self.calls += 1
+        self.calls += cost
 
     def observe(self, outcome: dict) -> dict:
         """Исключает идентификатор операции и токены другой области из входа модели."""

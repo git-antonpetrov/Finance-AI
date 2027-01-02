@@ -9,7 +9,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
-from src.common.wire.connector import canonical_json
+from src.common.wire.connector import BANK_PROVIDERS, canonical_json, decode_json, preview_digest
 
 from ..agents.analytics.cards import cards_from_result, utc_stamp
 from ..privacy.detector import PrivacyDetector
@@ -39,10 +39,21 @@ def _text(value: Any) -> str:
 def _terms(draft: dict) -> dict:
     """Берёт только известные условия из сохранённого проекта."""
     args = draft["arguments"]
+    action = draft["tool_id"]
+    if draft.get("verified_preparation") and draft.get("provider_id") in BANK_PROVIDERS:
+        if args["intent_digest_value"] != preview_digest(args["snapshot"], args["ref"], args["preview"]):
+            raise HistoryError(409, "incomplete_terms")
+        intent = decode_json(args["preview"].encode())
+        action, fields = intent["action"], intent["fields"]
+        source = fields.get("source") or fields.get("source_account")
+        recipient = fields.get("recipient") or fields.get("destination")
+        if any(_text(value) != value for value in fields.values()):
+            raise HistoryError(409, "incomplete_terms")
+        args = dict(fields, recipient=recipient, conditions=f"Источник: {source}" if source else None)
     terms = {key: _text(args.get(key)) or None for key in (
         "recipient", "amount", "currency", "fee", "conditions", "risk",
     )}
-    terms["action"] = _text(draft["tool_id"])
+    terms["action"] = _text(action)
     for key in ("amount", "fee"):
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", terms[key] or ""):
             terms[key] = None
