@@ -26,6 +26,7 @@ from src.common.wire.connector import (
     mcp_declaration,
     mcp_payload,
     parse_request,
+    preview_digest,
     provider_schemas,
     provider_tool_id,
     validate_payload,
@@ -34,6 +35,71 @@ from src.common.wire.connector import (
     verify_catalog,
     verify_request,
 )
+
+
+@pytest.mark.parametrize("provider", ["tbank_web", "sber_web", "alfa_web", "vtb_web"])
+def test_prepare_v2(provider: str) -> None:
+    """Проверяет подписанную подготовку, привязку условий и совместимость со схемой отправки."""
+    domain, inputs, outputs = provider_schemas(provider, "prepare")
+    assert outputs == provider_schemas(provider, "commit")[1]
+    tool_id = provider_tool_id(provider, "prepare", "alice", "one")
+    if provider == "tbank_web":
+        assert tool_id == "tbank_web.prepare.16c074d1bc9b69ea1eecebaa"
+    declaration = dict(
+        tool_id=tool_id, domain=domain, version=1, provider_id=provider, owners=["alice"], connection_id="one",
+        effect="read", description="Подготовить", input_schema=inputs, output_schema=outputs,
+    )
+    body = dict(protocol=2, kind="browser", revision=1, expires_at=int(time.time()) + 60, tools=[declaration])
+    signer = Ed25519PrivateKey.generate()
+    catalog = verify_catalog(_signed(signer, body), "browser", _key(signer))
+    args = {"snapshot": "a" * 64, "ref": "r1"}
+    request = parse_request(dict(
+        protocol=2, authorization={"mode": "read"}, client_id="alice", connection_id="one", provider_id=provider,
+        tool_id=tool_id, operation_id="op", arguments=args, digest=catalog.digest,
+    ))
+    tool = verify_request(catalog, request, "execute")
+    fields = dict(amount="1.00", currency="RUB", fee="0", recipient="shop")
+    data = args | {
+        "preview": '{"action":"payment","fields":{"amount":"1.00","currency":"RUB","fee":"0","recipient":"shop"}}',
+        "intent_digest_value": "6a0d74749780779cdadc38902cfebe273b08972e40f69d7cbd8ef2a1a35637f3",
+    }
+    result = WireResult(operation_id="op", status="succeeded", data=data)
+    validate_result(tool, request, result)
+    for change in ({"snapshot": "g" * 64}, {"ref": 1}, {"preview": "x"}, {"intent_digest_value": "0" * 64}):
+        with pytest.raises(ValueError):
+            verify_request(catalog, request.model_copy(update={"arguments": args | change}), "execute")
+    for change in ({"extra": 1}, {"ref": "r2"}, {"snapshot": "b" * 64}, {"intent_digest_value": "0" * 64},
+                   {"preview": data["preview"].replace('"0"', '"1"')}):
+        with pytest.raises(ValueError):
+            validate_result(tool, request, result.model_copy(update={"data": data | change}))
+    for invalid in (dict(amount="1", currency="RUB", recipient="shop"), fields | {"amount": "0.00"},
+                    fields | {"fee": "-1"}, fields | {"amount": "1.234"}, fields | {"extra": "x"}):
+        preview = canonical_json({"action": "payment", "fields": invalid}).decode()
+        changed = dict(args, preview=preview, intent_digest_value=preview_digest(**args, preview=preview))
+        with pytest.raises(ValueError):
+            validate_result(tool, request, result.model_copy(update={"data": changed}))
+    for change in ({"effect": "write", "supports_status": True}, {"input_schema": outputs}):
+        with pytest.raises(ValueError):
+            CatalogV2.model_validate(body | {"tools": [declaration | change]})
+
+
+@pytest.mark.parametrize(("provider", "action", "inputs", "outputs"), [
+    ("sber_web", "observe", {}, {"snapshot": "0" * 64, "controls": [], "summary": "ok"}),
+    ("vtb_web", "navigate", {"snapshot": "0" * 64, "ref": "x", "action": "open"},
+     {"snapshot": "1" * 64, "controls": [{"ref": "y", "role": "link", "label": "ok"}], "summary": "ok"}),
+    ("tinvest_mcp", "accounts", {}, {"accounts": [{"account_id": "a"}]}),
+    ("tinvest_mcp", "portfolio", {"account_id": "a"}, {"total": "1.00", "currency": "RUB"}),
+])
+def test_managed_schemas(provider: str, action: str, inputs: dict, outputs: dict) -> None:
+    """Сохраняет закрытые контракты чтения управляемых поставщиков."""
+    _, input_schema, output_schema = provider_schemas(provider, action)
+    for schema, value in ((input_schema, inputs), (output_schema, outputs)):
+        validate_payload(schema, value)
+        with pytest.raises(ValueError):
+            validate_payload(schema, value | {"url": "https://example.org"})
+        for field in value:
+            with pytest.raises(ValueError):
+                validate_payload(schema, value | {field: False})
 
 
 def _body(revision: int = 1, *, kind: str = "api") -> dict:
