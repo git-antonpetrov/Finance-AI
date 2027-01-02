@@ -4,8 +4,8 @@ import argparse
 import asyncio
 import os
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -20,8 +20,9 @@ from src.common.wire.connector import (
 )
 
 from ..service import authorize_driver_tool, read_message, serve
-from .banks import ORIGINS, BankUnavailable, open_page, visit
-from .interaction import BrowserLeaseRegistry, commit, get_status, interact
+from .banks import ORIGINS, BankUnavailable, LoginRequired, open_page, session_state, visit
+from .interaction import BrowserLeaseRegistry, commit, get_status, interact, prepare
+from .owner_login import OwnerLogin
 from .profiles import Profile
 
 
@@ -29,17 +30,37 @@ def create_app(provider: str, key: str, catalog: Path) -> FastAPI:
     """Закрепляет драйвер за одним источником и проверяет полномочия до открытия профиля."""
     origin = ORIGINS[provider]
     leases = BrowserLeaseRegistry()
+    control = os.getenv("BROWSER_CONTROL_SOCKET")
+    check = os.getenv("BROWSER_CHECK_SOCKET")
+    if bool(control) != bool(check) or control and control == check:
+        raise ValueError("Нужны отдельные сокеты управления и проверки.")
+    manager = OwnerLogin(provider, Path(check), leases) if check else None
+
+    @contextmanager
+    def credential(profile: Profile) -> Iterator[None]:
+        """Отзывает управляемую сессию при запросе повторного входа под той же блокировкой."""
+        with profile.lock():
+            try:
+                yield
+            except LoginRequired:
+                if manager:
+                    profile.revoke()
+                raise
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         """Отслеживает отзыв профиля и закрывает браузеры при остановке драйвера."""
         try:
-            async with asyncio.TaskGroup() as tasks:
+            listener = manager.listen(Path(control)) if manager else nullcontext()
+            async with listener, asyncio.TaskGroup() as tasks:
+                expiry = tasks.create_task(manager.monitor()) if manager else None
                 monitor = tasks.create_task(leases.monitor())
                 try:
                     yield
                 finally:
                     monitor.cancel()
+                    if expiry:
+                        expiry.cancel()
         finally:
             await leases.reap(shutdown=True)
 
@@ -75,18 +96,37 @@ def create_app(provider: str, key: str, catalog: Path) -> FastAPI:
             raise HTTPException(403, "operation_not_allowed") from None
         rejected = WireResult(operation_id=command.operation_id, status="rejected", data={})
         uncertain = WireResult(operation_id=command.operation_id, status="uncertain", data={})
-        if action not in {"accounts", "observe", "navigate", "commit"}:
+        if action not in {"accounts", "observe", "navigate", "prepare", "commit"}:
             return rejected
         fallback = uncertain if action == "commit" else rejected
         lease = None
         keep = False
         try:
+            generation = None
+            owner, connection = command.client_id, command.connection_id
+            if manager:
+                if action == "accounts" or (owner, connection) in manager.sessions:
+                    return rejected
+                generation = await manager.admission.check(owner, connection, 0)
+                await manager.admission.check(owner, connection, generation, "use")
+
+            async def submit() -> None:
+                """Повторно проверяет поколение и каталог перед резервированием POST."""
+                if manager:
+                    await manager.admission.check(owner, connection, generation, "submit")
+                authorize()
+
             await leases.reap()
             lease = leases.acquire(command.client_id, provider, command.connection_id)
             lease.busy = True
             profile = Profile(command.client_id, provider, command.connection_id)
-            with profile.lock():
+            with credential(profile):
+                if manager and (owner, connection) in manager.sessions:
+                    return rejected
                 state = profile.load()
+                if manager and (profile.generation != generation or lease.generation not in (None, generation)):
+                    return fallback
+                lease.generation = generation
                 if not isinstance(state, dict) or lease.expired():
                     return fallback
                 lease.bind(profile)
@@ -102,7 +142,9 @@ def create_app(provider: str, key: str, catalog: Path) -> FastAPI:
                                 if lease.page is None:
                                     return rejected
                                 fallback = rejected
-                                state = await commit(lease, command.arguments, command.operation_id, authorize)
+                                state = await commit(lease, command.arguments, command.operation_id, submit)
+                                if manager:
+                                    state = session_state(state, provider)
                                 profile.save(state)
                                 lease.bind(profile)
                                 record = profile.lookup(command.operation_id)
@@ -116,17 +158,22 @@ def create_app(provider: str, key: str, catalog: Path) -> FastAPI:
                         data, updated = await visit(provider, state)
                     else:
                         if lease.page is None:
-                            if action == "navigate":
+                            if action != "observe":
                                 return rejected
                             await open_page(lease, state)
-                        data, updated = await interact(lease, command.arguments if action == "navigate" else None)
+                        if action == "prepare":
+                            data, updated = await prepare(lease, command.arguments), state
+                        else:
+                            data, updated = await interact(lease, command.arguments if action == "navigate" else None)
                     if status == "succeeded":
                         validate_payload(provider_schemas(provider, action)[2], data)
+                    if manager:
+                        await manager.admission.check(owner, connection, generation, "return")
                     authorize()
                     if lease.expired() or lease.refused:
                         return uncertain if action == "commit" else rejected
                     if action != "commit":
-                        profile.save(updated)
+                        profile.save(session_state(updated, provider) if manager else updated)
                         lease.bind(profile)
                         lease.touched_at = time.monotonic()
                         keep = action != "accounts"

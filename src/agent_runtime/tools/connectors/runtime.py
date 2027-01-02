@@ -14,11 +14,11 @@ from uuid import uuid4
 
 from src.common.wire.connector import (
     DelegationProof, DriverRequestV2, ExternalTool, ExternalToolV2, WireResult, canonical_json, intent_digest,
-    validate_arguments, validate_payload,
+    BANK_PROVIDERS, provider_action, provider_tool_id, validate_arguments, validate_payload, validate_result,
 )
 
 from . import reconciliation, selection
-from .gateway import ExternalDenied, ExternalGateway, ExternalUncertain
+from .gateway import ExternalDenied, ExternalGateway, ExternalUncertain, _request
 from ...agents.supervisor.policy import Capability, EvidenceSource, Operation, PolicyEngine
 from ...privacy import TOKEN_REGEX, PrivacyEngine, PrivacyError, PrivacyPrincipal, PrivacyScope, TrustZone
 from ...privacy.models import SAFE_PLACEHOLDERS, EntityCategory
@@ -89,6 +89,15 @@ class _EvidenceSnapshot:
 
 
 ProofIssuer = Callable[[DriverRequestV2, Grant], DelegationProof]
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """Передаёт проверенный ответ драйвера вне аргументов модели."""
+
+    tool: ExternalToolV2
+    principal: PrivacyPrincipal
+    arguments: dict
 
 
 class DynamicRuntime:
@@ -230,10 +239,45 @@ class DynamicRuntime:
         self.privacy.validate_llm_egress(instruction="", message=json.dumps(data, ensure_ascii=False), principal=scope)
         return data
 
+    def prepare_commit(self, tool: ExternalTool, arguments: dict, principal: PrivacyPrincipal) -> _Prepared:
+        """Получает условия через подписанную пару инструментов одного снимка."""
+        owner = principal.owner_client_id
+        provider, connection = tool.provider_id, tool.connection_id
+        catalog = self.available(owner)
+        sibling_id = provider_tool_id(provider, "prepare", owner, connection)
+        sibling = catalog.get(sibling_id)
+        if (
+            provider not in BANK_PROVIDERS or not isinstance(tool, ExternalToolV2)
+            or provider_action(provider, tool.tool_id, owner, connection) != "commit"
+            or catalog.get(tool.tool_id) != tool or tool.effect != "write" or tool.delegated_write
+            or not tool.supports_status or tool.disclose or not isinstance(sibling, ExternalToolV2)
+            or sibling.tool_id != sibling_id or sibling.effect != "read" or sibling.disclose
+            or sibling.provider_id != provider or sibling.connection_id != connection
+            or sibling.owners != [owner] or tool.owners != [owner] or sibling.digest != tool.digest
+            or arguments.keys() != {"snapshot", "ref"}
+        ):
+            raise ExternalDenied("Нет согласованной пары инструментов.")
+        try:
+            selection = self._resolve(sibling, arguments, principal, ())
+        except PrivacyError:
+            raise ExternalDenied("Недопустимые аргументы.") from None
+        operation = str(uuid4())
+        request = _request(sibling, owner, selection, operation, "execute", False, None)
+        try:
+            reply = self.gateway.call(sibling, client_id=owner, arguments=selection, operation_id=operation)
+        except ExternalUncertain:
+            raise ExternalDenied("Нет проверенных условий.") from None
+        validate_result(sibling, request, reply)
+        if reply.status != "succeeded":
+            raise ExternalDenied("Нет проверенных условий.")
+        validate_arguments(tool, reply.data)
+        return _Prepared(tool, principal, dict(reply.data))
+
     def run(
         self, tool: ExternalTool, *, principal: PrivacyPrincipal, arguments: dict,
         allowed_tokens: tuple[str, ...], cancel_operation_id: str | None = None,
         authorize: Callable[[str, str, postgres.Connection], None] | None = None,
+        prepared: _Prepared | None = None,
     ) -> dict[str, Any]:
         """Выполняет чтение или создаёт проект с точной версией каталога и параметрами."""
         if tool.domain == "knowledge":
@@ -242,6 +286,18 @@ class DynamicRuntime:
         client_id = principal.owner_client_id
         try:
             if tool.effect == "write" and self.available(client_id).get(tool.tool_id) != tool:
+                return _failure()
+            action = None
+            if tool.provider_id in BANK_PROVIDERS:
+                action = provider_action(tool.provider_id, tool.tool_id, client_id, tool.connection_id)
+                if action in {"prepare", "accounts"}:
+                    return _failure()
+                if action == "commit" and (
+                    not isinstance(prepared, _Prepared) or prepared.tool != tool or prepared.principal != principal
+                    or prepared.arguments != arguments or cancel_operation_id
+                ):
+                    return _failure()
+            if prepared is not None and action != "commit":
                 return _failure()
             if cancel_operation_id:
                 try:
@@ -258,8 +314,19 @@ class DynamicRuntime:
                 ):
                     return _failure()
                 resolved = {}
+            elif prepared is not None:
+                validate_arguments(tool, arguments)
+                resolved = arguments
             else:
-                resolved = self._resolve(tool, arguments, principal, allowed_tokens)
+                try:
+                    resolved = self._resolve(tool, arguments, principal, allowed_tokens)
+                except (ExternalDenied, PrivacyError):
+                    if action == "navigate" and arguments.get("action") == "fill":
+                        return {
+                            "status": "clarify",
+                            "message": "Заполни защищённое поле в банке самостоятельно и обнови снимок страницы.",
+                        }
+                    raise
             if tool.effect == "read":
                 reply = self.gateway.call(tool, client_id=client_id, arguments=resolved, operation_id=operation_id)
                 return _result(tool.tool_id, operation_id, reply.status, self._safe_data(reply, principal), read=True)
@@ -271,6 +338,8 @@ class DynamicRuntime:
                 "domain": tool.domain, "arguments": arguments, "expires_at": expiry,
                 "cancel_operation_id": cancel_operation_id,
             }
+            if prepared is not None:
+                draft["verified_preparation"] = True
             draft_hash = hashlib.sha256(canonical_json(draft)).hexdigest()
             tokens = [arguments[key] for key in tool.disclose if key in arguments]
             self.privacy.create_draft_binding(
@@ -281,10 +350,14 @@ class DynamicRuntime:
             pre_commit = (lambda db: authorize(tool.tool_id, tool.domain, db)) if authorize is not None else None
             state = {"draft": draft, "status": "draft", "tokens": tokens, "guarded": authorize is not None}
             self._save(state, principal, pre_commit=pre_commit)
+            confirmation = {**draft, "draft_hash": draft_hash, "disclose": tool.disclose}
+            if prepared is not None:
+                # Решение владельца читает условия только из зашифрованного журнала.
+                confirmation = {key: confirmation[key] for key in ("operation_id", "draft_hash", "expires_at")}
             return {
                 "status": "awaiting_confirmation", "requires_confirmation": True,
                 "message": "Подтверди отмену операции." if cancel_operation_id else "Подтверди операцию.",
-                "confirmation": {**draft, "draft_hash": draft_hash, "disclose": tool.disclose},
+                "confirmation": confirmation,
             }
         except (ValueError, PrivacyError):
             return _failure()
@@ -386,7 +459,13 @@ class DynamicRuntime:
                     method, arguments = "cancel", {}
                 else:
                     method = "execute"
-                    arguments = self._resolve(tool, draft["arguments"], principal, tuple(state["tokens"]))
+                    if tool.provider_id in BANK_PROVIDERS:
+                        if not draft.get("verified_preparation"):
+                            return self._reject(state, principal, previous)
+                        arguments = draft["arguments"]
+                        validate_arguments(tool, arguments)
+                    else:
+                        arguments = self._resolve(tool, draft["arguments"], principal, tuple(state["tokens"]))
                 self.privacy.consume_draft_binding(
                     operation_id=operation_id, client_id=client_id, thread_id=principal.scope_id,
                     domain=tool.domain, draft_hash=hashlib.sha256(canonical_json(draft)).hexdigest(),

@@ -970,6 +970,10 @@ class Supervisor:
     ) -> dict:
         """Проверяет разрешение, компилирует учебную программу и передаёт вызов в журнал."""
         options = dict(principal=principal, allowed_tokens=tokens, cancel_operation_id=cancel)
+        if tool.provider_id in BANK_PROVIDERS and tool.effect == "write" and not cancel:
+            prepared = self._dynamic.prepare_commit(tool, arguments, principal)
+            options["prepared"] = prepared
+            arguments = prepared.arguments
         if tool.effect == "write":
             authorize = self._authorization(principal, tool.provider_id, arguments, cancel)
             if authorize:

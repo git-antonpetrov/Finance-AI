@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 from scripts.security.build_provider_catalog import declarations
 from src.common.wire.connector import BANK_PROVIDERS, CatalogV2, DriverRequestV2, canonical_json, preview_digest
+from src.common.wire.connector import DeclaredToolV2, provider_schemas, provider_tool_id
 from src.connectors.browser import bank_driver, banks
 from src.connectors.browser.banks import ORIGINS, BankUnavailable, parse_balance, same_origin
 from src.connectors.browser.interaction import BrowserLeaseRegistry, interact
@@ -96,8 +97,8 @@ def test_signed_browser_call(
     visit = AsyncMock(return_value=(balances, {"secret": "fixture"}))
     monkeypatch.setattr(bank_driver, "visit", visit)
     with TestClient(bank_driver.create_app(provider, public, path)) as client:
-        for patch in ({"origin": "https://example.org"}, {"method": "cancel"}, {"scenario": "foreign"}):
-            assert client.post(route, json=body | patch).status_code == 403
+        for change in ({"origin": "https://example.org"}, {"method": "cancel"}, {"scenario": "foreign"}):
+            assert client.post(route, json=body | change).status_code == 403
         with profile.lock():
             assert client.post(route, json=body).json()["status"] == "rejected"
         visit.assert_not_awaited()
@@ -147,6 +148,7 @@ class _ControlledBrowser:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Подменяет только библиотеку браузера, оставляя драйвер и проверку подписи."""
         self.contexts: list[MagicMock] = []
+        self.storage = {"cookies": [], "origins": []}
         self.entered = Event()
         self.resume = Event()
         self.resume.set()
@@ -164,7 +166,7 @@ class _ControlledBrowser:
         context.browser = browser
         self.contexts.append(context)
         browser.new_context = AsyncMock(return_value=context)
-        context.storage_state = AsyncMock(return_value={"cookies": [], "origins": []})
+        context.storage_state = AsyncMock(return_value=self.storage)
         page = MagicMock()
         context.new_page = AsyncMock(return_value=page)
         context.pages = [page]
@@ -225,6 +227,12 @@ def _signed_calls(private_store: Path) -> Iterator:
         ], "origins": []})
         for action in ("observe", "navigate", "commit"):
             tools[owner, action] = declarations(owner, provider, "link", action=action)[0]
+        _, inputs, outputs = provider_schemas(provider, "prepare")
+        tools[owner, "prepare"] = DeclaredToolV2(
+            tool_id=provider_tool_id(provider, "prepare", owner, "link"), domain="bank", version=1,
+            description="Проверить условия", effect="read", input_schema=inputs, output_schema=outputs,
+            connection_id="link", provider_id=provider, owners=[owner],
+        )
         assert tools[owner, "commit"].supports_status
     catalog = CatalogV2(
         kind="browser", protocol=2, revision=1, expires_at=int(time.time()) + 300, tools=list(tools.values()),
@@ -237,7 +245,8 @@ def _signed_calls(private_store: Path) -> Iterator:
 
     def call(owner: str, *, operation: str = "", status: bool = False, **arguments: str) -> dict:
         """Отправляет новый вызов через штатный маршрут и подписанный каталог."""
-        tool = tools[owner, "commit" if operation else "navigate" if arguments else "observe"]
+        action = "commit" if operation else "navigate" if arguments else "observe"
+        tool = tools[owner, "prepare" if not operation and arguments.keys() == {"snapshot", "ref"} else action]
         method = "get_status" if status else "execute"
         command = DriverRequestV2(
             tool_id=tool.tool_id, client_id=owner, connection_id="link", provider_id=provider,
@@ -553,6 +562,7 @@ def test_chromium_commit(case: str, private_store: Path, monkeypatch: pytest.Mon
             <label>Amount<input name="amount"></label>
             <select name="currency" aria-label="Currency"><option>USD</option><option>RUB</option></select>
             <input readonly name="source_account" value="A42">
+            <output name="fee">0.00</output>
             <input name="recipient" value="Alice">{button}</form>{extra}
             """
         await route.fulfill(content_type="text/html; charset=utf-8", body=html)
@@ -567,12 +577,22 @@ def test_chromium_commit(case: str, private_store: Path, monkeypatch: pytest.Mon
                 args["value"] = value
             view = call("alice", **args)["data"]
         ref = next(c["ref"] for c in view["controls"] if c["label"] == "Pay")
-        expected = fields if case != "drift" else dict(fields, source_account="A43")
+        prepared = call("alice", snapshot=view["snapshot"], ref=ref)
+        if case == "offsite":
+            assert prepared["status"] == "rejected" and not posts
+            continue
+        expected = dict(fields, fee="0.00")
+        assert prepared["data"]["preview"] == canonical_json({"action": "payment", "fields": expected}).decode()
+        assert not posts
+        if case == "drift":
+            expected["fee"] = "1.00"
         args = dict(snapshot="a" * 64 if case == "stale" else view["snapshot"], ref=ref,
                     preview=canonical_json({"action": "payment", "fields": expected}).decode())
         with pytest.raises(ValueError):
             call("alice", operation="op", **args, intent_digest_value="0" * 64)
         args["intent_digest_value"] = preview_digest(**args)
+        if case not in {"stale", "drift"}:
+            assert prepared["data"] == args
         result = call("alice", operation="op", **args)
         if case in {"offsite", "stale", "drift", "changed", "wrong_body", "early_otp"}:
             assert result["status"] == "rejected" and not posts and not reads
@@ -632,6 +652,7 @@ def test_chromium_commit_action_matrix(case: str, private_store: Path, monkeypat
             <label>Amount<input name="amount" value="21.05"></label>
             <select name="currency" aria-label="Currency"><option selected>RUB</option></select>
             <input readonly name="source_account" value="A42">
+            <output name="fee">0.00</output>
             <input name="recipient" value="Alice"><button>{button}</button></form>
             """
         await route.fulfill(content_type="text/html; charset=utf-8", body=html)
@@ -640,7 +661,7 @@ def test_chromium_commit_action_matrix(case: str, private_store: Path, monkeypat
     for call in _signed_calls(private_store):
         view = call("alice")["data"]
         ref = next(c["ref"] for c in view["controls"] if c["label"] == button)
-        preview = canonical_json({"action": action, "fields": fields}).decode()
+        preview = canonical_json({"action": action, "fields": dict(fields, fee="0.00")}).decode()
         args = dict(snapshot="a" * 64 if case == "stale" else view["snapshot"], ref=ref, preview=preview)
         if case == "digest":
             with pytest.raises(ValueError):
@@ -655,7 +676,51 @@ def test_chromium_commit_action_matrix(case: str, private_store: Path, monkeypat
             assert not posts
             continue
         result = call("alice", operation="op", **args)
-        if case in {"self", "unknown", "stale", "guard"}:
+        if case in {"legacy_transfer", "self", "unknown", "stale", "guard"}:
             assert result["status"] == "rejected" and not posts
             continue
         assert result["data"]["receipt"] == "R42" and len(posts) == 1
+
+
+@pytest.mark.parametrize("fees", [
+    [], [["", "", True]], [["0", "", False]], [["0", "USD", True]], [["-1", "", True]],
+    [["0.001", "", True]], [["0", "", True], ["1", "", True]],
+])
+def test_unverified_fee(fees: list) -> None:
+    """Запрещает подготовку без единственной видимой комиссии в валюте операции."""
+    from src.connectors.browser.interaction import _payment
+
+    origin = ORIGINS["alfa_web"]
+    fields = {"recipient": "Merchant", "amount": "1.00", "currency": "RUB"}
+    form = dict(
+        url=origin + "/payment", visible=True, method="post", target="", name="", fees=fees,
+        encoding="application/x-www-form-urlencoded",
+        fields=[[name, value, "text", True, value] for name, value in fields.items()],
+    )
+    with pytest.raises(BankUnavailable):
+        _payment(dict(role="button", label="Pay", payment=form), origin)
+
+
+def test_managed_generation(private_store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сверяет поколение перед чтением и возвратом и исключает устаревшую аренду."""
+    from src.connectors.browser.owner_login import Admission, OwnerLogin
+
+    browser = _ControlledBrowser(monkeypatch)
+    monkeypatch.setenv("BROWSER_CONTROL_SOCKET", "/fixture/control.sock")
+    monkeypatch.setenv("BROWSER_CHECK_SOCKET", "/fixture/check.sock")
+    admission = AsyncMock(return_value=1)
+    monkeypatch.setattr(Admission, "check", admission)
+    monkeypatch.setattr(OwnerLogin, "listen", MagicMock(return_value=MagicMock()))
+    cookie = dict(name="session", secure=True, httpOnly=True, domain="web.alfabank.ru", value="fixture")
+    state = dict(cookies=[cookie], origins=[])
+    browser.storage = state
+    for call in _signed_calls(private_store):
+        profile = Profile("alice", "alfa_web", "link")
+        with profile.lock():
+            profile.generation = 1
+            profile.save(state)
+        assert call("alice")["status"] == "succeeded"
+        assert [item.args[2:] for item in admission.await_args_list] == [(0,), (1, "use"), (1, "return")]
+        admission.return_value = 2
+        assert call("alice")["status"] == "rejected"
+        browser.contexts[0].browser.close.assert_awaited_once()

@@ -13,10 +13,10 @@ import pytest
 from src.agent_runtime.agents.analytics.cards import normalize_card
 from src.agent_runtime.agents.analytics.engine import DomainDataset, compute_period_report, compute_summary
 from src.agent_runtime.api import server as service
-from src.agent_runtime.jobs.dialog_history import DialogHistoryStore, HistoryError
+from src.agent_runtime.jobs.dialog_history import DialogHistoryStore, HistoryError, _terms
 from src.agent_runtime.jobs.queue import JobError, Jobs
 from src.agent_runtime.storage import postgres
-from src.common.wire.connector import canonical_json
+from src.common.wire.connector import canonical_json, preview_digest
 from tests.agent_runtime.test_agent_runtime_jobs import _wait
 from tests.agent_runtime.test_agent_runtime_analytics import _NOW, _PERIOD, _completed
 from tests.agent_runtime.test_agent_runtime_service import _DIALOGS, _result, _signed, issuer as issuer
@@ -263,3 +263,20 @@ def test_cancellation_draft_and_startup_fencing_preserve_queued_decisions(
         jobs._fence_running_tasks([("fenced-task", "dedup-fenced")])
         after_fence, = jobs.history_page("client", "unresolved", **page)["items"]
         assert after_fence["state"] == "submitted"
+
+
+@pytest.mark.parametrize("target", ["recipient", "destination"])
+def test_verified_browser_terms(target: str) -> None:
+    """Переносит точные условия и источник из проверенного проекта с явной нулевой комиссией."""
+    fields = {target: "Merchant", "source_account": "Account A", "amount": "12.30", "currency": "RUB", "fee": "0"}
+    args = dict(snapshot="a" * 64, ref="pay",
+                preview=canonical_json(dict(action="transfer_third_party", fields=fields)).decode())
+    args["intent_digest_value"] = preview_digest(**args)
+    draft = dict(provider_id="alfa_web", tool_id="alfa_web.commit.test", arguments=args)
+    assert _terms(draft)["amount"] is None
+    draft["verified_preparation"] = True
+    assert _terms(draft) == dict(action="transfer_third_party", recipient="Merchant", amount="12.30", currency="RUB",
+                                 fee="0", conditions="Источник: Account A", risk=None)
+    args["intent_digest_value"] = "0" * 64
+    with pytest.raises(HistoryError):
+        _terms(draft)
