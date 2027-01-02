@@ -28,6 +28,9 @@ from .sessions import (
     SessionExpired,
     SessionService,
 )
+from .bank_store import LiveError
+from .live_settings import LiveSettings
+from .provider_lifecycle import Lifecycle
 from .settings import Settings
 from .storage import Throttled, UserStore
 
@@ -91,13 +94,16 @@ async def _bounded_request(request: Request, limit: int) -> None:
     request.state.payload = data
 
 
-def create_app(*, settings: Settings | None = None) -> FastAPI:
+def create_app(*, settings: Settings | None = None, live_settings: LiveSettings | None = None) -> FastAPI:
     """Создаёт приложение без публичной схемы и без подключения до старта."""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         """Проверяет доверенный корень и схему хранилища до обработки запросов."""
         config = settings or Settings.from_env()
+        config.__post_init__()
+        live = live_settings or LiveSettings.from_env()
+        live.validate()
         application.state.settings = config
         application.state.root = config.root
         pool = await storage.open_pool(config)
@@ -105,6 +111,8 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             if not await storage.supported_schema(pool):
                 raise RuntimeError("unsupported user schema")
             application.state.user_store = UserStore(pool, config)
+            providers = Lifecycle(application.state.user_store, live)
+            application.state.providers = providers if live.enabled else None
             application.state.sessions = SessionService(application.state.user_store)
             application.state.account = AccountService(application.state.user_store, application.state.sessions)
             enroll_app = getattr(application.state, "enroll_app", None)
@@ -119,7 +127,7 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             enroll_server = None
             enroll_task = None
             try:
-                async with issuer.listeners(application.state.user_store):
+                async with issuer.listeners(application.state.user_store), providers.run():
                     enroll_server, enroll_task = await _start_enroll_listener(application, config)
                     yield
             finally:
@@ -151,20 +159,31 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
     @server.middleware("http")
     async def validate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Ограничивает тело до обработки и запрещает кэширование учётных данных."""
+        path = request.scope["path"]
+        live = path.startswith("/user/v1/banks/live/")
+        headers = {"Cache-Control": "no-store"}
+        if live and not getattr(request.app.state, "providers", None):
+            return Response(status_code=404, headers=headers)
         if not hasattr(request.app.state, "settings"):
-            return Response(status_code=503)
+            return Response(status_code=503, headers=headers)
         try:
             async with asyncio.timeout(5):
-                await _bounded_request(request, request.app.state.settings.max_body_bytes)
+                limit = request.app.state.settings.max_body_bytes
+                await _bounded_request(request, min(limit, 65536) if live else limit)
         except TimeoutError:
-            return Response(status_code=408)
+            return Response(status_code=408, headers=headers)
         except OverflowError:
-            return Response(status_code=413)
+            if not live:
+                return Response(status_code=413, headers=headers)
+            return JSONResponse({"detail": "body_too_large"}, status_code=413, headers=headers)
         except (ValueError, RecursionError):
-            return Response(status_code=400)
-        path = request.scope["path"]
+            if not live:
+                return Response(status_code=400, headers=headers)
+            return JSONResponse({"detail": "invalid_request"}, status_code=400, headers=headers)
         try:
             response = await call_next(request)
+        except LiveError as exc:
+            response = JSONResponse({"detail": exc.code}, status_code=exc.status)
         except ProofRequired:
             response = JSONResponse({"detail": "proof_required"}, status_code=403)
         except SessionExpired:
@@ -195,7 +214,8 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
             else:
                 response = JSONResponse({"detail": "too many attempts"}, status_code=429)
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, InvalidTag):
-            response = JSONResponse({"detail": "service unavailable"}, status_code=503)
+            detail = "provider_unavailable" if live else "service unavailable"
+            response = JSONResponse({"detail": detail}, status_code=503)
         response.headers["Cache-Control"] = "no-store"
         return response
 

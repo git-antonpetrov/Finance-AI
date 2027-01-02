@@ -1,11 +1,13 @@
 """Ограничивает публичный мобильный API перед передачей в закрытый сокет."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import os
 from uuid import UUID
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 
 from .device import extract_device_der, load_trusted_issuers, verify_edge_request
 from .enrollment import (
@@ -50,6 +52,7 @@ class EdgeSettings:
     association_assetlinks: str = ""
     association_aasa: str = ""
     trusted_ca_files: tuple[str, ...] = ()
+    live_providers: bool = False
 
     @classmethod
     def from_env(cls) -> "EdgeSettings":
@@ -71,6 +74,7 @@ class EdgeSettings:
             os.getenv("USER_ASSOCIATION_ASSETLINKS", ""),
             os.getenv("USER_ASSOCIATION_AASA", ""),
             tuple(ca_files),
+            os.getenv("USER_LIVE_PROVIDERS", "false") == "true",
         )
 
 
@@ -131,6 +135,17 @@ def create_edge_app(*, settings: EdgeSettings | None = None) -> FastAPI:
     enroll_ready = enroll_secret_usable(config.enroll_secret, config.caddy_secret)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
+    @app.middleware("http")
+    async def no_store(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        """Запрещает кэширование в том числе при отказе до пересылки."""
+        response = await call_next(request)
+        if request.scope["path"].startswith("/user/v1/banks/live/"):
+            if not response.headers.get("content-type") and response.status_code in (400, 413):
+                code = "body_too_large" if response.status_code == 413 else "invalid_request"
+                response = JSONResponse({"detail": code}, status_code=response.status_code)
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     async def proxy(request: Request) -> Response:
         """Проверяет секрет мобильного входа и сертификат до чтения тела запроса."""
         try:
@@ -148,7 +163,10 @@ def create_edge_app(*, settings: EdgeSettings | None = None) -> FastAPI:
         try:
             _validate_request(request)
             async with asyncio.timeout(5):
-                body = await _body(request, config.max_body_bytes)
+                limit = config.max_body_bytes
+                if request.scope["path"].startswith("/user/v1/banks/live/"):
+                    limit = min(limit, 65536)
+                body = await _body(request, limit)
         except TimeoutError:
             return Response(status_code=408)
         except OverflowError:
@@ -195,6 +213,10 @@ def create_edge_app(*, settings: EdgeSettings | None = None) -> FastAPI:
     user_paths = _SESSION_PATHS | _OWNER_PATHS | _ACCOUNT_PATHS | {
         "/banks/list", "/banks/add", "/banks/remove", "/banks/onboarding/dismiss",
     }
+    if config.live_providers is True:
+        user_paths.update("/banks/live/" + suffix for suffix in (
+            "list", "connect", "login/start", "login/frame", "login/input", "token", "disconnect",
+        ))
     for path in sorted(user_paths):
         method = "GET" if path in {"/profile", "/tasks/{task_id:uuid}"} else "POST"
         app.add_api_route("/user/v1" + path, proxy, methods=[method])
