@@ -448,6 +448,146 @@ public sealed class BankTests
         Assert.Equal(BankClient.Disclosure, Disclosure);
     }
 
+    /// <summary>Останавливает опрос кадра на публикации и на истёкшем входе.</summary>
+    [Theory]
+    [InlineData("verifying")]
+    [InlineData("publishing")]
+    [InlineData("ready")]
+    [InlineData("unavailable")]
+    public void LoginFramePollStopsOnSettlingStates(string state)
+    {
+        Assert.True(BankCoordinator.StopsLoginFramePoll(state));
+        Assert.False(BankCoordinator.StopsLoginFramePoll("login_required"));
+        string login = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Features/Account/ProviderLoginView.cs"));
+        Assert.Contains("StopsLoginFramePoll(snapshot.State)", login);
+        Assert.Contains("LoginEnded?.Invoke(snapshot.State)", login);
+        Assert.Contains("IsExpiredLoginFault(fault)", login);
+        Assert.Contains("LoginEnded?.Invoke(\"login_expired\")", login);
+        Assert.DoesNotContain("if (snapshot.State is \"ready\" or \"unavailable\")", login);
+        int expired = login.IndexOf("IsExpiredLoginFault", StringComparison.Ordinal);
+        int generic = login.IndexOf("catch (Exception)", expired, StringComparison.Ordinal);
+        Assert.True(expired >= 0 && generic > expired);
+        Assert.Contains("return;", login[expired..generic]);
+    }
+
+    /// <summary>Распознаёт 410 login_expired и не продолжает опрос.</summary>
+    [Fact]
+    public void ExpiredLoginFaultStopsPollWithoutRetry()
+    {
+        Assert.True(BankCoordinator.IsExpiredLoginFault(new AccountFault(410, "login_expired")));
+        Assert.True(BankCoordinator.IsExpiredLoginFault(new AccountFault(409, "login_expired")));
+        Assert.False(BankCoordinator.IsExpiredLoginFault(new AccountFault(503, "unavailable")));
+        Assert.True(BankCoordinator.ReturnsFromLoginFrame("verifying"));
+        Assert.True(BankCoordinator.ReturnsFromLoginFrame("publishing"));
+        Assert.True(BankCoordinator.ReturnsFromLoginFrame("ready"));
+        Assert.False(BankCoordinator.ReturnsFromLoginFrame("unavailable"));
+        string bank = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Features/Account/BankView.cs"));
+        Assert.Contains("WaitUntilLoginSettledAsync", bank);
+        Assert.Contains("login.LoginEnded += OnLoginEnded", bank);
+    }
+
+    /// <summary>Переводит касание AspectFit в кадр 720×1280 и отвергает поля и нулевой размер.</summary>
+    [Theory]
+    [InlineData(160, 160, 320, 320, 360, 640)]
+    [InlineData(0, 0, 720, 1280, 0, 0)]
+    [InlineData(719, 1279, 720, 1280, 719, 1279)]
+    [InlineData(360, 640, 720, 1280, 360, 640)]
+    public void MapFrameTapConvertsAspectFitPoint(
+        double tapX, double tapY, double viewWidth, double viewHeight, int expectedX, int expectedY)
+    {
+        var mapped = BankCoordinator.MapFrameTap(tapX, tapY, viewWidth, viewHeight);
+        Assert.Equal((expectedX, expectedY), mapped);
+        Assert.InRange(mapped!.Value.X, 0, 719);
+        Assert.InRange(mapped.Value.Y, 0, 1279);
+    }
+
+    /// <summary>Отвергает касание вне кадра и представление нулевого размера.</summary>
+    [Theory]
+    [InlineData(10, 10, 0, 320)]
+    [InlineData(10, 10, 320, 0)]
+    [InlineData(10, 10, -1, 320)]
+    [InlineData(10, 160, 320, 320)]
+    [InlineData(310, 160, 320, 320)]
+    [InlineData(-1, 10, 720, 1280)]
+    [InlineData(720, 10, 720, 1280)]
+    public void MapFrameTapRejectsLetterboxAndEmptyView(
+        double tapX, double tapY, double viewWidth, double viewHeight) =>
+        Assert.Null(BankCoordinator.MapFrameTap(tapX, tapY, viewWidth, viewHeight));
+
+    /// <summary>Кадр входа принимает касание и переводит его через MapFrameTap.</summary>
+    [Fact]
+    public void LoginFrameWiresTapGestureRecognizer()
+    {
+        string login = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Features/Account/ProviderLoginView.cs"));
+        Assert.Contains("TapGestureRecognizer", login);
+        Assert.Contains("frame.GestureRecognizers.Add(tap)", login);
+        Assert.Contains("e.GetPosition(frame)", login);
+        Assert.Contains("MapFrameTap(point.Value.X, point.Value.Y, frame.Width, frame.Height)", login);
+        Assert.Contains("TapAsync(workspace, mapped.X, mapped.Y)", login);
+        Assert.Contains("BankCoordinator.MapFrameTap", login);
+    }
+
+    /// <summary>Бюджет сверки покрывает не меньше 15 секунд с паузой от 500 мс.</summary>
+    [Fact]
+    public void CoordinatorPollBudgetCoversPublisherInterval()
+    {
+        Assert.True(BankCoordinator.ConvergenceAttempts * BankCoordinator.ConvergencePollDelay.TotalMilliseconds >= 15000);
+        Assert.True(BankCoordinator.ConvergencePollDelay >= TimeSpan.FromMilliseconds(500));
+        string coordinator = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Core/Account/BankCoordinator.cs"));
+        Assert.Contains("pollDelay ?? ConvergencePollDelay", coordinator);
+        Assert.Contains("attempt < ConvergenceAttempts", coordinator);
+        Assert.DoesNotContain("attempt < 40", coordinator);
+        Assert.DoesNotContain("Task.Delay(50", coordinator);
+    }
+
+    /// <summary>После токена состояния absent и token_required считаются отказом брокера.</summary>
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("token_required")]
+    public async Task SubmitTokenTreatsRejectedBrokerStatesAsTerminal(string settled)
+    {
+        string invest = "token_required";
+        var store = new MemoryStore();
+        var client = await ClientAsync(store, request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/list"))
+                return Reply(LiveList(false, invest: invest, generation: 6));
+            if (path.EndsWith("/token"))
+            {
+                invest = settled;
+                return Reply("""{"provider_id":"tinvest_mcp","generation":6,"state":"verifying"}""", HttpStatusCode.Accepted);
+            }
+
+            throw new InvalidOperationException(path);
+        });
+        var coordinator = new BankCoordinator(client, store);
+        await coordinator.LoadAsync("owner");
+        var result = await coordinator.SubmitTokenAsync(
+            "owner", 6, "fresh-token", default, TimeSpan.FromMilliseconds(1));
+        Assert.Equal(settled, result.State);
+        string bank = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Features/Account/BankView.cs"));
+        Assert.Contains("result.State is \"token_required\" or \"absent\"", bank);
+        Assert.Contains("ProviderLoginView.RejectedToken", bank);
+        Assert.Contains("Т-Инвестиции временно недоступны", bank);
+        Assert.Contains("login.ShowError(message)", bank);
+        Assert.DoesNotContain("error = message;", bank);
+    }
+
+    /// <summary>На подтверждении браузерного банка остаётся только банковское раскрытие.</summary>
+    [Fact]
+    public void BrowserReviewShowsOnlyBankDisclosure()
+    {
+        string bank = File.ReadAllText(Path.Combine(RepoRoot(), "src/user/client/Features/Account/BankView.cs"));
+        int review = bank.IndexOf("private void RenderReview", StringComparison.Ordinal);
+        int privacy = bank.IndexOf("private void AddPrivacy", StringComparison.Ordinal);
+        Assert.True(review >= 0 && privacy > review);
+        string body = bank[review..privacy];
+        Assert.Contains("BankClient.InvestDisclosure", body);
+        Assert.Contains("BankClient.Disclosure", body);
+        Assert.DoesNotContain("AddPrivacy();", body);
+    }
+
     /// <summary>Находит корень репозитория относительно каталога тестов.</summary>
     private static string RepoRoot()
     {
