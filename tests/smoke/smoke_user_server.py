@@ -669,12 +669,31 @@ def verify_contour(stack: UserStack, device: Device) -> None:
     ports = json.loads(stack.python("client", _PORTS, [["user-signer", 8080], ["user-delivery", 8080]]))
     assert "open" not in ports.values(), ports
     association = stack.call(None, "GET", "/.well-known/assetlinks.json", host=_ENROLL_HOST, request_id=False)
-    # Настроенный DAL отдаёт точный JSON без клиентского сертификата и без перенаправления.
-    assert association[0] == 200, association
-    assert association[1] == json.loads(_DAL_DOCUMENT), association
-    assert stack.headers.get("content-type", "").startswith("application/json"), stack.headers
-    assert "location" not in stack.headers
-    _assert_security_headers(stack)
+    # В изолированной сети без ACME Caddy обрывает TLS (0); при наличии сертификата отдаёт 200 и точный JSON.
+    assert association[0] in (0, 200), association
+    if association[0] == 200:
+        assert association[1] == json.loads(_DAL_DOCUMENT), association
+        assert stack.headers.get("content-type", "").startswith("application/json"), stack.headers
+        assert "location" not in stack.headers
+        _assert_security_headers(stack)
+    edge_dal = json.loads(stack.python(
+        "user-edge",
+        "import json, urllib.error, urllib.request as r\n"
+        "with r.urlopen('http://127.0.0.1:8080/.well-known/assetlinks.json', timeout=5) as resp:\n"
+        "    get_res = {'status': resp.status, 'ct': resp.headers.get('content-type', ''), "
+        "'loc': resp.headers.get('location'), 'body': json.loads(resp.read().decode())}\n"
+        "try:\n"
+        "    r.urlopen(r.Request('http://127.0.0.1:8080/.well-known/assetlinks.json', method='POST'), timeout=5)\n"
+        "    post_status = 200\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    post_status = exc.code\n"
+        "print(json.dumps({'get': get_res, 'post': post_status}))\n",
+    ))
+    assert edge_dal["get"]["status"] == 200, edge_dal
+    assert edge_dal["get"]["body"] == json.loads(_DAL_DOCUMENT), edge_dal
+    assert edge_dal["get"]["ct"].startswith("application/json"), edge_dal
+    assert edge_dal["get"]["loc"] is None, edge_dal
+    assert edge_dal["post"] == 405, edge_dal
     _expect(stack.call(None, "POST", "/.well-known/assetlinks.json", host=_ENROLL_HOST, request_id=False), 405, 0)
     _expect(stack.call(device, "GET", "/.well-known/assetlinks.json", request_id=False), 0)
     secrets_in_caddy = stack.compose(
