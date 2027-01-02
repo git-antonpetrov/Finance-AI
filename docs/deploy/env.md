@@ -65,11 +65,15 @@ Compose задаёт драйверам пути `TINVEST_TOKEN_DIR=/app/tokens`
 
 ### Пользовательский контур
 
-Переменные относятся к [мобильному API](../architecture/user-server.md). При `USER_API_ENABLED=true` Caddy открывает отдельные имена `USER_DOMAIN` и `ENROLL_DOMAIN`. Совместимый путь `/user/v1/` на `ADMIN_DOMAIN` и `ADMIN_LOCAL_DOMAIN` сохраняется для прежних пользовательских сертификатов.
+Переменные относятся к [мобильному API](../architecture/user-server.md). При `USER_API_ENABLED=true` Caddy открывает отдельные имена `USER_DOMAIN` и `ENROLL_DOMAIN`. Совместимый путь `/user/v1/` на `ADMIN_DOMAIN` и `ADMIN_LOCAL_DOMAIN` сохраняется для прежних пользовательских сертификатов, кроме маршрутов `/user/v1/banks/live/*`.
 
 | Переменная | Назначение |
 | --- | --- |
 | `USER_API_ENABLED` | `true` открывает маршруты Caddy, создаёт `user_db` и разрешает вход роли `user_app`. По умолчанию `false`. Другие значения отклоняют `setup_env.py` и инициализация PostgreSQL. При `true` выпуск автоматически включает профиль `user` и проверяет [ключи оператора](../architecture/user-server.md#ключи-оператора) |
+| `USER_LIVE_PROVIDERS` | По умолчанию `false`. Для `true` требуются `USER_API_ENABLED=true` и явные профили `user,connectors,tinvest,tbank,sber,alfa,vtb`. Включает маршруты на пользовательском домене и дополнительный файл Compose |
+| `USER_DEFAULT_TIER` | Начальный тариф нового профиля. Допустимы `Free` (по умолчанию), `Pro`, `Max`, `Ultra` |
+| `USER_DEFAULT_MODES` | Пустое значение или `{}` по умолчанию. JSON с уникальными ключами `transfer_self`, `transfer_third_party`, `payment`, `balance_distribution`, `investment` и значениями `manual` или `disabled`. Пример для закрытого стенда — `USER_DEFAULT_MODES='{"payment":"manual"}'` |
+| `LIVE_COMMIT_PROVIDERS` | Пусто по умолчанию. Идентификаторы проверенных банков из `CONNECTOR_BROWSER_ORIGINS` через запятую без пробелов и повторов. Для публикации `commit` также нужен `AGENT_RUNTIME_CONNECTOR_WRITES=true` |
 | `COMPOSE_PROFILES` | Список профилей в `.env` через запятую, по умолчанию пуст. Допустимы `tools`, `connectors` и вместе с `connectors` явно выбранные `web`, `tinvest`, `tbank`, `sber`, `alfa`, `vtb`. Явный `user` допустим только при `USER_API_ENABLED=true`. Подстановка `*` запрещена |
 | `USER_DOMAIN` | Публичное DNS-имя мобильного API с клиентским сертификатом. В примере `user.finance-ai.site`. `setup_env.py` требует DNS-имя и отклоняет совпадение с `ENROLL_DOMAIN`, `ADMIN_DOMAIN` или `ADMIN_LOCAL_DOMAIN` |
 | `ENROLL_DOMAIN` | Публичное DNS-имя самостоятельной регистрации без клиентского сертификата. В примере `enroll.finance-ai.site`. Те же правила уникальности, что у `USER_DOMAIN` |

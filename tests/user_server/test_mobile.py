@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from src.user_server.app import create_app
+from src.user.server.app import create_app
 
 
 def test_server_is_fail_closed_without_device_identity() -> None:

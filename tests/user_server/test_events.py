@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
 from test_postgres import database, mobile_chain, service  # noqa: F401
 
-from src.user_server import connections, entitlements, events, operator, storage
+from src.user.server import connections, entitlements, events, operator, storage
 
 
 def test_authenticated_event_delivery(mobile_chain: tuple) -> None:  # noqa: F811

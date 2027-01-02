@@ -211,6 +211,9 @@
     <Compile Include="..\..\tests\agent_runtime\test_knowledge_limits.py">
       <Link>Agent Runtime\test_knowledge_limits.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\agent_runtime\test_live_provider_loop.py">
+      <Link>Agent Runtime\test_live_provider_loop.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\agent_runtime\test_m1_end_to_end.py">
       <Link>Agent Runtime\test_m1_end_to_end.py</Link>
     </Compile>
@@ -276,6 +279,15 @@
     </Compile>
     <Compile Include="..\..\tests\connectors\test_llm_json.py">
       <Link>Connectors\test_llm_json.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_owner_login.py">
+      <Link>Connectors\test_owner_login.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_provider_control.py">
+      <Link>Connectors\test_provider_control.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\connectors\test_provider_publisher.py">
+      <Link>Connectors\test_provider_publisher.py</Link>
     </Compile>
     <Compile Include="..\..\tests\connectors\test_sandbox_driver.py">
       <Link>Connectors\test_sandbox_driver.py</Link>
@@ -433,6 +445,9 @@
     <Compile Include="..\..\tests\infra\test_agent_runtime_deploy_infra.py">
       <Link>Infrastructure\test_agent_runtime_deploy_infra.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\infra\test_android_local_signing.py">
+      <Link>Infrastructure\test_android_local_signing.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\infra\test_caddy_config.py">
       <Link>Infrastructure\test_caddy_config.py</Link>
     </Compile>
@@ -474,6 +489,9 @@
     </Compile>
     <Compile Include="..\..\tests\infra\test_solutions.py">
       <Link>Infrastructure\test_solutions.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\infra\test_user_bank_migration.py">
+      <Link>Infrastructure\test_user_bank_migration.py</Link>
     </Compile>
     <Compile Include="..\..\tests\infra\test_user_client_ci.py">
       <Link>Infrastructure\test_user_client_ci.py</Link>
@@ -610,6 +628,9 @@
     <Compile Include="..\..\tests\smoke\smoke_installed_processor.py">
       <Link>Smoke\smoke_installed_processor.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\smoke\smoke_live_providers.py">
+      <Link>Smoke\smoke_live_providers.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\smoke\smoke_ocr.py">
       <Link>Smoke\smoke_ocr.py</Link>
     </Compile>
@@ -630,6 +651,9 @@
     </Compile>
     <Compile Include="..\..\tests\user_server\test_account.py">
       <Link>User Server\test_account.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_banks.py">
+      <Link>User Server\test_banks.py</Link>
     </Compile>
     <Compile Include="..\..\tests\user_server\test_delegation.py">
       <Link>User Server\test_delegation.py</Link>
@@ -658,8 +682,14 @@
     <Compile Include="..\..\tests\user_server\test_postgres.py">
       <Link>User Server\test_postgres.py</Link>
     </Compile>
+    <Compile Include="..\..\tests\user_server\test_provider_lifecycle.py">
+      <Link>User Server\test_provider_lifecycle.py</Link>
+    </Compile>
     <Compile Include="..\..\tests\user_server\test_recovery.py">
       <Link>User Server\test_recovery.py</Link>
+    </Compile>
+    <Compile Include="..\..\tests\user_server\test_registration_defaults.py">
+      <Link>User Server\test_registration_defaults.py</Link>
     </Compile>
     <Compile Include="..\..\tests\user_server\test_runtime_client.py">
       <Link>User Server\test_runtime_client.py</Link>

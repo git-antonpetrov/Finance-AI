@@ -22,6 +22,7 @@ _BALANCES = {
     "vtb_web": '[data-testid="account-amount"], [data-testid="account-balance"]',
 }
 _CHALLENGE = (
+    'input[autocomplete="username"], input[name="login" i], '
     'input[type="password"], input[autocomplete~="one-time-code" i], input[autocomplete~="current-password"], '
     'iframe[src*="captcha" i], [id*="captcha" i], [class*="captcha" i], iframe[title*="captcha" i], '
     'input[name*="captcha" i], input[name="otp" i], input[name="pin" i]'
@@ -64,6 +65,19 @@ def same_origin(url: str, origin: str) -> bool:
         and parsed.scheme == "https" and parsed.netloc.lower() in {origin[8:], origin[8:] + ":443"}
         and not re.search(r"[\x00-\x20\\]", url)
     )
+
+
+def session_state(state: dict, provider: str) -> dict:
+    """Оставляет только защищённые сеансовые cookie точного источника без содержимого форм."""
+    host = urlsplit(ORIGINS[provider]).hostname
+    cookies = [
+        cookie for cookie in state["cookies"]
+        if cookie.get("domain") == host and cookie.get("httpOnly") and cookie.get("secure")
+        and cookie.get("name") in {"session", "sessionid", "JSESSIONID", "__Host-session"}
+    ]
+    if not cookies:
+        raise BankUnavailable("Нет подтверждённого сеанса.")
+    return {"cookies": cookies, "origins": []}
 
 
 async def _fetch(route, *, reference: str | None = None) -> None:
@@ -168,14 +182,24 @@ def _read_request(request: Any, origin: str) -> bool:
     return request.method == "GET" and read_destination(request.url, origin)
 
 
-async def check_page(page: Any, provider: str) -> None:
-    """Отклоняет неизвестные страницы, формы авторизации и запросы подтверждения."""
+class LoginRequired(BankUnavailable):
+    """Отмечает необходимость нового входа владельца."""
+
+
+async def check_challenge(page: Any) -> None:
+    """Исключает видимые поля входа и запросы второго фактора."""
     if (
-        not read_destination(page.url, ORIGINS[provider])
-        or await page.locator(_CHALLENGE).filter(visible=True).count()
+        await page.locator(_CHALLENGE).filter(visible=True).count()
         or await page.get_by_text(_AUTH_TEXT).filter(visible=True).count()
     ):
-        raise BankUnavailable("Требуется участие владельца.")
+        raise LoginRequired("Требуется участие владельца.")
+
+
+async def check_page(page: Any, provider: str) -> None:
+    """Отклоняет неизвестные страницы, формы авторизации и запросы подтверждения."""
+    if not read_destination(page.url, ORIGINS[provider]):
+        raise BankUnavailable("Недоступная страница.")
+    await check_challenge(page)
 
 
 async def open_page(lease: "BrowserLease", state: dict, *, history: bool = False) -> None:

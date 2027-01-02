@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl
 
-from src.common.wire.connector import preview_digest
+from src.common.wire.connector import canonical_json, preview_digest
 
-from .banks import ORIGINS, BankUnavailable, _CHALLENGE, check_page, read_destination
+from .banks import ORIGINS, BankUnavailable, LoginRequired, _CHALLENGE, check_page, read_destination
 from .profiles import Profile
 
 _IDLE_TTL = 5 * 60
@@ -70,13 +70,20 @@ elements => elements.map((e, index) => {
         target: e.getAttribute('formtarget') ?? form.target,
         encoding: e.hasAttribute('formenctype') ? e.formEnctype : form.enctype,
         name: e.name,
-        fields: Array.from(form.elements).filter(x => x !== e).map(x => [
-            x.name, x.value, x.type, !x.matches(':disabled') && !x.multiple &&
+        visible: e.getClientRects().length > 0 && !e.closest('[aria-hidden=true]') &&
+            e.checkVisibility({visibilityProperty:true, opacityProperty:true}),
+        fees: Array.from(form.querySelectorAll('[data-field="fee"],output[name="fee"]'), x => [
+            x.innerText, x.dataset.currency || '', x.getClientRects().length > 0 &&
+            x.checkVisibility({visibilityProperty:true, opacityProperty:true}) && !x.closest('[aria-hidden=true]')
+        ]),
+        fields: Array.from(form.elements).filter(x => x !== e && x.localName !== 'output').map(x => [
+            x.name, x.value, x.type, !x.closest('[aria-hidden=true]') && !x.matches(':disabled') && !x.multiple &&
             x.getClientRects().length > 0 && x.checkVisibility({visibilityProperty:true, opacityProperty:true}),
             x.selectedOptions?.[0]?.label ?? x.value
         ])
     };
     return {index, tag, role, label, type, meta, payment, href: e.href || '', target: e.target || '',
+        protected: e.form?.method === 'post',
         submit: !!e.form && ['submit','image'].includes(type),
         disabled: e.matches(':disabled,[aria-disabled=true]') || !!e.readOnly,
         state: [type === 'password' ? '' : e.value, e.checked, attr('aria-checked'),
@@ -88,9 +95,10 @@ _VISIBLE_TEXT = """
 () => {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let text = document.title, node;
+    const ignored = 'script,style,textarea,form[method=post i],[hidden],[aria-hidden=true],[contenteditable]';
     while (text.length < 8192 && (node = walker.nextNode())) {
         const e = node.parentElement;
-        if (!e || e.closest('script,style,textarea,[hidden],[aria-hidden=true],[contenteditable]')) continue;
+        if (!e || e.closest(ignored)) continue;
         if (e.checkVisibility({visibilityProperty:true, opacityProperty:true}) && node.textContent.trim())
             text += ' ' + node.textContent.trim();
     }
@@ -123,7 +131,7 @@ async def _snapshot(page: Any, provider: str, nonce: str) -> tuple[dict, dict[st
     targets = {}
     for item in descriptors:
         if item["tag"] in {"input", "textarea"} and _CHALLENGE_FIELD.search(item["meta"]):
-            raise BankUnavailable("Требуется участие владельца.")
+            raise LoginRequired("Требуется участие владельца.")
         if len(controls) >= 100 or item["disabled"] or _CREDENTIAL.search(item["meta"]):
             continue
         if item["href"] and not read_destination(item["href"], ORIGINS[provider]):
@@ -132,7 +140,7 @@ async def _snapshot(page: Any, provider: str, nonce: str) -> tuple[dict, dict[st
         ref = _digest([nonce, url, item])[:32]
         targets[ref] = item
         control = {"ref": ref, "role": role, "label": _clean(item["label"], 512) or role}
-        if item["options"]:
+        if item["options"] and not item.get("protected"):
             control["value"] = _clean(" | ".join(o[0] for o in item["options"]), 512) or role
         elif role in {"checkbox", "radio"}:
             checked = item["state"][2] or str(item["state"][1]).lower()
@@ -166,9 +174,7 @@ async def _activate(page: Any, element: Any, item: dict, action: str, value: str
     if action in {"open", "select"} and _FINAL.search(item["meta"]):
         raise BankUnavailable("Действие требует подтверждения.")
     if action == "open" and role in {"button", "link", "tab", "menuitem"}:
-        if item["target"] not in {"", "_self"} or (
-            item["submit"] and re.search(r"\b(?:transfer|payment|перевод|оплата)\b", item["meta"], re.I)
-        ):
+        if item["target"] not in {"", "_self"} or item["submit"]:
             raise BankUnavailable("Действие требует подтверждения.")
         await element.click(timeout=3000)
         return
@@ -236,28 +242,19 @@ async def interact(lease: BrowserLease, request: dict | None) -> tuple[dict, dic
         raise BankUnavailable("Не удалось подтвердить состояние браузера.") from None
 
 
-def _payment(item: dict, preview: str, origin: str) -> tuple[str, dict[str, str]]:
-    """Сверяет тип перевода и полный набор видимых полей стандартной формы банка.
-
-    Каноническое действие `transfer_third_party` сопоставляется только с HTML-метками
-    и адресом формы `transfer`. Действие `transfer_self` отклоняется: провод не несёт
-    проверяемого подтверждения перевода себе. Поля формы не используются, чтобы
-    угадать тип операции.
-    """
-    intent = json.loads(preview)
-    action = intent["action"]
+def _payment(item: dict, origin: str) -> tuple[str, dict[str, str], str]:
+    """Отделяет отправляемые поля от видимых условий проверенной формы."""
     form = item.get("payment")
     labels = {
         "transfer": {"transfer now", "send", "перевести", "отправить"},
         "payment": {"pay", "make payment", "оплатить", "заплатить"},
     }
-    if action == "transfer_self":
-        raise BankUnavailable("Нет однозначного подтверждения платежа.")
-    html_action = "transfer" if action == "transfer_third_party" else action
+    html_action = next((name for name in labels if form and form["url"] in {
+        origin + "/" + name, origin + "/" + name + "s",
+    }), None)
     if (
-        not form or html_action not in labels or item["role"] != "button"
+        not form or not form["visible"] or html_action not in labels or item["role"] != "button"
         or item["label"].strip().lower() not in labels[html_action] | {"confirm", "подтвердить"}
-        or form["url"] not in {origin + "/" + html_action, origin + "/" + html_action + "s"}
         or form["method"] != "post" or form["target"] not in {"", "_self"} or form["name"]
         or form["encoding"] != "application/x-www-form-urlencoded"
     ):
@@ -265,24 +262,61 @@ def _payment(item: dict, preview: str, origin: str) -> tuple[str, dict[str, str]
     fields = {}
     for name, value, kind, visible, label in form["fields"]:
         if (
-            not visible or name in fields or kind not in {"text", "number", "tel", "select-one"}
-            or value != label or not value or value != value.strip()
+            not visible or not isinstance(value, str) or name in fields
+            or kind not in {"text", "number", "tel", "select-one"}
+            or value != label or not value or value != value.strip() or not value.isprintable()
         ):
             raise BankUnavailable("Неоднозначные реквизиты.")
         fields[name] = value
     if (
-        fields != intent["fields"] or not {"amount", "currency"} <= fields.keys()
+        not {"amount", "currency"} <= fields.keys()
         or len(fields.keys() & {"recipient", "destination"}) != 1
-        or fields.keys() - {"amount", "currency", "recipient", "destination", "source", "source_account"}
+        or fields.keys() - {"fee", "amount", "currency", "recipient", "destination", "source", "source_account"}
         or {"source", "source_account"} <= fields.keys()
         or not re.fullmatch(r"[0-9]{1,18}(?:\.[0-9]{1,2})?", fields["amount"])
         or not fields["amount"].strip("0.") or not re.fullmatch("[A-Z]{3}", fields["currency"])
     ):
         raise BankUnavailable("Реквизиты платежа не совпадают.")
-    return form["url"], fields
+    terms = dict(fields)
+    if form["fees"]:
+        if "fee" in fields or len(form["fees"]) != 1:
+            raise BankUnavailable("Неоднозначная комиссия.")
+        fee, currency, visible = form["fees"][0]
+        if not visible or currency and currency != fields["currency"]:
+            raise BankUnavailable("Комиссия не подтверждена.")
+        terms["fee"] = fee
+    if not re.fullmatch(r"[0-9]{1,18}(?:\.[0-9]{1,2})?", terms.get("fee", "")):
+        raise BankUnavailable("Нет явной комиссии.")
+    target = terms.get("recipient") or terms.get("destination")
+    if target == (terms.get("source") or terms.get("source_account")):
+        raise BankUnavailable("Перевод себе не поддерживается.")
+    action = "transfer_third_party" if html_action == "transfer" else "payment"
+    return form["url"], fields, canonical_json({"action": action, "fields": terms}).decode()
 
 
-async def commit(lease: BrowserLease, arguments: dict, operation_id: str, authorize: Callable[[], None]) -> dict:
+async def prepare(lease: BrowserLease, arguments: dict) -> dict:
+    """Связывает условия с видимым элементом без отправки формы и смены снимка."""
+    from playwright.async_api import Error
+
+    _ensure_active(lease)
+    try:
+        view, targets = await _snapshot(lease.page, lease.provider, lease.nonce)
+        ref = arguments["ref"]
+        if view["snapshot"] != arguments["snapshot"] or ref not in targets:
+            raise BankUnavailable("Снимок устарел.")
+        item = targets[ref]
+        async with _bound_element(lease.page, item):
+            _ensure_active(lease)
+            _, _, preview = _payment(item, ORIGINS[lease.provider])
+            digest = preview_digest(view["snapshot"], ref, preview)
+            return dict(arguments, preview=preview, intent_digest_value=digest)
+    except Error:
+        raise BankUnavailable("Не удалось сверить условия.") from None
+
+
+async def commit(
+    lease: BrowserLease, arguments: dict, operation_id: str, authorize: Callable[[], Awaitable[None]],
+) -> dict:
     """Разрешает одну отправку после сверки снимка, формы и фактического тела POST."""
     from playwright.async_api import Error
 
@@ -297,8 +331,13 @@ async def commit(lease: BrowserLease, arguments: dict, operation_id: str, author
         if view["snapshot"] != snapshot or ref not in targets:
             raise BankUnavailable("Подтверждение устарело.")
         item = targets[ref]
-        url, fields = _payment(item, preview, ORIGINS[lease.provider])
-        record = {"reference": secrets.token_hex(32), "intent": arguments["intent_digest_value"], "fields": fields}
+        url, fields, displayed = _payment(item, ORIGINS[lease.provider])
+        if preview != displayed:
+            raise BankUnavailable("Условия изменились.")
+        record = {
+            "reference": secrets.token_hex(32), "intent": arguments["intent_digest_value"],
+            "fields": fields, "fee": json.loads(displayed)["fields"]["fee"],
+        }
         marker = secrets.token_hex(32)
 
         async def submit(request: Any) -> str:
@@ -309,13 +348,15 @@ async def commit(lease: BrowserLease, arguments: dict, operation_id: str, author
                 or not request.post_data_buffer or len(request.post_data_buffer) > 16384
             ):
                 raise BankUnavailable("Неожиданный запрос.")
-            pairs = parse_qsl(request.post_data_buffer.decode(), strict_parsing=True, errors="strict")
+            pairs = parse_qsl(request.post_data_buffer.decode(), keep_blank_values=True, strict_parsing=True,
+                              errors="strict")
             if len(pairs) != len(fields) + 1 or pairs[-1] != ("_guard", marker) or dict(pairs[:-1]) != fields:
                 raise BankUnavailable("Изменилось тело платежа.")
             if lease.profile is None:
                 raise BankUnavailable("Форма изменилась при отправке.")
             _ensure_active(lease)
-            authorize()
+            await authorize()
+            _ensure_active(lease)
             lease.profile.reserve(operation_id, record)
             lease.dispatched = True
             return record["reference"]
@@ -372,8 +413,11 @@ async def get_status(lease: BrowserLease, record: dict) -> tuple[str, dict]:
             return "uncertain", {}
         status = fields.pop("status", "")
         receipt = fields.pop("receipt", "")
+        expected = record["fields"]
+        if "fee" in fields and "fee" in record:
+            expected = dict(expected, fee=record["fee"])
         if (
-            len(pairs) != len(fields) + 2 or fields != record["fields"]
+            len(pairs) != len(fields) + 2 or fields != expected
             or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", receipt)
         ):
             return "uncertain", {}
@@ -404,6 +448,7 @@ class BrowserLease:
     busy: bool = False
     submission: Callable[[Any], Awaitable[str]] | None = None
     dispatched: bool = False
+    generation: int | None = None
 
     def bind(self, profile: Profile) -> None:
         """Запоминает версию файла после чтения или атомарной замены драйвером."""
@@ -433,6 +478,14 @@ class BrowserLeaseRegistry:
     def __init__(self) -> None:
         """Создаёт реестр одного процесса драйвера."""
         self._leases: dict[tuple[str, str, str], BrowserLease] = {}
+
+    async def withdraw(self, owner: str, provider: str, connection: str) -> None:
+        """Завершает аренду перед заменой или удалением профиля."""
+        lease = self._leases.get((owner, provider, connection))
+        if lease is not None:
+            if lease.busy:
+                raise BlockingIOError
+            await self.release(lease)
 
     def acquire(self, owner: str, provider: str, connection: str) -> BrowserLease:
         """Резервирует контекст без ожидания конкурирующего запроса."""

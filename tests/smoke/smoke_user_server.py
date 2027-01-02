@@ -50,6 +50,12 @@ _IMAGES = {
 _SERVICES = (*_IMAGES, "postgres-db", "caddy-app", "agent-runtime")
 _HOST = "admin.fin-ai-agent.local"
 _ENROLL_HOST = "enroll.finance-ai.site"
+_DAL_FINGERPRINT = ":".join(["AB"] * 32)
+_DAL_DOCUMENT = (
+    '[{"relation":["delegate_permission/common.get_login_creds"],'
+    '"target":{"namespace":"android_app","package_name":"org.financeai.client",'
+    f'"sha256_cert_fingerprints":["{_DAL_FINGERPRINT}"]}}}}]'
+)
 _USER_SERVICES = ("user-signer", "user-delivery", "user-server", "user-edge")
 _PAGE = {"limit": 10, "cursor": None}
 _PASSWORD = "smoke-password-" + secrets.token_hex(8)
@@ -423,7 +429,7 @@ class UserStack:
         """Выполняет закрытую команду оператора и сверяет признак успеха."""
         try:
             self.compose(
-                "exec", "-T", "user-server", "python", "-m", "src.user_server.operator", command,
+                "exec", "-T", "user-server", "python", "-m", "src.user.server.operator", command,
                 data=json.dumps(data).encode(),
             )
         except RuntimeError:
@@ -663,13 +669,32 @@ def verify_contour(stack: UserStack, device: Device) -> None:
     ports = json.loads(stack.python("client", _PORTS, [["user-signer", 8080], ["user-delivery", 8080]]))
     assert "open" not in ports.values(), ports
     association = stack.call(None, "GET", "/.well-known/assetlinks.json", host=_ENROLL_HOST, request_id=False)
-    # Документ отдаётся только при заданной конфигурации; иначе маршрут закрыт 404 или обрывом TLS.
-    assert association[0] in (0, 200, 404), association
+    # В изолированной сети без ACME Caddy обрывает TLS (0); при наличии сертификата отдаёт 200 и точный JSON.
+    assert association[0] in (0, 200), association
     if association[0] == 200:
-        assert isinstance(association[1], (dict, list)), association
+        assert association[1] == json.loads(_DAL_DOCUMENT), association
+        assert stack.headers.get("content-type", "").startswith("application/json"), stack.headers
+        assert "location" not in stack.headers
         _assert_security_headers(stack)
-    elif association[0] == 404:
-        _assert_security_headers(stack)
+    edge_dal = json.loads(stack.python(
+        "user-edge",
+        "import json, urllib.error, urllib.request as r\n"
+        "with r.urlopen('http://127.0.0.1:8080/.well-known/assetlinks.json', timeout=5) as resp:\n"
+        "    get_res = {'status': resp.status, 'ct': resp.headers.get('content-type', ''), "
+        "'loc': resp.headers.get('location'), 'body': json.loads(resp.read().decode())}\n"
+        "try:\n"
+        "    r.urlopen(r.Request('http://127.0.0.1:8080/.well-known/assetlinks.json', method='POST'), timeout=5)\n"
+        "    post_status = 200\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    post_status = exc.code\n"
+        "print(json.dumps({'get': get_res, 'post': post_status}))\n",
+    ))
+    assert edge_dal["get"]["status"] == 200, edge_dal
+    assert edge_dal["get"]["body"] == json.loads(_DAL_DOCUMENT), edge_dal
+    assert edge_dal["get"]["ct"].startswith("application/json"), edge_dal
+    assert edge_dal["get"]["loc"] is None, edge_dal
+    assert edge_dal["post"] == 405, edge_dal
+    _expect(stack.call(None, "POST", "/.well-known/assetlinks.json", host=_ENROLL_HOST, request_id=False), 405, 0)
     _expect(stack.call(device, "GET", "/.well-known/assetlinks.json", request_id=False), 0)
     secrets_in_caddy = stack.compose(
         "exec", "-T", "caddy-app", "sh", "-c",
@@ -961,6 +986,9 @@ def main() -> None:
             USER_API_ENABLED="true", PROXY_USER_SECRET=stack.proxy_secret, PROXY_ENROLL_SECRET=stack.enroll_secret,
             USER_SIGNER_SECRET=stack.signer_secret, USER_DELIVERY_SECRET=stack.delivery_secret,
             USER_DB_PASSWORD=secrets.token_hex(24),
+            USER_ASSOCIATION_ASSETLINKS=_DAL_DOCUMENT,
+            USER_WEBAUTHN_RP_ID=_ENROLL_HOST,
+            USER_WEBAUTHN_ORIGINS=f"https://{_ENROLL_HOST}",
         )
         stack.up("--profile", "user")
         verify_perimeter(stack, first)

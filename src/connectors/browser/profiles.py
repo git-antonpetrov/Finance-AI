@@ -61,6 +61,7 @@ class Profile:
             raise ProfileUnavailable("Нужен приватный каталог профилей.")
         self.path = directory / (hashlib.sha256(self.binding).hexdigest() + ".state")
         self.expires_at = 0
+        self.generation: int | None = None
 
     @contextmanager
     def lock(self) -> Iterator[None]:
@@ -93,6 +94,7 @@ class Profile:
             data = json.loads(self._cipher().decrypt(raw[:12], raw[12:], self.binding))
         except (InvalidTag, ValueError):
             raise ProfileUnavailable("Профиль не прошёл проверку.") from None
+        self.generation = data.get("generation")
         self.expires_at = data["expires_at"]
         if self.expires_at <= time.time():
             self.revoke()
@@ -105,7 +107,7 @@ class Profile:
             self.expires_at = int(time.time()) + _LIFETIME
         if self.expires_at <= time.time():
             raise ProfileUnavailable("Срок локальной сессии истёк.")
-        plaintext = canonical_json({"expires_at": self.expires_at, "state": state})
+        plaintext = canonical_json({"expires_at": self.expires_at, "state": state, "generation": self.generation})
         if len(plaintext) > _MAX_STATE - 28:
             raise ProfileUnavailable("Превышен размер профиля.")
         nonce = os.urandom(12)

@@ -229,19 +229,19 @@ def test_table_must_match_owner_and_profiles() -> None:
 
 def test_user_client_keeps_core_and_tests_out_of_python() -> None:
     """Сверяет проекты MAUI, вложенную библиотеку и границу тестов Python."""
-    app = Group("FinanceAI", "src/user_client", "MT", "csproj")
-    core = Group("FinanceAI.Core", "src/user_client/Core", "MT", "csproj")
+    app = Group("FinanceAI", "src/user/client", "MT", "csproj")
+    core = Group("FinanceAI.Core", "src/user/client/Core", "MT", "csproj")
     tests = Group("FinanceAI.Tests", "tests/user_client", "MT", "csproj")
     python = Group("Tests", "tests", "MT", "pyproj")
-    ignore = Group("UserClient", "src/user_client/.gitignore", "MT", "items")
+    ignore = Group("UserClient", "src/user/client/.gitignore", "MT", "items")
     groups = [app, core, tests, python, ignore]
     projects = {app.project, core.project, tests.project}
     files = projects | {
-        ignore.source, "src/user_client/Resources/AppIcon/appicon.svg", "src/user_client/Core/Client.cs",
+        ignore.source, "src/user/client/Resources/AppIcon/appicon.svg", "src/user/client/Core/Client.cs",
         "tests/user_client/ClientTests.cs", "tests/user_delivery/test_providers.py",
     }
     members = assign(groups, files)
-    assert members[core] == ["src/user_client/Core/Client.cs", core.project]
+    assert members[core] == ["src/user/client/Core/Client.cs", core.project]
     outputs = generate(members)
     for name in ("Finance-AI.slnx", "solutions/UserClient.slnx", "solutions/Tests.slnx"):
         root = ET.fromstring(outputs[name])

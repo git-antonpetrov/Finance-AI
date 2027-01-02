@@ -46,6 +46,9 @@
     <Compile Include="..\..\scripts\security\build_provider_catalog.py">
       <Link>Security\build_provider_catalog.py</Link>
     </Compile>
+    <Compile Include="..\..\scripts\security\provider_publisher.py">
+      <Link>Security\provider_publisher.py</Link>
+    </Compile>
     <Compile Include="..\..\scripts\security\setup_2fa.py">
       <Link>Security\setup_2fa.py</Link>
     </Compile>

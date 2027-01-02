@@ -13,3 +13,5 @@
 !src/connectors/browser/profiles.py
 !src/connectors/browser/bank_driver.py
 !src/connectors/browser/interaction.py
+!src/common/wire/provider_control.py
+!src/connectors/browser/owner_login.py

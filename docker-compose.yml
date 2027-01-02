@@ -168,7 +168,7 @@ services:
     profiles: ["user"]
     build:
       context: .
-      dockerfile: src/user_delivery/Dockerfile
+      dockerfile: src/user/delivery/Dockerfile
     container_name: user-delivery
     user: "10001:10001"
     read_only: true
@@ -770,7 +770,7 @@ services:
     profiles: ["user"]
     build:
       context: .
-      dockerfile: src/user_server/Dockerfile
+      dockerfile: src/user/server/Dockerfile
     container_name: user-server
     depends_on:
       root-ca: {condition: service_completed_successfully}
@@ -785,6 +785,9 @@ services:
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=700"]
     environment:
       USER_DB_PASSWORD: ${USER_DB_PASSWORD:-}
+      USER_DEFAULT_TIER: ${USER_DEFAULT_TIER:-Free}
+      USER_DEFAULT_MODES: ${USER_DEFAULT_MODES:-}
+      USER_LIVE_PROVIDERS: ${USER_LIVE_PROVIDERS:-false}
       USER_CA_FILE: /app/certs/ca.crt
       USER_SIGNER_SECRET: ${USER_SIGNER_SECRET:-}
       USER_SIGNER_SOCKET: /app/user-signer/signer.sock
@@ -799,6 +802,8 @@ services:
       AGENT_RUNTIME_PROOF_KEY: ${AGENT_RUNTIME_PROOF_KEY:-}
       AGENT_RUNTIME_CONNECTOR_KEY: ${AGENT_RUNTIME_CONNECTOR_KEY:-}
       AGENT_RUNTIME_SOCKET: /app/run/runtime.sock
+      USER_WEBAUTHN_RP_ID: ${USER_WEBAUTHN_RP_ID:-${ENROLL_DOMAIN:-enroll.finance-ai.site}}
+      USER_WEBAUTHN_ORIGINS: ${USER_WEBAUTHN_ORIGINS:-https://${ENROLL_DOMAIN:-enroll.finance-ai.site}}
     volumes:
       - user_server_keys:/app/keys:ro
       - user_state:/app/state:ro
@@ -827,7 +832,7 @@ services:
     profiles: ["user"]
     build:
       context: .
-      dockerfile: src/user_edge/Dockerfile
+      dockerfile: src/user/edge/Dockerfile
     container_name: user-edge
     depends_on:
       user-server: {condition: service_healthy}
@@ -840,7 +845,9 @@ services:
       USER_ENROLL_SOCKET: /app/user-enroll/enroll.sock
       PROXY_USER_SECRET: ${PROXY_USER_SECRET:-}
       USER_API_ENABLED: ${USER_API_ENABLED:-false}
+      USER_LIVE_PROVIDERS: ${USER_LIVE_PROVIDERS:-false}
       USER_SERVER_SOCKET: /app/user-mobile/mobile.sock
+      USER_ASSOCIATION_ASSETLINKS: ${USER_ASSOCIATION_ASSETLINKS:-}
     volumes:
       - user_mobile_socket:/app/user-mobile:ro
       - user_enroll_socket:/app/user-enroll:ro

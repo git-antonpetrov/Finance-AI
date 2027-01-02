@@ -1,0 +1,7 @@
+**
+!src/connectors/requirements.txt
+!src/common/wire/connector.py
+!src/common/wire/provider_control.py
+!scripts/security/provider_publisher.py
+!scripts/security/build_provider_catalog.py
+!scripts/security/sign_connector_catalog.py

@@ -20,6 +20,7 @@ internal sealed partial class Shell : Window
     private readonly ShellViewModel navigation = new();
     private readonly TimeSpan splashDuration;
     private PageViewModel? observedModel;
+    private CancellationTokenSource? toastCts;
     private string? systemToastKind;
     private SignInView? suspendedLogin;
     private Sidecar? host;
@@ -45,7 +46,8 @@ internal sealed partial class Shell : Window
         or ModelInstallViewModel { Active: true };
     internal bool Busy => busy || splashActive || Submitting || navigation.Active?.Busy == true;
     internal int? BackendProcessId => host?.ProcessId;
-    internal const double StatusStripHeight = 96;
+    internal TimeSpan ToastDuration { get; set; } = TimeSpan.FromMilliseconds(2500);
+    internal TimeSpan ToastFadeDuration { get; set; } = TimeSpan.FromMilliseconds(170);
 
     public Shell() : this(null, TimeSpan.FromSeconds(2)) { }
 
@@ -251,9 +253,6 @@ internal sealed partial class Shell : Window
         Back.Content = "‹   " + Text.Back;
         RecoveryTitle.Text = Text.RecoveryTitle;
         RecoveryHint.Text = Text.RecoveryHint;
-        DismissStatus.Content = Text.Dismiss;
-        AutomationProperties.SetName(DismissStatus, Text.Dismiss);
-        AutomationProperties.SetName(StatusStrip, Text.StatusStrip);
         UpdateNavigation();
         AutomationProperties.SetName(Side, Text.Section);
         AutomationProperties.SetName(Menu, Text.Sidebar);
@@ -261,15 +260,15 @@ internal sealed partial class Shell : Window
         if (systemToastKind == "failed")
         {
             if (Connected) HideToast();
-            else StatusText.Text = Text.Failed;
+            else ToastText.Text = Text.Failed;
         }
         else if (systemToastKind == "denied")
         {
-            StatusText.Text = Text.Denied;
+            ToastText.Text = Text.Denied;
         }
         else if (systemToastKind == "cert_installed")
         {
-            StatusText.Text = english ? "Certificate installed. Please sign in again." : "Сертификат установлен. Войди снова.";
+            ToastText.Text = english ? "Certificate installed. Please sign in again." : "Сертификат установлен. Войди снова.";
         }
         ResizeNavigation();
         BuildMenu();
@@ -552,12 +551,12 @@ internal sealed partial class Shell : Window
         if (observedModel != null) observedModel.PropertyChanged += OnModelPropertyChanged;
     }
 
-    /// <summary>Показывает сообщение активной страницы в закреплённой полосе состояния.</summary>
+    /// <summary>Показывает глобальный тост при изменении сообщения активной страницы.</summary>
     private void OnModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (sender is not PageViewModel model || model != observedModel) return;
         if (e.PropertyName == nameof(PageViewModel.Busy))
-            BusyStatus.Text = model.BusyStatus;
+            SetBusyStatus(model.BusyStatus);
         if (e.PropertyName != nameof(PageViewModel.Message)) return;
         if (string.IsNullOrEmpty(model.Message)) HideToast();
         else
@@ -567,7 +566,7 @@ internal sealed partial class Shell : Window
         }
     }
 
-    /// <summary>Показывает системное уведомление в закреплённой полосе состояния.</summary>
+    /// <summary>Показывает системное уведомление в глобальном верхнем тосте.</summary>
     private void SetStatus(string text, bool isError = true, string? kind = null)
     {
         if (string.IsNullOrEmpty(text))
@@ -579,34 +578,78 @@ internal sealed partial class Shell : Window
         ShowToast(text, isError);
     }
 
-    /// <summary>Показывает текст в полосе состояния фиксированной высоты без сдвига страницы.</summary>
+    /// <summary>Показывает глобальный верхний тост поверх окна с плавным появлением и автоскрытием.</summary>
     internal void ShowToast(string text, bool isError)
     {
         if (stop.IsCancellationRequested || string.IsNullOrEmpty(text)) return;
-        StatusText.Text = text;
-        StatusStrip.Classes.Set("error", isError);
-        DismissStatus.IsVisible = true;
-        StatusStrip.Height = StatusStripHeight;
+        CancelToast();
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        toastCts = cts;
+        ToastText.Text = text;
+        ToastBanner.Classes.Set("error", isError);
+        ToastBanner.IsVisible = true;
+        _ = RunToastAsync(cts);
     }
 
-    /// <summary>Очищает текст полосы состояния и сохраняет зарезервированную высоту.</summary>
+    /// <summary>Управляет жизненным циклом тоста: fade-in, удержание и fade-out без сброса модели страницы.</summary>
+    private async Task RunToastAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            ToastBanner.IsHitTestVisible = true;
+            await FadeAsync(ToastBanner, ToastBanner.Opacity, 1, ToastFadeDuration, cts.Token);
+            if (ToastDuration > TimeSpan.Zero)
+                await Task.Delay(ToastDuration, cts.Token);
+            ToastBanner.IsHitTestVisible = false;
+            await FadeAsync(ToastBanner, ToastBanner.Opacity, 0, ToastFadeDuration, cts.Token);
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            if (toastCts == cts)
+            {
+                ToastBanner.IsHitTestVisible = false;
+                ToastBanner.Opacity = 0;
+                ToastBanner.IsVisible = false;
+                systemToastKind = null;
+                toastCts = null;
+            }
+            cts.Dispose();
+        }
+    }
+
+    /// <summary>Скрывает активный тост и сбрасывает его состояние.</summary>
     private void HideToast()
     {
-        StatusText.Text = "";
-        StatusStrip.Classes.Set("error", false);
-        DismissStatus.IsVisible = false;
-        StatusStrip.Height = StatusStripHeight;
+        CancelToast();
+        ToastBanner.IsHitTestVisible = false;
+        ToastBanner.Opacity = 0;
+        ToastBanner.IsVisible = false;
         systemToastKind = null;
     }
 
-    /// <summary>Скрывает текущее сообщение полосы состояния по явному действию пользователя.</summary>
-    private void DismissStatusClicked(object? sender, RoutedEventArgs args) => HideToast();
+    /// <summary>Отменяет активный таймер или анимацию тоста.</summary>
+    private void CancelToast()
+    {
+        var previous = toastCts;
+        toastCts = null;
+        if (previous == null) return;
+        try { previous.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Показывает строку занятости только при непустом тексте.</summary>
+    private void SetBusyStatus(string? text)
+    {
+        BusyStatus.Text = text ?? "";
+        BusyStatus.IsVisible = !string.IsNullOrEmpty(BusyStatus.Text);
+    }
 
     /// <summary>Показывает панель восстановления, пока страница очищена после потери локальной службы.</summary>
     private void UpdateRecovery()
     {
         RecoveryPanel.IsVisible = !Connected && Page.Content == null;
-        BusyStatus.Text = navigation.Active?.BusyStatus ?? "";
+        SetBusyStatus(navigation.Active?.BusyStatus);
     }
 
     /// <summary>Обновляет форму после установки сертификата и удаляет старые данные входа.</summary>
@@ -869,6 +912,7 @@ internal sealed partial class Shell : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        CancelToast();
         stop.Cancel();
         Disconnect();
         base.OnClosed(e);

@@ -225,15 +225,23 @@ install_env_before
 
 # Проверяет тип хранилища и выбирает профили по правилам проверенной ревизии.
 unset USER_API_ENABLED AGENT_RUNTIME_ISSUER_KEY AGENT_RUNTIME_PROOF_KEY AGENT_RUNTIME_CONNECTOR_KEY
-profiles=$(.venv/bin/python -I -c 'import sys
+unset USER_LIVE_PROVIDERS USER_DEFAULT_TIER USER_DEFAULT_MODES LIVE_COMMIT_PROVIDERS
+unset CONNECTOR_BROWSER_ORIGINS TINVEST_CA_FILE AGENT_RUNTIME_CONNECTOR_WRITES
+selection=$(.venv/bin/python -I -c 'import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from deploy_prod import release_profiles, _read_docker_storage_root
+from deploy_prod import release_profiles, _release_settings, _read_docker_storage_root
 if _read_docker_storage_root("docker") != sys.argv[2]:
     sys.exit("Изменился каталог Docker")
-print(",".join(release_profiles(Path(".env"))))' "$stage/source/scripts/deploy" "$docker_root")
+env = Path(".env")
+print(_release_settings(env).get("USER_LIVE_PROVIDERS", "false") + ":" + ",".join(release_profiles(env)))' "$stage/source/scripts/deploy" "$docker_root")
+providers=${selection%%:*}
+profiles=${selection#*:}
 export COMPOSE_PROFILES="$profiles"
 live=(docker compose --env-file "$project/.env" -f "$project/docker-compose.yml")
+if [[ "$providers" == true ]]; then
+    live+=(-f "$project/docker-compose.live.yml")
+fi
 IFS=, read -ra selected <<<"$profiles"
 for profile in "${selected[@]}"; do
     live+=(--profile "$profile")
@@ -241,19 +249,24 @@ done
 name=$("${live[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
 candidate=(docker compose --env-file "$project/.env" --project-directory "$stage/source" -p "$name"
     -f "$stage/source/docker-compose.yml")
+if [[ "$providers" == true ]]; then
+    candidate+=(-f "$stage/source/docker-compose.live.yml")
+fi
 for profile in "${selected[@]}"; do
     candidate+=(--profile "$profile")
 done
 "${candidate[@]}" config --format json | .venv/bin/python -I -c 'import json, subprocess, sys
 from pathlib import Path
-stage, revision, profiles, *live = sys.argv[1:]
+stage, revision, profiles, providers, *live = sys.argv[1:]
 sys.path.insert(0, str(Path(stage, "source/scripts/deploy")))
 from deploy_prod import ONE_SHOTS, release_services
 compose = json.load(sys.stdin)
 previous = json.loads(subprocess.check_output([*live, "config", "--format", "json"]))
 selected = profiles.split(",") if profiles else []
-services = release_services(compose, selected)
-if services != release_services(previous, selected):
+enabled = providers == "true"
+project = Path.cwd()
+services = release_services(compose, selected, enabled, source=Path(stage, "source"), project=project)
+if services != release_services(previous, selected, enabled, source=project, project=project):
     sys.exit("Изменён состав сервисов. Требуется ручной выпуск.")
 active = subprocess.check_output(["docker", "ps", "--filter", "label=com.docker.compose.project=" + compose["name"],
     "--format", "{{.Label \"com.docker.compose.service\"}}"], text=True).splitlines()
@@ -282,7 +295,7 @@ if not rows:
     sys.exit("Не найдены собираемые сервисы Compose")
 Path(stage, "services").write_text("".join(name + "\n" for name in services))
 Path(stage, "images.tsv").write_text("".join("\t".join(row) + "\n" for row in rows))
-Path(stage, "release.json").write_text(json.dumps({"services": override}))' "$stage" "$revision" "$profiles" "${live[@]}"
+Path(stage, "release.json").write_text(json.dumps({"services": override}))' "$stage" "$revision" "$profiles" "$providers" "${live[@]}"
 
 # Не меняет ни одного тега, пока не найдены все предыдущие контейнеры.
 declare -A previous_images=()

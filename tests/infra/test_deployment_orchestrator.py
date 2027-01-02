@@ -1045,14 +1045,22 @@ def test_release_rejects_invalid_profiles(tmp_path: Path, settings: str) -> None
 
 
 @pytest.mark.parametrize("skip_build", [True, False])
-def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_build: bool) -> None:
+@pytest.mark.parametrize("live", [True, False])
+def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_build: bool, live: bool) -> None:
     """Проверяет единый состав команд от валидации до повторной проверки после перезапуска."""
     import scripts.deploy.deploy_prod as deploy
 
     monkeypatch.setattr(deploy, "PROJECT_ROOT", tmp_path)
     monkeypatch.setenv("COMPOSE_PROFILES", "alfa")
     monkeypatch.setenv("USER_API_ENABLED", "false")
-    (tmp_path / ".env").write_text("COMPOSE_PROFILES=web,connectors\nUSER_API_ENABLED=true\n", encoding="utf-8")
+    selected = sorted(deploy.LIVE_PROFILES) if live else ["connectors", "user", "web"]
+    flag = str(live).lower()
+    monkeypatch.setenv("USER_LIVE_PROVIDERS", str(not live).lower())
+    (tmp_path / ".env").write_text(
+        f"COMPOSE_PROFILES={','.join(selected)}\nUSER_API_ENABLED=true\nUSER_LIVE_PROVIDERS={flag}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(deploy, "_live_services", lambda *_: None)
     monkeypatch.setattr(deploy, "assert_docker_root_on_open_luks", lambda: "/test")
     monkeypatch.setattr(deploy, "assert_project_on_mount", lambda *_: None)
     monkeypatch.setattr(deploy, "setup_vps", lambda *_: {})
@@ -1064,13 +1072,16 @@ def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_bui
         "root-ca", "document-storage-init", "caddy-app", "caddy-rag", "agent-runtime", "document-worker",
         "user-signer", "user-delivery", "user-server", "user-edge", "connector-api", "tavily-driver",
     }
+    if live:
+        services.update(deploy.LIVE_ONLY)
     monkeypatch.setattr(deploy, "check_operator_keys", lambda _: calls.append(["keys"]))
 
     def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         """Имитирует ответы Compose и проверку состояния по идентификатору."""
         calls.append(cmd)
         if "config" in cmd:
-            output = json.dumps({"services": dict.fromkeys(services, {"environment": {"USER_API_ENABLED": "true"}})})
+            env = {"USER_API_ENABLED": "true", "USER_LIVE_PROVIDERS": flag}
+            output = json.dumps({"services": dict.fromkeys(services, {"environment": env})})
         elif "ps" in cmd:
             output = "id-" + cmd[-1]
         elif "inspect" in cmd:
@@ -1083,14 +1094,18 @@ def test_release_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_bui
     deploy.run_deployment(skip_build=skip_build)
     prefix = [
         "docker", "compose", "--env-file", str(tmp_path / ".env"), "-f", str(tmp_path / "docker-compose.yml"),
-        "--profile", "connectors", "--profile", "user", "--profile", "web",
     ]
+    if live:
+        prefix.extend(["-f", str(tmp_path / "docker-compose.live.yml")])
+    for profile in selected:
+        prefix.extend(["--profile", profile])
     flags = ["--no-build", "--pull", "never"] if skip_build else ["--build"]
     assert calls[:3] == [prefix + ["config", "--format", "json"], ["keys"],
                          prefix + ["up", "-d", *flags, "--remove-orphans"]]
     for service in services:
         assert calls.count(prefix + ["ps", "--all", "--quiet", service]) == 2
-    assert [cmd[2] for cmd in calls if "exec" in cmd] == ["caddy-app", "caddy-rag"] * 2
+    assert [cmd[2] for cmd in calls if cmd[:2] == ["docker", "exec"]] == ["caddy-app", "caddy-rag"] * 2
+    assert sum(cmd[:len(prefix) + 3] == prefix + ["exec", "-T", "user-server"] for cmd in calls) == int(live)
 
 
 @pytest.mark.parametrize(("name", "status"), [
@@ -1163,3 +1178,223 @@ def test_operator_volume_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     server["environment"]["AGENT_RUNTIME_PROOF_KEY"] = b64encode(bytes(range(32))).decode()
     with pytest.raises(SystemExit):
         deploy.check_operator_keys(config)
+
+
+def _unquoted_env_value(content: str, key: str) -> str:
+    """Возвращает значение ключа без внешних кавычек dotenv."""
+    value = _env_value(content, key)
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+_SYNTHETIC_FINGERPRINT = ":".join(["CD"] * 32)
+_SYNTHETIC_ASSETLINKS = (
+    '[{"relation":["delegate_permission/common.get_login_creds"],'
+    '"target":{"namespace":"android_app","package_name":"org.financeai.client",'
+    f'"sha256_cert_fingerprints":["{_SYNTHETIC_FINGERPRINT}"]}}}}]'
+)
+_SYNTHETIC_APK_HASH = "A" * 43
+
+
+def test_setup_vps_preserves_compact_association_and_webauthn_overrides(tmp_path: Path) -> None:
+    """Сохраняет явный компактный DAL и список origin, включая Android hash."""
+    pytest.importorskip("bcrypt")
+    pytest.importorskip("cryptography")
+    path = tmp_path / ".env"
+    origins = f"https://enroll.finance-ai.site,android:apk-key-hash:{_SYNTHETIC_APK_HASH}"
+    path.write_text(
+        "\n".join(
+            [
+                f"USER_ASSOCIATION_ASSETLINKS='{_SYNTHETIC_ASSETLINKS}'",
+                "USER_WEBAUTHN_RP_ID=enroll.finance-ai.site",
+                f"USER_WEBAUTHN_ORIGINS={origins}",
+                'JWT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"',
+                'JWT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    setup_vps(str(tmp_path))
+    setup_vps(str(tmp_path))
+    content = path.read_text(encoding="utf-8")
+    assert _unquoted_env_value(content, "USER_ASSOCIATION_ASSETLINKS") == _SYNTHETIC_ASSETLINKS
+    assert " " not in _unquoted_env_value(content, "USER_ASSOCIATION_ASSETLINKS")
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_RP_ID") == "enroll.finance-ai.site"
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_ORIGINS") == origins
+
+
+def test_setup_vps_fills_webauthn_defaults_and_compacts_assetlinks(tmp_path: Path) -> None:
+    """Подставляет RP из ENROLL_DOMAIN и уплотняет JSON ассоциации."""
+    pytest.importorskip("bcrypt")
+    pytest.importorskip("cryptography")
+    pretty = json.dumps(json.loads(_SYNTHETIC_ASSETLINKS))
+    path = tmp_path / ".env"
+    path.write_text(
+        "ENROLL_DOMAIN=enroll.example.org\nUSER_DOMAIN=user.example.org\n"
+        f"USER_ASSOCIATION_ASSETLINKS={pretty}\nUSER_WEBAUTHN_RP_ID=\nUSER_WEBAUTHN_ORIGINS=\n",
+        encoding="utf-8",
+    )
+    setup_vps(str(tmp_path))
+    content = path.read_text(encoding="utf-8")
+    assert _unquoted_env_value(content, "USER_ASSOCIATION_ASSETLINKS") == _SYNTHETIC_ASSETLINKS
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_RP_ID") == "enroll.example.org"
+    assert _unquoted_env_value(content, "USER_WEBAUTHN_ORIGINS") == "https://enroll.example.org"
+
+
+@pytest.mark.parametrize("settings", [
+    "USER_ASSOCIATION_ASSETLINKS=not-json",
+    'USER_ASSOCIATION_ASSETLINKS=[{"relation":["delegate_permission/common.get_login_creds"]}]',
+    "USER_WEBAUTHN_ORIGINS=*",
+    "USER_WEBAUTHN_ORIGINS=http://enroll.finance-ai.site",
+    "USER_WEBAUTHN_RP_ID=https://enroll.finance-ai.site",
+    "USER_WEBAUTHN_ORIGINS=https://enroll.finance-ai.site,android:apk-key-hash:debug",
+])
+def test_setup_vps_rejects_unsafe_association_and_webauthn(tmp_path: Path, settings: str) -> None:
+    """Отклоняет повреждённый DAL, маску origin и небезопасный RP до записи файла."""
+    path = tmp_path / ".env"
+    path.write_text(settings + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="USER_ASSOCIATION_ASSETLINKS|USER_WEBAUTHN"):
+        setup_vps(str(tmp_path))
+    assert path.read_text(encoding="utf-8") == settings + "\n"
+
+
+@pytest.mark.parametrize("missing", ["user", "connectors", "tinvest", "tbank", "sber", "alfa", "vtb"])
+def test_live_requires_all_profiles(tmp_path: Path, missing: str) -> None:
+    """Отклоняет частичную конфигурацию до обращения к Docker."""
+    from scripts.deploy.deploy_prod import LIVE_PROFILES, release_profiles
+
+    path = tmp_path / ".env"
+    profiles = ",".join(sorted(LIVE_PROFILES - {missing}))
+    path.write_text(f"USER_API_ENABLED=true\nUSER_LIVE_PROVIDERS=true\nCOMPOSE_PROFILES={profiles}\n", encoding="utf8")
+    with pytest.raises(SystemExit):
+        release_profiles(path)
+
+
+def test_registration_defaults_survive_setup(tmp_path: Path) -> None:
+    """Сохраняет кавычки JSON при повторной подготовке окружения."""
+    path = tmp_path / ".env"
+    text = """USER_LIVE_PROVIDERS=true
+USER_DEFAULT_TIER=Ultra
+USER_DEFAULT_MODES='{"transfer_self":"manual","investment":"disabled"}'
+LIVE_COMMIT_PROVIDERS=tbank_web
+"""
+    path.write_text(text, encoding="utf8")
+    for _ in range(2):
+        setup_vps(str(tmp_path))
+        assert path.read_text(encoding="utf8").startswith(text)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Проверяет права Linux")
+def test_live_key_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отклоняет пропуск, подмену и небезопасные права ключа до запуска сервисов."""
+    from base64 import b64encode
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+    import scripts.deploy.deploy_prod as deploy
+
+    monkeypatch.setattr(deploy, "CONTAINER_UID", os.getuid())
+    for directory in ("publisher/state", "connectors/browser", "connectors/mcp", "tinvest/ca", "tinvest/tokens"):
+        (tmp_path / directory).mkdir(mode=0o700, parents=True)
+    (tmp_path / "publisher").chmod(0o700)
+    for provider in deploy.ORIGINS:
+        home = tmp_path / "banks" / provider
+        for role in ("keys", "profiles"):
+            (home / role).mkdir(mode=0o700, parents=True)
+        profile = home / "keys/profile.key"
+        profile.write_bytes(os.urandom(32))
+        profile.chmod(0o600)
+    key = Ed25519PrivateKey.generate()
+    public = b64encode(key.public_key().public_bytes_raw()).decode()
+    path = tmp_path / "publisher/key.pem"
+    with pytest.raises(FileNotFoundError):
+        deploy._live_keys(tmp_path, public, "")
+    path.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    path.chmod(0o600)
+    deploy._live_keys(tmp_path, public, "")
+    with pytest.raises(ValueError):
+        deploy._live_keys(tmp_path, b64encode(os.urandom(32)).decode(), "")
+    with pytest.raises(ValueError):
+        deploy._live_keys(tmp_path, public, "/app/ca/../tokens/example")
+    path.chmod(0o644)
+    with pytest.raises(ValueError):
+        deploy._live_keys(tmp_path, public, "")
+    path.chmod(0o600)
+    profile.unlink()
+    profile.symlink_to(path)
+    with pytest.raises(ValueError):
+        deploy._live_keys(tmp_path, public, "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Проверяет обработчик Bash на Linux")
+@pytest.mark.parametrize("live", [True, False])
+def test_release_overlay_arrays(live: bool) -> None:
+    """Сверяет наборы файлов кандидата и текущего проекта вплоть до отката."""
+    script = Path("scripts/deploy/deploy_github.sh").read_text(encoding="utf8")
+    section = script[script.index("providers=${selection%%:*}"):script.index('"${candidate[@]}" config')]
+    result = subprocess.run(
+        ["bash", "-ec", """set -uo pipefail
+project=/srv/test
+stage=/srv/stage
+docker() { echo '{"name":"test"}'; }
+""" + section + """
+echo "${live[@]}"
+echo "${candidate[@]}"
+"""], env={"PATH": os.environ["PATH"], "selection": str(live).lower() + ":user,tinvest"},
+        text=True, capture_output=True, check=True,
+    )
+    for command, source in zip(result.stdout.splitlines(), ["/srv/test", "/srv/stage/source"], strict=True):
+        assert f"-f {source}/docker-compose.yml" in command
+        assert (f"-f {source}/docker-compose.live.yml" in command) == live
+        assert command.endswith("--profile user --profile tinvest")
+    assert '"${candidate[@]}" -f "$stage/release.json" build' in script
+    assert '"${live[@]}" up -d --no-build --pull never' in script
+
+
+def test_live_candidate_separates_staged_paths_from_host_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет источники привязок в архиве, читает ключи только из рабочего проекта."""
+    import yaml
+    import scripts.deploy.deploy_prod as deploy
+
+    stage = tmp_path / "stage/source"
+    project = tmp_path / "current"
+    base = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf8"))["services"]
+    extra = yaml.safe_load(Path("docker-compose.live.yml").read_text(encoding="utf8"))["services"]
+    services = {}
+    for name, overlay in extra.items():
+        original = base.get(name, {})
+        env = original.get("environment", {})
+        if isinstance(env, list):
+            env = dict(entry.split("=", 1) for entry in env)
+        env.update(overlay.get("environment", {}))
+        env["AGENT_RUNTIME_CONNECTOR_KEY"] = "fixture"
+        mounts = []
+        for entry in original.get("volumes", []) + overlay.get("volumes", []):
+            if isinstance(entry, str):
+                source, target, *mode = entry.split(":")
+                entry = {"type": "bind" if source.startswith(".") else "volume", "source": source,
+                         "target": target, "read_only": mode == ["ro"]}
+            if entry["type"] == "bind":
+                entry["source"] = str(stage / entry["source"])
+            mounts.append(entry)
+        services[name] = {**original, **overlay, "environment": env, "volumes": mounts}
+    services["tinvest-mcp-driver"]["environment"]["TINVEST_CA_FILE"] = ""
+    services["connector-browser"]["environment"]["CONNECTOR_BROWSER_ORIGINS"] = json.dumps(deploy.ORIGINS)
+    publisher = services["provider-publisher"]
+    publisher["environment"].update(AGENT_RUNTIME_CONNECTOR_WRITES="false", LIVE_COMMIT_PROVIDERS="")
+    services["agent-runtime"] = {"environment": {"AGENT_RUNTIME_CONNECTOR_WRITES": "false"}}
+    reads = []
+    monkeypatch.setattr(deploy, "_live_keys", lambda *args: reads.append(args))
+    args = (services, list(deploy.LIVE_PROFILES), stage, project)
+    deploy._live_services(*args)
+    assert reads == [(project / ".secrets", "fixture", "")]
+    leaked = {"type": "bind", "target": "/app/other", "source": str(stage / ".secrets/publisher")}
+    services["agent-runtime"]["volumes"] = [leaked]
+    with pytest.raises(ValueError):
+        deploy._live_services(*args)
+    services["agent-runtime"].pop("volumes")
+    publisher["volumes"][-1]["source"] = str(project / ".secrets/connectors/mcp")
+    with pytest.raises(ValueError):
+        deploy._live_services(*args)
+    assert len(reads) == 1

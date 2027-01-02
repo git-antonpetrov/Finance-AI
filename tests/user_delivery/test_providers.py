@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import pytest
 
-from src.user_delivery.app import DeliveryError, DeliveryServer, DeliveryService, main as delivery_main
-from src.user_delivery.providers import (
+from src.user.delivery.app import DeliveryError, DeliveryServer, DeliveryService, main as delivery_main
+from src.user.delivery.providers import (
     AmbiguousTransport,
     CloudflareEmailAdapter,
     SmsRuAdapter,
@@ -112,6 +112,18 @@ def test_email_and_sms_acceptance(tmp_path: Path) -> None:
     assert not service.journal_contains("123456")
     assert not service.journal_contains("user@example.test")
     assert not service.journal_contains("79001234567")
+
+
+def test_smsru_works_without_paid_sender_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Разрешает работу SMS.RU по одному api_id без платного буквенного имени отправителя."""
+    transport = ScriptedTransport([(200, _sms_ok())])
+    monkeypatch.setenv("USER_DELIVERY_SMSRU_API_ID", SMS_API)
+    monkeypatch.delenv("USER_DELIVERY_SMSRU_FROM", raising=False)
+    adapter = SmsRuAdapter.from_environ(transport)
+    assert adapter is not None
+    outcome = adapter.send("+79001234567", "654321", "register")
+    assert outcome.state == "accepted"
+    assert b"from=" not in transport.calls[0][2]
 
 
 def test_provider_rejection_and_pending_email(tmp_path: Path) -> None:

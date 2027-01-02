@@ -7,6 +7,7 @@
   </Folder>
   <Folder Name="/Configuration/Containers/">
     <File Path="../docker-compose.yml" />
+    <File Path="../docker-compose.live.yml" />
     <File Path="../.dockerignore" />
   </Folder>
   <Folder Name="/Configuration/Development/">
@@ -135,12 +136,13 @@
       <Build Project="false" />
     </Project>
   </Folder>
-  <Folder Name="/Source Code/User Client/">
-    <File Path="../src/user_client/.gitignore" />
-    <Project Path="../src/user_client/FinanceAI.csproj" />
+  <Folder Name="/Source Code/User/" />
+  <Folder Name="/Source Code/User/Client/">
+    <File Path="../src/user/client/.gitignore" />
+    <Project Path="../src/user/client/FinanceAI.csproj" />
   </Folder>
-  <Folder Name="/Source Code/User Client/Core/">
-    <Project Path="../src/user_client/Core/FinanceAI.Core.csproj" />
+  <Folder Name="/Source Code/User/Client/Core/">
+    <Project Path="../src/user/client/Core/FinanceAI.Core.csproj" />
   </Folder>
   <Folder Name="/Tests/">
     <File Path="../tests/README.md" />

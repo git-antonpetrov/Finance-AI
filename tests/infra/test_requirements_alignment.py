@@ -20,9 +20,9 @@ REQUIREMENT_FILES = (
     ROOT / "src" / "agent_runtime" / "requirements.txt",
     ROOT / "src" / "connectors" / "requirements.txt",
     ROOT / "src" / "connectors" / "browser" / "requirements.txt",
-    ROOT / "src" / "user_edge" / "requirements.txt",
-    ROOT / "src" / "user_server" / "requirements.txt",
-    ROOT / "src" / "user_delivery" / "requirements.txt",
+    ROOT / "src" / "user" / "edge" / "requirements.txt",
+    ROOT / "src" / "user" / "server" / "requirements.txt",
+    ROOT / "src" / "user" / "delivery" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "ocr" / "requirements.txt",
     ROOT / "src" / "admin" / "document_processing" / "correction" / "requirements.txt",
@@ -133,22 +133,22 @@ def _direct_packages(service: Path) -> set[str]:
     return packages
 
 
-@pytest.mark.parametrize("service", ["user_edge", "user_server"])
+@pytest.mark.parametrize("service", ["edge", "server"])
 def test_user_services_declare_every_direct_import(service: str) -> None:
     """Сверяет все импорты пользовательского сервиса с его requirements.txt.
 
     Uvicorn добавлен отдельно, потому что user-edge запускает его командой из Dockerfile.
     """
-    source = ROOT / "src" / service
+    source = ROOT / "src" / "user" / service
     missing = (_direct_packages(source) | {"uvicorn"}) - requirement_specs(source / "requirements.txt").keys()
-    assert not missing, f"{service}: в requirements.txt нет пакетов {sorted(missing)}"
+    assert not missing, f"user/{service}: в requirements.txt нет пакетов {sorted(missing)}"
 
 
 def test_user_delivery_declares_every_direct_import() -> None:
     """Сверяет импорты изолированной доставки с её requirements.txt."""
-    source = ROOT / "src" / "user_delivery"
+    source = ROOT / "src" / "user" / "delivery"
     missing = _direct_packages(source) - requirement_specs(source / "requirements.txt").keys()
-    assert not missing, f"user_delivery: в requirements.txt нет пакетов {sorted(missing)}"
+    assert not missing, f"user/delivery: в requirements.txt нет пакетов {sorted(missing)}"
 
 
 def _file_imports_zoneinfo(py_path: Path) -> bool:
@@ -210,9 +210,9 @@ def test_services_using_zoneinfo_require_tzdata() -> None:
             ROOT / "src" / "connectors",
             ROOT / "src" / "common",
         ),
-        ROOT / "src" / "user_edge" / "requirements.txt": (ROOT / "src" / "user_edge", ROOT / "src" / "common"),
-        ROOT / "src" / "user_server" / "requirements.txt": (ROOT / "src" / "user_server", ROOT / "src" / "common"),
-        ROOT / "src" / "user_delivery" / "requirements.txt": (ROOT / "src" / "user_delivery",),
+        ROOT / "src" / "user" / "edge" / "requirements.txt": (ROOT / "src" / "user" / "edge", ROOT / "src" / "common"),
+        ROOT / "src" / "user" / "server" / "requirements.txt": (ROOT / "src" / "user" / "server", ROOT / "src" / "common"),
+        ROOT / "src" / "user" / "delivery" / "requirements.txt": (ROOT / "src" / "user" / "delivery",),
     }
 
     covered_dirs = {directory.resolve() for dirs in service_sources.values() for directory in dirs}

@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from src.pki.user_device_issuer import IssuanceError, IssuerServer, UserDeviceIssuer, main as issuer_main
-from src.user_server.identity import verify_device_certificate
+from src.user.server.identity import verify_device_certificate
 
 
 def make_request(attempt_id: str = "123e4567-e89b-42d3-a456-426614174000") -> dict[str, str]:

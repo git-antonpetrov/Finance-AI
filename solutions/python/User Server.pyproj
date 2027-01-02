@@ -19,67 +19,85 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\user_server\__init__.py">
+    <Compile Include="..\..\src\user\server\__init__.py">
       <Link>__init__.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\account.py">
+    <Compile Include="..\..\src\user\server\account.py">
       <Link>account.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\app.py">
+    <Compile Include="..\..\src\user\server\app.py">
       <Link>app.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\authority.py">
+    <Compile Include="..\..\src\user\server\authority.py">
       <Link>authority.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\connections.py">
+    <Compile Include="..\..\src\user\server\bank_routes.py">
+      <Link>bank_routes.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\bank_store.py">
+      <Link>bank_store.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\banks.py">
+      <Link>banks.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\connections.py">
       <Link>connections.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\delegation.py">
+    <Compile Include="..\..\src\user\server\delegation.py">
       <Link>delegation.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\delivery.py">
+    <Compile Include="..\..\src\user\server\delivery.py">
       <Link>delivery.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\enrollment.py">
+    <Compile Include="..\..\src\user\server\enrollment.py">
       <Link>enrollment.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\entitlements.py">
+    <Compile Include="..\..\src\user\server\entitlements.py">
       <Link>entitlements.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\events.py">
+    <Compile Include="..\..\src\user\server\events.py">
       <Link>events.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\evidence.py">
+    <Compile Include="..\..\src\user\server\evidence.py">
       <Link>evidence.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\factors.py">
+    <Compile Include="..\..\src\user\server\factors.py">
       <Link>factors.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\identity.py">
+    <Compile Include="..\..\src\user\server\identity.py">
       <Link>identity.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\issuer.py">
+    <Compile Include="..\..\src\user\server\issuer.py">
       <Link>issuer.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\mobile.py">
+    <Compile Include="..\..\src\user\server\live_settings.py">
+      <Link>live_settings.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\mobile.py">
       <Link>mobile.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\operator.py">
+    <Compile Include="..\..\src\user\server\operator.py">
       <Link>operator.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\recovery.py">
+    <Compile Include="..\..\src\user\server\provider_control.py">
+      <Link>provider_control.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\provider_lifecycle.py">
+      <Link>provider_lifecycle.py</Link>
+    </Compile>
+    <Compile Include="..\..\src\user\server\recovery.py">
       <Link>recovery.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\runtime_client.py">
+    <Compile Include="..\..\src\user\server\runtime_client.py">
       <Link>runtime_client.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\sessions.py">
+    <Compile Include="..\..\src\user\server\sessions.py">
       <Link>sessions.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\settings.py">
+    <Compile Include="..\..\src\user\server\settings.py">
       <Link>settings.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_server\storage.py">
+    <Compile Include="..\..\src\user\server\storage.py">
       <Link>storage.py</Link>
     </Compile>
   </ItemGroup>

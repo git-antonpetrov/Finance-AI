@@ -7,9 +7,9 @@ from uuid import uuid4
 
 import pytest
 
-from src.user_server.factors import WebAuthnConfig, totp_code_for_step
-from src.user_server.identity import IdentityError
-from src.user_server.recovery import (
+from src.user.server.factors import WebAuthnConfig, totp_code_for_step
+from src.user.server.identity import IdentityError
+from src.user.server.recovery import (
     admit_factor_preserving_recovery,
     build_recovery_factor_options,
     confirm_recovery_backup_set,
@@ -20,8 +20,8 @@ from src.user_server.recovery import (
     verify_contact_challenge,
     verify_recovery_factor,
 )
-from src.user_server.recovery import activate_recovery_replacement_setup
-from src.user_server.storage import IdentityTransaction, ProofScope
+from src.user.server.recovery import activate_recovery_replacement_setup
+from src.user.server.storage import IdentityTransaction, ProofScope
 from tests.user_server.test_postgres import database, service
 
 __all__ = ["database", "service"]

@@ -120,6 +120,9 @@
     <File Path="../.agents/skills/deslop-ui/LICENSE" />
     <File Path="../.agents/skills/deslop-ui/SKILL.md" />
   </Folder>
+  <Folder Name="/Automation/AI Agents/Skills/Docker Hygiene/">
+    <File Path="../.agents/skills/docker-hygiene/SKILL.md" />
+  </Folder>
   <Folder Name="/Automation/AI Agents/Skills/Documentation Sync/">
     <File Path="../.agents/skills/docs-sync/SKILL.md" />
   </Folder>
@@ -227,6 +230,7 @@
   </Folder>
   <Folder Name="/Configuration/Containers/">
     <File Path="../docker-compose.yml" />
+    <File Path="../docker-compose.live.yml" />
     <File Path="../.dockerignore" />
   </Folder>
   <Folder Name="/Configuration/Development/">
@@ -378,6 +382,8 @@
     <File Path="../scripts/monitoring/systemd/financial-monitoring@.timer" />
   </Folder>
   <Folder Name="/Scripts/Security/">
+    <File Path="../scripts/security/Publisher.Dockerfile" />
+    <File Path="../scripts/security/Publisher.Dockerfile.dockerignore" />
     <File Path="../scripts/security/issue_admin_device_cert.sh" />
   </Folder>
   <Folder Name="/Scripts/Workstation/">

@@ -25,5 +25,7 @@ Wait for writing to finish. Review the final diff and the new files of the task,
 
 Return to the main agent the implemented result, the exact list of paths and a way to obtain the task diff including new files, the verified contracts, commands with results, risks, and limitations. For QA remarks, receive the specific finding from the main agent and reassign the work to the owner.
 
+Apply .agents/skills/docker-hygiene/SKILL.md after integration and after local Docker tests or smoke runs. Confirm that workers removed their disposable resources.
+
 Identify the actual model family of each implementer and integration author in the handoff to the main agent so it can route the change to independent QA.
 """

@@ -10,9 +10,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 import pytest
 
-from scripts.security.build_provider_catalog import declarations, main, mapped_method
+from scripts.security.build_provider_catalog import declarations, main, managed_bundle, mapped_method
 from scripts.security.sign_connector_catalog import publish_catalog
 from src.common.wire.connector import verify_catalog
+import os
 
 
 def test_publish_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -39,8 +40,8 @@ def test_publish_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         source.write_text(raw)
         with pytest.raises(ValueError):
             publish_catalog(source, key_file, directory, "api", public)
-    assert list(directory.iterdir()) == [target]
-    assert target.read_bytes() == original
+    published = {path.name for path in directory.iterdir()}
+    assert "catalog.json" in published and target.read_bytes() == original
     for revision in (4, 5):
         source.write_text(json.dumps(dict(body, revision=revision, expires_at=body["expires_at"] + 1)))
         with pytest.raises(ValueError, match="ревизия"):
@@ -52,11 +53,22 @@ def test_publish_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         publish_catalog(source, key_file, directory, "api", public)
     source.write_text(json.dumps(dict(body, revision=6, expires_at=body["expires_at"] + 60)))
     lock = directory / ".publish.lock"
-    lock.mkdir()
-    with pytest.raises(FileExistsError):
-        publish_catalog(source, key_file, directory, "api", public)
-    assert target.read_bytes() == original and lock.is_dir()
-    lock.rmdir()
+    if os.name == "posix":
+        import fcntl
+        descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(FileExistsError):
+                publish_catalog(source, key_file, directory, "api", public)
+            assert target.read_bytes() == original
+        finally:
+            os.close(descriptor)
+    else:
+        lock.mkdir()
+        with pytest.raises(FileExistsError):
+            publish_catalog(source, key_file, directory, "api", public)
+        assert target.read_bytes() == original and lock.is_dir()
+        lock.rmdir()
     publish_catalog(source, key_file, directory, "api", public)
     assert verify_catalog(target.read_bytes(), "api", public).catalog.revision == 6
     upgraded = dict(body, protocol=2, revision=7, expires_at=body["expires_at"] + 60)
@@ -120,3 +132,24 @@ def test_build_mapped_catalog(
     monkeypatch.setattr(sys, "argv", argv + ["--revoke-all"])
     with pytest.raises(SystemExit):
         main()
+
+
+def test_managed_bundle_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Собирает управляемый набор без CLI-умолчаний и включает запись только по allowlist."""
+    monkeypatch.delenv("LIVE_COMMIT_PROVIDERS", raising=False)
+    monkeypatch.setenv("AGENT_RUNTIME_CONNECTOR_WRITES", "false")
+    browser = managed_bundle("alice", "sber_web", "one")
+    assert [tool.tool_id.split(".")[1] for tool in browser] == ["observe", "navigate", "prepare"]
+    mcp = managed_bundle("alice", "tinvest_mcp", "one")
+    assert [tool.tool_id.split(".")[1] for tool in mcp] == ["accounts", "portfolio"]
+    monkeypatch.setenv("LIVE_COMMIT_PROVIDERS", "sber_web")
+    monkeypatch.setenv("AGENT_RUNTIME_CONNECTOR_WRITES", "true")
+    committed = managed_bundle("alice", "sber_web", "one")
+    assert [tool.tool_id.split(".")[1] for tool in committed] == ["observe", "navigate", "prepare", "commit"]
+    other = managed_bundle("alice", "vtb_web", "one")
+    assert [tool.tool_id.split(".")[1] for tool in other] == ["observe", "navigate", "prepare"]
+    from scripts.security.build_provider_catalog import live_commit_providers
+    with pytest.raises(ValueError):
+        live_commit_providers("sber_web,sber_web")
+    with pytest.raises(ValueError):
+        live_commit_providers("digital_demo")

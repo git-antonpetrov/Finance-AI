@@ -264,7 +264,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-android \
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-android \
             -p:AndroidKeyStore=true \
             -p:AndroidSigningKeyStore="$ANDROID_KEYSTORE_PATH" \
             -p:AndroidSigningKeyAlias="$ANDROID_KEY_ALIAS" \
@@ -274,9 +274,19 @@ jobs:
         env:
           ANDROID_EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
         run: |
-          apk="$(find src/user_client/bin -name '*.apk' | head -n 1)"
+          set -euo pipefail
+          apk="$(find src/user/client/bin -name '*-Signed.apk' | head -n 1)"
+          if [[ -z "$apk" ]]; then
+            apk="$(find src/user/client/bin -name '*.apk' | head -n 1)"
+          fi
           test -n "$apk"
+          echo "SIGNED_ANDROID_APK=$apk" >> "$GITHUB_ENV"
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform android --path "$apk" --expected-sha256 "$ANDROID_EXPECTED_CERT_SHA256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-FinanceAI-android
+          path: ${{ env.SIGNED_ANDROID_APK }}
+          if-no-files-found: error
       - name: Cleanup Android signing materials
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
@@ -320,6 +330,14 @@ jobs:
           echo "APPLE_CERTIFICATE_PATH=$signing_dir/apple.p12" >> "$GITHUB_ENV"
           echo "APPLE_PROVISIONING_PROFILE_PATH=$signing_dir/profile.mobileprovision" >> "$GITHUB_ENV"
           echo "APPLE_NOTARY_KEY_PATH=$signing_dir/notary.p8" >> "$GITHUB_ENV"
+          profile_uuid="$(security cms -D -i "$signing_dir/profile.mobileprovision" | python -c "import plistlib, sys; print(plistlib.loads(sys.stdin.buffer.read())['UUID'])")"
+          test -n "$profile_uuid"
+          profiles_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profiles_dir"
+          installed_profile="$profiles_dir/$profile_uuid.mobileprovision"
+          cp "$signing_dir/profile.mobileprovision" "$installed_profile"
+          echo "APPLE_PROVISIONING_PROFILE_UUID=$profile_uuid" >> "$GITHUB_ENV"
+          echo "APPLE_PROVISIONING_PROFILE_INSTALLED=$installed_profile" >> "$GITHUB_ENV"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
           security set-keychain-settings -lut 21600 "$signing_dir/signing.keychain-db"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
@@ -339,20 +357,37 @@ jobs:
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-ios -r ios-arm64 \
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-ios -r ios-arm64 \
             -p:CodesignKey="$APPLE_CODESIGN_IDENTITY" \
-            -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_PATH"
+            -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_UUID"
       - name: Verify iOS signature
         run: |
-          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          set -euo pipefail
+          app="$(find src/user/client/bin -name '*.app' | head -n 1)"
           test -n "$app"
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform ios --path "$app"
+          ipa="$(find src/user/client/bin -name '*.ipa' | head -n 1 || true)"
+          if [[ -n "$ipa" ]]; then
+            echo "SIGNED_IOS_ARTIFACT=$ipa" >> "$GITHUB_ENV"
+          else
+            archive="$RUNNER_TEMP/signed-FinanceAI-ios.zip"
+            ditto -c -k --keepParent "$app" "$archive"
+            echo "SIGNED_IOS_ARTIFACT=$archive" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-FinanceAI-ios-arm64
+          path: ${{ env.SIGNED_IOS_ARTIFACT }}
+          if-no-files-found: error
       - name: Cleanup iOS signing materials
         if: always()
         run: |
           signing_dir="$RUNNER_TEMP/signing"
           if [[ -f "$signing_dir/signing.keychain-db" ]]; then
             security delete-keychain "$signing_dir/signing.keychain-db" || true
+          fi
+          if [[ -n "${APPLE_PROVISIONING_PROFILE_INSTALLED:-}" ]]; then
+            rm -f "$APPLE_PROVISIONING_PROFILE_INSTALLED"
           fi
           rm -rf "$signing_dir"
 
@@ -395,6 +430,14 @@ jobs:
           echo "APPLE_CERTIFICATE_PATH=$signing_dir/apple.p12" >> "$GITHUB_ENV"
           echo "APPLE_PROVISIONING_PROFILE_PATH=$signing_dir/profile.provisionprofile" >> "$GITHUB_ENV"
           echo "APPLE_NOTARY_KEY_PATH=$signing_dir/notary.p8" >> "$GITHUB_ENV"
+          profile_uuid="$(security cms -D -i "$signing_dir/profile.provisionprofile" | python -c "import plistlib, sys; print(plistlib.loads(sys.stdin.buffer.read())['UUID'])")"
+          test -n "$profile_uuid"
+          profiles_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profiles_dir"
+          installed_profile="$profiles_dir/$profile_uuid.provisionprofile"
+          cp "$signing_dir/profile.provisionprofile" "$installed_profile"
+          echo "APPLE_PROVISIONING_PROFILE_UUID=$profile_uuid" >> "$GITHUB_ENV"
+          echo "APPLE_PROVISIONING_PROFILE_INSTALLED=$installed_profile" >> "$GITHUB_ENV"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
           security set-keychain-settings -lut 21600 "$signing_dir/signing.keychain-db"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$signing_dir/signing.keychain-db"
@@ -414,9 +457,9 @@ jobs:
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-maccatalyst \
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-maccatalyst \
             -p:CodesignKey="$APPLE_CODESIGN_IDENTITY" \
-            -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_PATH"
+            -p:CodesignProvision="$APPLE_PROVISIONING_PROFILE_UUID"
       - name: Notarize and staple Mac Catalyst package
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
@@ -424,7 +467,7 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          app="$(find src/user/client/bin -name '*.app' | head -n 1)"
           test -n "$app"
           archive="$RUNNER_TEMP/signing/catalyst.zip"
           ditto -c -k --keepParent "$app" "$archive"
@@ -435,15 +478,27 @@ jobs:
           xcrun stapler staple "$app"
       - name: Verify Mac Catalyst signature
         run: |
-          app="$(find src/user_client/bin -name '*.app' | head -n 1)"
+          set -euo pipefail
+          app="$(find src/user/client/bin -name '*.app' | head -n 1)"
           test -n "$app"
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform maccatalyst --path "$app" --require-stapled
+          archive="$RUNNER_TEMP/signed-FinanceAI-maccatalyst.zip"
+          ditto -c -k --keepParent "$app" "$archive"
+          echo "SIGNED_MACCATALYST_ARTIFACT=$archive" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-FinanceAI-maccatalyst
+          path: ${{ env.SIGNED_MACCATALYST_ARTIFACT }}
+          if-no-files-found: error
       - name: Cleanup Mac Catalyst signing materials
         if: always()
         run: |
           signing_dir="$RUNNER_TEMP/signing"
           if [[ -f "$signing_dir/signing.keychain-db" ]]; then
             security delete-keychain "$signing_dir/signing.keychain-db" || true
+          fi
+          if [[ -n "${APPLE_PROVISIONING_PROFILE_INSTALLED:-}" ]]; then
+            rm -f "$APPLE_PROVISIONING_PROFILE_INSTALLED"
           fi
           rm -rf "$signing_dir"
 
@@ -490,7 +545,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet publish src/user_client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
+          dotnet publish src/user/client/FinanceAI.csproj -c Release -f net11.0-windows10.0.19041.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign and verify Windows user binaries
         env:
@@ -499,12 +554,18 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $exe = Get-ChildItem -Path src/user_client/bin -Recurse -Filter FinanceAI.exe | Select-Object -First 1
+          $exe = Get-ChildItem -Path src/user/client/bin -Recurse -Filter FinanceAI.exe | Select-Object -First 1
           if (-not $exe) { throw 'Windows user client executable was not found' }
           python src/admin/client/scripts/shared/packaging.py sign-windows --path $exe.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/workstation/verify_client_signatures.py verify-artifact --platform windows --path $exe.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "SIGNED_WINDOWS_USER_DIR=$($exe.DirectoryName)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-FinanceAI-win-x64
+          path: ${{ env.SIGNED_WINDOWS_USER_DIR }}
+          if-no-files-found: error
       - name: Cleanup Windows signing materials
         if: always()
         shell: pwsh

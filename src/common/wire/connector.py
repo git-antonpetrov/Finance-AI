@@ -231,8 +231,10 @@ def provider_schemas(provider: str, action: str) -> tuple[str, dict, dict]:
                 )
                 inputs["required"].remove("value")
             return "bank", inputs, record(snapshot=digest, controls=rows(control, 100), summary=string(4096))
-        if action == "commit":
+        if action in ("prepare", "commit"):
             inputs = record(snapshot=digest, ref=string(128), intent_digest_value=digest, preview=string(4096))
+            if action == "prepare":
+                return "bank", record(snapshot=digest, ref=string(128)), inputs
             return "bank", inputs, record(receipt=string(128), summary=string(4096))
     if provider == "digital_demo" and action == "run_program":
         inputs = record(program=string(16384), artifact_hash=digest, context=string(16384))
@@ -700,7 +702,7 @@ def validate_arguments(tool: DeclaredTool, arguments: dict) -> None:
     if tool.provider_id not in PROVIDER_KINDS:
         return
     action = provider_action(tool.provider_id, tool.tool_id, tool.owners[0], tool.connection_id)
-    if action in ("navigate", "commit") and not re.fullmatch("[0-9a-f]{64}", arguments["snapshot"]):
+    if action in ("navigate", "prepare", "commit") and not re.fullmatch("[0-9a-f]{64}", arguments["snapshot"]):
         raise ValueError("Некорректный отпечаток страницы.")
     if action == "commit" and arguments["intent_digest_value"] != preview_digest(
         arguments["snapshot"], arguments["ref"], arguments["preview"]
@@ -713,6 +715,29 @@ def validate_arguments(tool: DeclaredTool, arguments: dict) -> None:
             raise ValueError("Программа не соответствует отпечатку.")
 
 
+def _validate_prepared(arguments: dict, data: dict) -> None:
+    """Сверяет условия подготовки с выбранным элементом и учитывает явную комиссию."""
+    if (
+        data["snapshot"] != arguments["snapshot"] or data["ref"] != arguments["ref"]
+        or data["intent_digest_value"] != preview_digest(data["snapshot"], data["ref"], data["preview"])
+    ):
+        raise ValueError("Подготовленные условия не соответствуют запросу.")
+    intent = _canonical_field(data["preview"])
+    fields = intent["fields"]
+    required = {"amount", "currency", "fee"}
+    targets = {"recipient", "destination"}
+    sources = {"source", "source_account"}
+    if (
+        intent["action"] not in ("payment", "transfer_third_party")
+        or not required <= fields.keys() or fields.keys() - required - targets - sources
+        or len(targets & fields.keys()) != 1 or len(sources & fields.keys()) > 1
+        or not all(isinstance(value, str) and value.strip() for value in fields.values())
+        or not all(re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", fields[key]) for key in ("amount", "fee"))
+        or not fields["amount"].strip("0.")
+    ):
+        raise ValueError("Недопустимые условия подготовки операции.")
+
+
 def validate_result(tool: DeclaredTool, request: _Call, result: WireResult) -> None:
     """Проверяет корреляцию, закрытую схему и отпечатки возвращённых данных."""
     if result.operation_id != request.operation_id or result.status != "succeeded" and result.data:
@@ -723,6 +748,8 @@ def validate_result(tool: DeclaredTool, request: _Call, result: WireResult) -> N
     if tool.provider_id not in PROVIDER_KINDS:
         return
     action = provider_action(tool.provider_id, tool.tool_id, request.client_id, request.connection_id)
+    if action == "prepare":
+        _validate_prepared(request.arguments, result.data)
     if action in ("observe", "navigate"):
         refs = [item["ref"] for item in result.data["controls"]]
         if len(set(refs)) != len(refs) or not re.fullmatch("[0-9a-f]{64}", result.data["snapshot"]):

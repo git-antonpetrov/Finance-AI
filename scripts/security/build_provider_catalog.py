@@ -1,16 +1,23 @@
 """Готовит неподписанный снимок v2 для проверки и последующей публикации оператором."""
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import time
 
 from src.common.wire.connector import (
-    MAX_WIRE_BYTES, PROVIDER_KINDS, CatalogV2, DeclaredToolV2, canonical_json, decode_json, mcp_declaration,
-    provider_schemas, provider_tool_id,
+    BANK_PROVIDERS, MAX_WIRE_BYTES, PROVIDER_KINDS, CatalogV2, DeclaredToolV2, canonical_json, decode_json,
+    mcp_declaration, provider_schemas, provider_tool_id,
 )
 
 _BANKS = {"sber_web": "СберБанк", "alfa_web": "Альфа-Банк", "vtb_web": "ВТБ", "tbank_web": "Т-Банк"}
+_BROWSER_MANAGED = (
+    ("observe", "Получить снимок страницы банка"),
+    ("navigate", "Перейти к элементу страницы без проведения операции"),
+    ("prepare", "Подготовить подтверждение операции в банке"),
+)
+_COMMIT = ("commit", "Выполнить подтверждённую операцию в банке")
 
 
 def declarations(
@@ -55,6 +62,70 @@ def mapped_method(owner: str, connection: str, mapping: dict) -> DeclaredToolV2:
         return mcp_declaration(owner, connection, **mapping)
     except TypeError:
         raise ValueError("Некорректное описание метода MCP.") from None
+
+
+def live_commit_providers(raw: str | None = None) -> frozenset[str]:
+    """Разбирает список квалифицированных банков и отвергает повторы и чужие идентификаторы."""
+    text = os.environ.get("LIVE_COMMIT_PROVIDERS", "") if raw is None else raw
+    if text == "":
+        return frozenset()
+    items = text.split(",")
+    if any(item != item.strip() or not item for item in items) or len(items) != len(set(items)):
+        raise ValueError("Некорректный список поставщиков записи.")
+    allowed = frozenset(items)
+    if not allowed <= set(BANK_PROVIDERS):
+        raise ValueError("Некорректный список поставщиков записи.")
+    return allowed
+
+
+def writes_enabled(raw: str | None = None) -> bool:
+    """Читает флаг записи и отвергает любое значение кроме true или false."""
+    text = os.environ.get("AGENT_RUNTIME_CONNECTOR_WRITES", "false") if raw is None else raw
+    flag = text.strip().lower()
+    if flag not in {"true", "false"}:
+        raise ValueError("AGENT_RUNTIME_CONNECTOR_WRITES принимает true или false.")
+    return flag == "true"
+
+
+def _declared(owner: str, provider: str, connection: str, action: str, description: str) -> DeclaredToolV2:
+    """Собирает одно объявление управляемого пакета по закрытой схеме поставщика."""
+    domain, inputs, outputs = provider_schemas(provider, action)
+    return DeclaredToolV2(
+        tool_id=provider_tool_id(provider, action, owner, connection), domain=domain, version=1,
+        description=description, effect="write" if action == "commit" else "read",
+        supports_status=action == "commit", input_schema=inputs, output_schema=outputs,
+        connection_id=connection, provider_id=provider, owners=[owner],
+    )
+
+
+def managed_bundle(
+    owner: str, provider: str, connection: str, *,
+    commit_providers: frozenset[str] | None = None, writes: bool | None = None,
+) -> list[DeclaredToolV2]:
+    """Готовит управляемый набор наблюдения, подготовки и чтения без CLI-умолчаний accounts."""
+    allowed = live_commit_providers() if commit_providers is None else commit_providers
+    enabled = writes_enabled() if writes is None else writes
+    if provider in _BANKS:
+        actions = list(_BROWSER_MANAGED)
+        if enabled and provider in allowed:
+            actions.append(_COMMIT)
+        return [_declared(owner, provider, connection, action, description) for action, description in actions]
+    if provider == "tinvest_mcp":
+        return declarations(owner, provider, connection)
+    raise ValueError("Неизвестный поставщик.")
+
+
+def managed_tools(
+    bindings: list[tuple[str, str, str]], *,
+    commit_providers: frozenset[str] | None = None, writes: bool | None = None,
+) -> list[DeclaredToolV2]:
+    """Собирает полный набор инструментов по упорядоченным привязкам владельцев."""
+    tools = []
+    for owner, provider, connection in bindings:
+        tools.extend(managed_bundle(
+            owner, provider, connection, commit_providers=commit_providers, writes=writes,
+        ))
+    return tools
 
 
 def _read_mapping(path: str) -> dict:

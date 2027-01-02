@@ -19,19 +19,19 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\user_edge\__init__.py">
+    <Compile Include="..\..\src\user\edge\__init__.py">
       <Link>__init__.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_edge\app.py">
+    <Compile Include="..\..\src\user\edge\app.py">
       <Link>app.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_edge\device.py">
+    <Compile Include="..\..\src\user\edge\device.py">
       <Link>device.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_edge\enrollment.py">
+    <Compile Include="..\..\src\user\edge\enrollment.py">
       <Link>enrollment.py</Link>
     </Compile>
-    <Compile Include="..\..\src\user_edge\transport.py">
+    <Compile Include="..\..\src\user\edge\transport.py">
       <Link>transport.py</Link>
     </Compile>
   </ItemGroup>

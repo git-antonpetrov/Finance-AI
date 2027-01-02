@@ -60,7 +60,7 @@
             </Grid>
         </Border>
         <Grid x:Name="Main" RowDefinitions="Auto,*,Auto" Margin="32,23,32,19">
-            <Grid RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6" Margin="0,0,0,22">
+            <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="6" Margin="0,0,0,22">
                 <WrapPanel x:Name="Commands" HorizontalAlignment="Right" Orientation="Horizontal">
                     <Button x:Name="Reload" Classes="flat" Click="RefreshClicked" Content="↻" FontSize="18" Margin="0,0,10,6"/>
                     <Button x:Name="ThemeButton" Classes="flat" Click="ChangeTheme" Content="◐" FontSize="17" Margin="0,0,10,6"/>
@@ -82,16 +82,7 @@
                     <Button x:Name="Back" Click="GoBack" FontSize="13"/>
                     <Button x:Name="Home" Click="GoHome" FontSize="13"/>
                 </StackPanel>
-                <Border Grid.Row="2" x:Name="StatusStrip" Classes="banner" Height="96" Margin="0,8,0,0">
-                    <DockPanel>
-                        <Button x:Name="DismissStatus" DockPanel.Dock="Right" Classes="flat" Click="DismissStatusClicked"
-                                IsVisible="False" Padding="8,4" MinWidth="36"/>
-                        <ScrollViewer MaxHeight="96" VerticalScrollBarVisibility="Auto">
-                            <TextBlock x:Name="StatusText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                        </ScrollViewer>
-                    </DockPanel>
-                </Border>
-                <TextBlock Grid.Row="3" x:Name="BusyStatus" Height="20" Classes="muted" FontSize="12"
+                <TextBlock Grid.Row="2" x:Name="BusyStatus" IsVisible="False" Classes="muted" FontSize="12"
                            VerticalAlignment="Center"/>
             </Grid>
             <Grid Grid.Row="1">
@@ -110,6 +101,10 @@
             </Button>
         </Grid>
     </DockPanel>
+    <Border x:Name="ToastBanner" Classes="banner" VerticalAlignment="Top" HorizontalAlignment="Center"
+            Margin="16,14,16,0" MaxWidth="640" ZIndex="30" Opacity="0" IsVisible="False" IsHitTestVisible="False">
+        <TextBlock x:Name="ToastText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+    </Border>
     <Border x:Name="SplashOverlay" Background="{DynamicResource Surface}" ZIndex="100" Opacity="0" IsVisible="False">
         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="16">
             <Viewbox Width="240" Height="40" HorizontalAlignment="Center">

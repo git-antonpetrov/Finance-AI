@@ -16,10 +16,10 @@ import httpx
 import pytest
 
 from src.pki.core import CertificateIssuer, RootCAEngine
-from src.user_edge.app import EdgeSettings, create_edge_app
-from src.user_edge.device import extract_device_der, load_trusted_issuers, verify_edge_request
-from src.user_edge.enrollment import enroll_secret_usable, secret_is_strong
-from src.user_edge.transport import forward_request
+from src.user.edge.app import EdgeSettings, create_edge_app
+from src.user.edge.device import extract_device_der, load_trusted_issuers, verify_edge_request
+from src.user.edge.enrollment import enroll_secret_usable, secret_is_strong
+from src.user.edge.transport import forward_request
 
 _USER_SECRET = "user-secret-0123456789abcdefXYZ!"
 _ENROLL_SECRET = "enroll-secret-0123456789abcdefXYZ!"
@@ -367,3 +367,68 @@ def test_content_type_only_with_body(
     assert (response.status_code, response.body) == (status, body)
     assert response.headers.get("content-type") == expected
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_bank_routes_only_on_mobile_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Разрешает только четыре точных POST с мобильным секретом и сертификатом."""
+    captured = {}
+    _install_upstream(monkeypatch, captured)
+    headers = {"X-Proxy-Secret": _USER_SECRET, "X-Request-ID": str(uuid4()), **_cert_header()}
+    with TestClient(create_edge_app(settings=_settings()), follow_redirects=False) as client:
+        for suffix in ("list", "add", "remove", "onboarding/dismiss"):
+            path = "/user/v1/banks/" + suffix
+            captured.clear()
+            assert client.get(path, headers=headers).status_code == 405
+            assert client.post(path + "/", headers=headers, json={}).status_code == 404
+            assert client.post(path + "?a=1", headers=headers, json={}).status_code == 400
+            enroll = {**headers, "X-Proxy-Secret": _ENROLL_SECRET}
+            assert client.post(path, headers=enroll, json={}).status_code == 403
+            assert client.post(path, headers={"X-Proxy-Secret": _USER_SECRET}, json={}).status_code == 401
+            assert client.post(path, headers={**headers, **_cert_header(_device_der(ou="admin"))},
+                               json={}).status_code == 401
+            assert not captured
+            assert client.post(path, headers=headers, json={}).status_code == 200
+            assert captured["path"] == path and captured["uds"] == "/app/user-mobile/mobile.sock"
+        assert client.post("/user/v1/banks/dismiss", headers=headers, json={}).status_code == 404
+
+
+def test_android_assetlinks_public_exact_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отдаёт настроенный DAL локально без проксирования на защищённые сокеты."""
+    captured = {}
+    _install_upstream(monkeypatch, captured)
+    path = "/.well-known/assetlinks.json"
+    document = (
+        '[{"relation":["delegate_permission/common.get_login_creds"],"target":{"namespace":"android_app",'
+        '"package_name":"org.example.test","sha256_cert_fingerprints":["' + ":".join(["AB"] * 32) + '"]}}]'
+    )
+    with TestClient(create_edge_app(settings=_settings(association_assetlinks=document)), follow_redirects=False) as client:
+        assert client.get(path).text == document
+        for invalid in (path + "/", path + "?query=1", path.replace("asset", "%61sset")):
+            assert client.get(invalid).status_code == 404
+    assert not captured
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_live_allowlist(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    """Проверяет точный набор путей и отсутствие пересылки при выключенном флаге."""
+    captured = {}
+    _install_upstream(monkeypatch, captured)
+    monkeypatch.setenv("USER_LIVE_PROVIDERS", str(enabled).lower())
+    monkeypatch.setenv("PROXY_USER_SECRET", _USER_SECRET)
+    headers = {"X-Proxy-Secret": _USER_SECRET, "X-Request-ID": str(uuid4()), **_cert_header()}
+    base = "/user/v1/banks/live/"
+    with TestClient(create_edge_app(), follow_redirects=False) as client:
+        for suffix in ("list", "connect", "login/start", "login/frame", "login/input", "token", "disconnect"):
+            captured.clear()
+            path = base + suffix
+            assert client.get(path, headers=headers).status_code == (405 if enabled else 404)
+            assert client.post(path + "/", headers=headers, json={}).status_code == 404
+            assert client.post(base + "probe", headers=headers, json={}).status_code == 404
+            assert not captured
+            response = client.post(path, headers=headers, json={})
+            assert response.headers["cache-control"] == "no-store"
+            if enabled:
+                assert response.status_code == 200 and captured["path"] == path
+            else:
+                assert response.status_code == 404 and not captured
+        assert client.post("/user/v1/banks/list", headers=headers, json={}).status_code == 200

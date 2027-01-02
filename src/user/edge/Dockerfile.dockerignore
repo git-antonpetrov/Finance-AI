@@ -1,0 +1,6 @@
+**
+!src/common/**/*.py
+!src/user/__init__.py
+!src/user/edge/**/*.py
+!src/user/edge/requirements.txt
+**/__pycache__/

@@ -1,5 +1,0 @@
-**
-!src/common/**/*.py
-!src/user_edge/**/*.py
-!src/user_edge/requirements.txt
-**/__pycache__/

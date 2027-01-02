@@ -1,5 +1,6 @@
 """Проверяет TOTP, passkey, резервные коды и маршруты факторов."""
 
+from dataclasses import replace
 from hashlib import sha256
 import json
 import secrets
@@ -11,7 +12,9 @@ from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import hashes
 
-from src.user_server.factors import (
+import pytest
+
+from src.user.server.factors import (
     WebAuthnConfig,
     b64url_encode,
     build_totp_uri,
@@ -19,9 +22,11 @@ from src.user_server.factors import (
     generate_totp_secret,
     normalize_contact,
     totp_code_for_step,
+    verify_passkey_assertion,
+    verify_passkey_registration,
     verify_totp_code,
 )
-from src.user_server.identity import IdentityError
+from src.user.server.identity import IdentityError
 from tests.user_server.test_postgres import database, service
 
 __all__ = ["database", "service"]
@@ -177,7 +182,7 @@ def test_totp_backup_and_contact_primitives() -> None:
         raise AssertionError("invalid email accepted")
     try:
         b64url_encode(b"abc")
-        from src.user_server.factors import b64url_decode
+        from src.user.server.factors import b64url_decode
 
         b64url_decode("@@@")
     except IdentityError:
@@ -335,3 +340,31 @@ def test_passkey_factor_login(service: tuple) -> None:
         json={"grant_id": grant.json()["grant_id"], "factor_id": factor_id, "confirm": True},
     )
     assert removed.status_code == 409 and removed.json()["detail"] == "state_conflict"
+
+
+def test_exact_android_and_https_origins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет точное совпадение origin при регистрации и входе с одним RP."""
+    https = "https://enroll.example.org"
+    android = "android:apk-key-hash:" + b64url_encode(sha256(b"test certificate").digest())
+    monkeypatch.setenv("USER_WEBAUTHN_RP_ID", "enroll.example.org")
+    monkeypatch.setenv("USER_WEBAUTHN_ORIGINS", f"{https},{android}")
+    config = WebAuthnConfig.from_env()
+    challenge = b64url_encode(secrets.token_bytes(32))
+    for origin in (https, android):
+        client = replace(config, allowed_origins=frozenset({origin}))
+        credential, key, identifier = _register_passkey(challenge, client)
+        registration = verify_passkey_registration(credential, challenge, config)
+        stored = {
+            "stored_public_key_der_b64": registration.public_key_der_b64,
+            "stored_algorithm": registration.algorithm,
+            "stored_sign_count": registration.sign_count,
+        }
+        assertion = _assert_passkey(challenge, client, key, identifier, 2)
+        assert verify_passkey_assertion(assertion, challenge, config, **stored) == 2
+        for wrong in (origin + "/", origin.swapcase(), origin[:-1] + "X"):
+            foreign = replace(client, allowed_origins=frozenset({wrong}))
+            with pytest.raises(IdentityError, match="origin mismatch"):
+                verify_passkey_registration(_register_passkey(challenge, foreign)[0], challenge, config)
+            with pytest.raises(IdentityError, match="origin mismatch"):
+                verify_passkey_assertion(_assert_passkey(challenge, foreign, key, identifier, 2),
+                                         challenge, config, **stored)

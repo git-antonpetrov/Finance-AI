@@ -22,9 +22,36 @@ from src.common.wire.connector import (
 )
 from src.connectors.drivers import driver_envelope, parse_response
 from src.connectors.mcp import client as mcp, discovery
-from src.connectors.mcp.tinvest_driver import create_app, discover, resolve_method, token_name
+from src.common.wire import provider_control
+from src.common.wire.provider_control import ControlRequest, ControlResponse, recv_frame, send_frame
+from src.connectors.mcp.tinvest_driver import (
+    create_app, discover, handle_probe, resolve_method, serve_probe, token_name,
+)
+from src.connectors.mcp import token_store
+import socket
+import struct
+import threading
+from uuid import uuid4
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Права и UDS проверяются в Linux")
+
+
+@pytest.fixture(autouse=True)
+def _allow_runner_uid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Допускает UID текущего процесса pytest на CI-раннере, где UID отличается от 10001."""
+    if os.name != "posix" or os.geteuid() == 10001:
+        return
+    expected = os.geteuid()
+
+    def _verify_test_peer(sock: socket.socket) -> None:
+        if sock.family != socket.AF_UNIX or not hasattr(socket, "SO_PEERCRED"):
+            raise PermissionError("Недоступна проверка локального процесса.")
+        credentials = struct.Struct("iII")
+        _, uid, _ = credentials.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+        if uid != expected:
+            raise PermissionError("Недопустимый UID локального процесса.")
+
+    monkeypatch.setattr(provider_control, "verify_peer", _verify_test_peer)
 
 
 def _setup(directory: Path, handler, *, portfolio: bool = False) -> tuple[TestClient, dict, Path]:
@@ -572,3 +599,276 @@ def test_signed_account_listing_drift(tmp_path: Path) -> None:
     broker.methods[_LIST]["inputSchema"]["properties"]["other"] = {"type": "string"}
     assert broker.send().status == "uncertain"
     assert [name for name, _ in broker.calls] == ["invest_get_positions"]
+
+
+_OWNER = "00000000-0000-4000-8000-000000000001"
+_LINK = "00000000-0000-4000-8000-000000000002"
+_TOKEN = "FixtureToken_1"
+
+
+def _private(path: Path) -> Path:
+    """Готовит каталог владельца с режимом 0700."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
+def _control(op: str, data: dict, *, generation: int = 1) -> ControlRequest:
+    """Собирает команду writer для фиксированного подключения."""
+    return ControlRequest(
+        v=1, id=str(uuid4()), op=op, owner=_OWNER, provider="tinvest_mcp",
+        connection=_LINK, generation=generation, data=data,
+    )
+
+
+class _Check:
+    """Отвечает на lookup и admit без пользовательского сервера."""
+
+    def __init__(self, path: Path, *, allowed: bool = True, generation: int = 1) -> None:
+        """Запускает закрытый слушатель допуска в отдельном потоке."""
+        self.path = path
+        self.allowed = allowed
+        self.generation = generation
+        self.phases = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+        for _ in range(50):
+            if path.exists():
+                return
+            threading.Event().wait(0.02)
+        raise RuntimeError("check.sock")
+
+    def _serve(self) -> None:
+        """Принимает команды допуска до остановки теста."""
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(self.path))
+        self.path.chmod(0o600)
+        server.listen(16)
+        server.settimeout(0.2)
+        try:
+            while not self._stop.is_set():
+                try:
+                    connection, _ = server.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    request = recv_frame(connection, ControlRequest, provider="tinvest_mcp")
+                    if request.op == "lookup":
+                        data = {"generation": self.generation}
+                    else:
+                        self.phases.append(request.data["phase"])
+                        data = {"allowed": self.allowed}
+                    send_frame(connection, ControlResponse(v=1, id=request.id, ok=True, data=data), request=request)
+        finally:
+            server.close()
+            self.path.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        """Останавливает слушатель допуска."""
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+
+def _broker_handler(*, pages: int = 1, accounts=None, status: int = 200, tls: bool = False, portfolio: bool = True):
+    """Имитирует MCP без внешней сети и без выдачи секрета в журнал вызовов."""
+    if accounts is None:
+        accounts = [{"id": "broker", "status": "ACCOUNT_STATUS_OPEN"}]
+    seen = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if tls:
+            raise httpx.ConnectError("tls", request=request)
+        if status != 200:
+            return httpx.Response(status)
+        body = json.loads(request.content)
+        seen.append(body.get("method"))
+        if body["method"] == "initialize":
+            return _response(body, {"protocolVersion": "2025-06-18"})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            cursor = body["params"].get("cursor")
+            tools = [{"name": "invest_list_accounts"}, {"name": "invest_get_portfolio"}]
+            if pages > 1 and cursor is None:
+                return _response(body, {"tools": tools[:1], "nextCursor": "next"})
+            if pages > 1:
+                return _response(body, {"tools": tools[1:]})
+            return _response(body, {"tools": tools})
+        name = body["params"]["name"]
+        if name == "invest_list_accounts":
+            return _response(body, {"structuredContent": {"accounts": accounts}})
+        if portfolio:
+            return _response(body, {"structuredContent": {
+                "totalAmountPortfolio": {"currency": "rub", "value": "1.00"},
+            }})
+        return _response(body, {"structuredContent": {}})
+
+    handle.seen = seen
+    return handle
+
+
+def test_token_bounds_and_store(tmp_path: Path) -> None:
+    """Проверяет границы длины, права файла и запрет замены чужого секрета."""
+    tokens = _private(tmp_path / "tokens")
+    token_store.install_token(tokens, _OWNER, _LINK, "A")
+    path = tokens / token_name(_OWNER, _LINK)
+    info = path.stat()
+    assert info.st_mode & 0o777 == 0o600 and info.st_nlink == 1 and path.read_bytes() == b"A"
+    token_store.install_token(tokens, _OWNER, _LINK, "A")
+    with pytest.raises(FileExistsError):
+        token_store.install_token(tokens, _OWNER, _LINK, "B")
+    token_store.purge_token(tokens, _OWNER, _LINK)
+    assert not path.exists()
+    token_store.install_token(tokens, _OWNER, _LINK, "Z" * 4096)
+    assert path.read_bytes() == b"Z" * 4096
+    for invalid in ("", "Z" * 4097, "a b", "a\n", "a\0", "я"):
+        with pytest.raises(ValueError):
+            token_store.install_token(tokens, _OWNER, _LINK, invalid)
+    path.chmod(0o644)
+    with pytest.raises(ValueError):
+        token_store._read_token(path)
+
+
+def test_unsafe_token_paths(tmp_path: Path) -> None:
+    """Отказывает при ссылке, чужом каталоге и остаточном временном файле."""
+    tokens = _private(tmp_path / "tokens")
+    target = tokens / token_name(_OWNER, _LINK)
+    target.symlink_to(tmp_path / "outside")
+    with pytest.raises((ValueError, OSError)):
+        token_store.install_token(tokens, _OWNER, _LINK, _TOKEN)
+    target.unlink()
+    leftover = tokens / f".{token_name(_OWNER, _LINK)}.{'ab' * 8}.tmp"
+    leftover.write_bytes(b"secret")
+    leftover.chmod(0o600)
+    token_store.cleanup(tokens, _OWNER, _LINK)
+    assert not leftover.exists()
+    tokens.chmod(0o755)
+    with pytest.raises(ValueError):
+        token_store.install_token(tokens, _OWNER, _LINK, _TOKEN)
+
+
+def test_install_purge_and_probe_proxy(tmp_path: Path) -> None:
+    """Ставит токен только после допуска, проверяет probe и удаляет секрет при отзыве."""
+    tokens = _private(tmp_path / "tokens")
+    sockets = _private(tmp_path / "run")
+    check = _Check(sockets / "check.sock")
+    probe_path = sockets / "probe.sock"
+    thread = threading.Thread(
+        target=serve_probe,
+        args=(probe_path, tokens, ssl.create_default_context()),
+        kwargs={"check_socket": sockets / "check.sock", "transport": httpx.MockTransport(_broker_handler())},
+        daemon=True,
+    )
+    thread.start()
+    for _ in range(50):
+        if probe_path.exists():
+            break
+        threading.Event().wait(0.02)
+    try:
+        denied = token_store.handle(_control("install", {"token": _TOKEN}), tokens, sockets / "check.sock", probe_path)
+        assert denied.ok and (tokens / token_name(_OWNER, _LINK)).read_bytes() == _TOKEN.encode()
+        probed = token_store.handle(_control("probe", {}), tokens, sockets / "check.sock", probe_path)
+        assert probed.ok and probed.data == {"state": "ready", "expires_at": None}
+        assert _TOKEN not in probed.model_dump_json()
+        purged = token_store.handle(_control("purge", {}), tokens, sockets / "check.sock", probe_path)
+        assert purged.ok and not (tokens / token_name(_OWNER, _LINK)).exists()
+        missing = handle_probe(
+            _control("probe", {}), tokens, ssl.create_default_context(),
+            check_socket=sockets / "check.sock", transport=httpx.MockTransport(_broker_handler()),
+        )
+        assert missing.data["state"] == "token_required"
+    finally:
+        check.close()
+
+
+def test_check_socket_denies_install_and_use(tmp_path: Path) -> None:
+    """Не устанавливает токен и не исполняет команду при отказе check.sock."""
+    tokens = _private(tmp_path / "tokens")
+    sockets = _private(tmp_path / "run")
+    check = _Check(sockets / "check.sock", allowed=False)
+    try:
+        result = token_store.handle(
+            _control("install", {"token": _TOKEN}), tokens, sockets / "check.sock", sockets / "probe.sock",
+        )
+        assert not result.ok and result.error == "denied"
+        assert not (tokens / token_name(_OWNER, _LINK)).exists()
+        client, body, token = _setup(tmp_path, lambda _: pytest.fail("network"))
+        token.unlink()
+        # Автономный драйвер без сокета допуска сохраняет прежний отказ по отсутствию файла.
+        assert client.post("/mcp", json=body).status_code == 403
+        signer = Ed25519PrivateKey.generate()
+        key = base64.b64encode(signer.public_key().public_bytes_raw()).decode()
+        tools = declarations(_OWNER, "tinvest_mcp", _LINK)
+        catalog = CatalogV2(kind="mcp", tools=tools, protocol=2, revision=1, expires_at=int(time.time()) + 600)
+        raw = canonical_json(catalog.model_dump())
+        path = tmp_path / "live-catalog.json"
+        path.write_bytes(canonical_json({
+            "catalog": catalog.model_dump(), "signature": base64.b64encode(signer.sign(raw)).decode(),
+        }))
+        secret = tmp_path / token_name(_OWNER, _LINK)
+        secret.write_bytes(_TOKEN.encode())
+        secret.chmod(0o600)
+        command = DriverRequestV2(
+            tool_id=tools[0].tool_id, client_id=_OWNER, provider_id="tinvest_mcp", connection_id=_LINK,
+            mode="read", operation_id="ticket", protocol=2, digest=hashlib.sha256(raw).hexdigest(), arguments={},
+        )
+        _, envelope = driver_envelope("mcp", "execute", command, {})
+        app = create_app(
+            key, path, tmp_path, ssl.create_default_context(),
+            transport=httpx.MockTransport(_broker_handler()), check_socket=sockets / "check.sock",
+        )
+        assert TestClient(app).post("/mcp", json=envelope).status_code == 403
+        assert "use" in check.phases
+    finally:
+        check.close()
+
+
+@pytest.mark.parametrize("failure", ["tls", "revoked", "closed", "pages"])
+def test_probe_boundaries(tmp_path: Path, failure: str) -> None:
+    """Отклоняет TLS, отзыв, закрытый счёт без утечки данных и принимает постраничный список."""
+    tokens = _private(tmp_path / "tokens")
+    secret = tokens / token_name(_OWNER, _LINK)
+    secret.write_bytes(_TOKEN.encode())
+    secret.chmod(0o600)
+    if failure == "tls":
+        handler = _broker_handler(tls=True)
+        expected = "unavailable"
+    elif failure == "revoked":
+        handler = _broker_handler(status=401)
+        expected = "token_required"
+    elif failure == "closed":
+        handler = _broker_handler(accounts=[
+            {"id": "closed", "status": "ACCOUNT_STATUS_CLOSED"},
+            {"id": "foreign", "money": []},
+        ])
+        expected = "ready"
+    else:
+        handler = _broker_handler(pages=2)
+        expected = "ready"
+    result = handle_probe(
+        _control("probe", {}), tokens, ssl.create_default_context(),
+        transport=httpx.MockTransport(handler),
+    )
+    dumped = result.model_dump_json()
+    assert result.ok and result.data["state"] == expected
+    assert _TOKEN not in dumped and "broker" not in dumped and "closed" not in dumped and "foreign" not in dumped
+    if failure == "pages":
+        assert handler.seen.count("tools/list") >= 2
+
+
+def test_crash_cleanup_after_partial_install(tmp_path: Path) -> None:
+    """После сбоя удаляет временный файл и не оставляет токен с двумя ссылками."""
+    tokens = _private(tmp_path / "tokens")
+    name = token_name(_OWNER, _LINK)
+    temporary = tokens / f".{name}.{'cd' * 8}.tmp"
+    temporary.write_bytes(_TOKEN.encode())
+    temporary.chmod(0o600)
+    target = tokens / name
+    os.link(temporary, target)
+    token_store.cleanup(tokens, _OWNER, _LINK)
+    assert not temporary.exists()
+    assert not target.exists()
+    token_store.install_token(tokens, _OWNER, _LINK, _TOKEN)
+    token_store.purge_token(tokens, _OWNER, _LINK)
+    assert list(tokens.glob("*.token")) == []

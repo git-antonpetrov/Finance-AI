@@ -164,22 +164,26 @@ public sealed class NetworkTests
             window.MouseUp(grab + shift, MouseButton.Left);
             Assert.True((map.Offset - start - shift).Length <= 0.001);
 
-            var strip = map.FindControl<Border>("SelectionStrip")!;
-            Assert.Equal(72, strip.Height);
-            Assert.Equal(72, strip.Bounds.Height, 1);
+            var panel = map.FindControl<Border>("SelectionPanel")!;
+            Assert.False(panel.IsVisible);
+            Assert.Null(map.FindControl<Border>("SelectionStrip"));
             Vector zoomBeforeSelect = map.Offset;
             double scaleBeforeSelect = map.Zoom;
             window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
             window.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            window.UpdateLayout();
             Assert.Contains("api", map.Details ?? "");
-            Assert.Equal(72, strip.Bounds.Height, 1);
+            Assert.True(panel.IsVisible);
+            Assert.Equal(scaleBeforeSelect, map.Zoom);
+            Assert.Equal(zoomBeforeSelect, map.Offset);
 
             window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
             window.KeyReleaseQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            window.UpdateLayout();
             Assert.Null(map.Details);
+            Assert.False(panel.IsVisible);
             Assert.Equal(scaleBeforeSelect, map.Zoom);
             Assert.Equal(zoomBeforeSelect, map.Offset);
-            Assert.Equal(72, strip.Bounds.Height, 1);
 
             Vector offset = map.Offset;
             double zoom = map.Zoom;
@@ -260,8 +264,8 @@ public sealed class NetworkTests
         }));
 
     [Fact]
-    /// <summary>Проверяет, что полоса выбора карты сохраняет высоту 72 в минимальном окне.</summary>
-    public Task SelectionStripKeepsReservedHeightAtMinimumWindow() => AvaloniaHeadlessFixture.RunAsync(async () =>
+    /// <summary>Проверяет плавающую панель выбора: скрыта без выбора и не сдвигает карту.</summary>
+    public Task SelectionPanelFloatsAtBottomRightWithoutMapJump() => AvaloniaHeadlessFixture.RunAsync(async () =>
     {
         JsonElement report = JsonSerializer.Deserialize<JsonElement>(SampleTopologyJson);
         var map = new NetworkView();
@@ -272,12 +276,33 @@ public sealed class NetworkTests
             map.SetLanguage(false);
             map.UpdateReport(report);
             window.UpdateLayout();
-            var strip = map.FindControl<Border>("SelectionStrip")!;
-            Assert.True(strip.IsVisible);
-            Assert.Equal(72, strip.Height);
-            Assert.Equal(72, strip.Bounds.Height, 1);
+            var panel = map.FindControl<Border>("SelectionPanel")!;
+            Assert.False(panel.IsVisible);
             Assert.Null(map.Details);
-            Assert.Null(map.FindControl<Border>("SelectionPanel"));
+            Assert.Null(map.FindControl<Border>("SelectionStrip"));
+            Vector offset = map.Offset;
+            double zoom = map.Zoom;
+            double mapTop = map.Offset.Y;
+
+            Assert.True(map.Focus());
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            window.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            window.UpdateLayout();
+            Assert.True(panel.IsVisible);
+            Assert.False(string.IsNullOrEmpty(map.Details));
+            Assert.Equal(zoom, map.Zoom);
+            Assert.Equal(offset, map.Offset);
+            Assert.Equal(mapTop, map.Offset.Y, 1);
+            Assert.Equal(Avalonia.Layout.HorizontalAlignment.Right, panel.HorizontalAlignment);
+            Assert.Equal(Avalonia.Layout.VerticalAlignment.Bottom, panel.VerticalAlignment);
+
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            window.KeyReleaseQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            window.UpdateLayout();
+            Assert.False(panel.IsVisible);
+            Assert.Null(map.Details);
+            Assert.Equal(zoom, map.Zoom);
+            Assert.Equal(offset, map.Offset);
         }
         finally { window.Close(); }
         await Task.CompletedTask;

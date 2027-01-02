@@ -11,8 +11,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_PATH = ROOT / ".github" / "workflows" / "ci.yml"
-PROJECT_PATH = ROOT / "src" / "user_client" / "FinanceAI.csproj"
-CORE_PROJECT_PATH = ROOT / "src" / "user_client" / "Core" / "FinanceAI.Core.csproj"
+PROJECT_PATH = ROOT / "src" / "user" / "client" / "FinanceAI.csproj"
+CORE_PROJECT_PATH = ROOT / "src" / "user" / "client" / "Core" / "FinanceAI.Core.csproj"
 TEST_PROJECT_PATH = ROOT / "tests" / "user_client" / "FinanceAI.Tests.csproj"
 
 EXISTING_JOBS = (
@@ -42,7 +42,7 @@ EXISTING_JOB_MARKERS = {
     ),
 }
 USER_CLIENT_MARKERS = (
-    "src/user_client/FinanceAI.csproj",
+    "src/user/client/FinanceAI.csproj",
     "tests/user_client/FinanceAI.Tests.csproj",
 )
 TFM_PATTERN = re.compile(r"net11\.0-[A-Za-z0-9.]+")
@@ -185,7 +185,7 @@ def test_ci_builds_every_user_client_tfm_and_runs_core_tests() -> None:
         matching = [
             command
             for command in commands.splitlines()
-            if "dotnet build src/user_client/FinanceAI.csproj" in command
+            if "dotnet build src/user/client/FinanceAI.csproj" in command
             and "-c Release" in command
             and f"-f {tfm}" in command
         ]
@@ -250,3 +250,14 @@ def test_user_client_jobs_do_not_use_secrets_or_continue_on_error() -> None:
         for step in _steps(job):
             assert step.get("continue-on-error") not in {True, "true"}
             assert "secrets." not in yaml.safe_dump(step, sort_keys=False)
+
+
+def test_android_credentials_and_asset_statements_are_android_only() -> None:
+    raw = PROJECT_PATH.read_text(encoding="utf-8")
+    assert '<FinanceEnrollmentOrigin Condition="\'$(FinanceEnrollmentOrigin)\' == \'\'">https://enroll.finance-ai.site</FinanceEnrollmentOrigin>' in raw
+    assert '<FinanceUserOrigin Condition="\'$(FinanceUserOrigin)\' == \'\'">https://user.finance-ai.site</FinanceUserOrigin>' in raw
+    assert 'Xamarin.AndroidX.Credentials" Version="1.6.0.1" Condition="$([MSBuild]::GetTargetPlatformIdentifier(\'$(TargetFramework)\')) == \'android\'"' in raw
+    assert 'Xamarin.AndroidX.Credentials.PlayServicesAuth" Version="1.6.0.3" Condition="$([MSBuild]::GetTargetPlatformIdentifier(\'$(TargetFramework)\')) == \'android\'"' in raw
+    manifest = (ROOT / "src/user/client/Platforms/Android/AndroidManifest.xml").read_text(encoding="utf-8")
+    assert 'android:name="asset_statements" android:resource="@string/asset_statements"' in manifest
+    assert "FinanceEnrollmentOrigin" in raw and "FinanceUserOrigin" in raw

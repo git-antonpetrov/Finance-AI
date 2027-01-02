@@ -437,7 +437,27 @@ class Cluster:
 
     def verify_user_storage(self) -> None:
         """Проверяет сохранённый профиль, версию схемы и взаимную изоляцию ролей."""
-        assert self.user_sql("SELECT version FROM user_service.schema_migrations ORDER BY version") == "1\n2"
+        assert self.user_sql("SELECT version FROM user_service.schema_migrations ORDER BY version") == "1\n2\n3\n4"
+        for table, allowed in (
+            ("bank_connections", {"SELECT", "INSERT", "DELETE"}),
+            ("bank_onboarding", {"SELECT", "INSERT"}),
+            ("provider_links", {"SELECT", "INSERT"}),
+            ("provider_jobs", {"SELECT", "INSERT"}),
+            ("provider_publication_epochs", {"SELECT", "INSERT"}),
+        ):
+            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
+                actual = self.user_sql(f"SELECT has_table_privilege('user_service.{table}', '{privilege}')")
+                assert actual == ("t" if privilege in allowed else "f"), (table, privilege, actual)
+        for table, writable in (
+            ("provider_links", "connection_id,generation,state,expires_at,applied_revision,updated_at"),
+            ("provider_jobs", "attempts,next_attempt_at,completed_at"),
+            ("provider_publication_epochs", "epoch,applied_epoch,applied_revision,applied_digest,expires_at,updated_at"),
+        ):
+            assert self.user_sql(
+                "SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute "
+                f"WHERE attrelid='user_service.{table}'::regclass AND attnum>0 "
+                "AND has_column_privilege(attrelid,attnum,'UPDATE')"
+            ) == writable
         assert self.user_sql("SELECT subject FROM user_service.profiles") == USER_SUBJECT
         for role in ("admin_app", "runtime_app", "vector_app", "document_app", "rag_api_app"):
             self.user_sql("SELECT 1", role, failure="permission denied for database")
@@ -451,7 +471,7 @@ class Cluster:
             "CREATE TABLE user_service.unwanted(id int)",
             "CREATE TEMP TABLE unwanted(id int)",
             "CREATE SCHEMA unwanted",
-            "INSERT INTO user_service.schema_migrations VALUES (3)",
+            "INSERT INTO user_service.schema_migrations VALUES (5)",
             "DELETE FROM user_service.profiles",
             "DELETE FROM user_service.outbox",
         ):
@@ -465,12 +485,12 @@ class Cluster:
         self.stop()
         self.start()
         self.verify_user_storage()
-        self.user_sql("INSERT INTO user_service.schema_migrations VALUES (3)", OWNER)
+        self.user_sql("INSERT INTO user_service.schema_migrations VALUES (5)", OWNER)
         self.stop()
         self.start(expected_error="Несовместимая версия схемы user_db")
         self.stop()
         self.start(legacy=True)
-        self.user_sql("DELETE FROM user_service.schema_migrations WHERE version=3", OWNER)
+        self.user_sql("DELETE FROM user_service.schema_migrations WHERE version=5", OWNER)
         self.stop()
         self.start()
         self.verify_user_storage()

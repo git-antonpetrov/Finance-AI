@@ -16,6 +16,57 @@ public class AccountTests
     private static readonly Endpoints Hosts = new(new("https://enroll.invalid"), new("https://user.invalid"));
 
     [Fact]
+    public void PasskeyPayloadRejectsMalformedResponsesAndPreservesValidCredential()
+    {
+        using var document = JsonDocument.Parse("""{"id":"id","rawId":"cmF3","type":"public-key","response":{"clientDataJSON":"Yw","authenticatorData":"YQ","signature":"cw"}}""");
+        Assert.Equal("id", PasskeyPayload.RequireCredential(document.RootElement, false).GetProperty("id").GetString());
+        using var malformed = JsonDocument.Parse("""{"id":"id","rawId":"cmF3","type":"public-key","response":{}}""");
+        Assert.Throws<InvalidDataException>(() => PasskeyPayload.RequireCredential(malformed.RootElement, false));
+    }
+
+    /// <summary>Проверяет сохранение полей Android Credential Manager при регистрации и входе.</summary>
+    [Theory]
+    [InlineData(true, """{"clientDataJSON":"Yw","attestationObject":"YQ","transports":["internal"]}""")]
+    [InlineData(false, """{"clientDataJSON":"Yw","authenticatorData":"YQ","signature":"cw","userHandle":"dQ"}""")]
+    public void PasskeyPayloadPreservesAndroidCredential(bool registration, string response)
+    {
+        using var document = JsonDocument.Parse($$"""
+            {
+                "id":"Y3JlZA","rawId":"Y3JlZA","type":"public-key",
+                "authenticatorAttachment":"platform","clientExtensionResults":{},
+                "response":{{response}}
+            }
+            """);
+        var result = PasskeyPayload.RequireCredential(document.RootElement, registration);
+        Assert.Equal(document.RootElement.GetRawText(), result.GetRawText());
+    }
+
+    /// <summary>Проверяет отказ при неизвестном поле или неверном типе дополнительного поля.</summary>
+    [Theory]
+    [InlineData("unknown", "{}")]
+    [InlineData("authenticatorAttachment", "{}")]
+    [InlineData("clientExtensionResults", "[]")]
+    public void PasskeyPayloadRejectsInvalidTopLevelField(string name, string value)
+    {
+        using var document = JsonDocument.Parse($$"""
+            {
+                "id":"Y3JlZA","rawId":"Y3JlZA","type":"public-key",
+                "{{name}}":{{value}},
+                "response":{"clientDataJSON":"Yw","authenticatorData":"YQ","signature":"cw"}
+            }
+            """);
+        Assert.Throws<InvalidDataException>(() => PasskeyPayload.RequireCredential(document.RootElement, false));
+    }
+
+    [Fact]
+    public async Task UnavailablePasskeyHonoursCancellation()
+    {
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new UnavailablePasskeyBridge().CreateAsync(default, stop.Token));
+    }
+
+    [Fact]
     public void WireExamplesKeepAccountAndEnrollmentShapes()
     {
         using var document = JsonDocument.Parse(File.ReadAllBytes(WirePath()));
